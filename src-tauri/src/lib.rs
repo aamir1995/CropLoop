@@ -189,6 +189,19 @@ fn derive_can_retry(status: EncodeStatus, has_spool: bool, has_result: bool) -> 
     matches!(status, EncodeStatus::Cancelled | EncodeStatus::Failed) && has_spool && !has_result
 }
 
+/// Whether starting a new recording would throw away a take that
+/// exists only as a spool (encode cancelled/failed, or a save
+/// dialogue cancelled on Stop/Retry/recovery): no GIF was ever
+/// written, so discarding is unrecoverable. Record must reject
+/// in this state — including a Record intent queued behind a
+/// modal save dialogue and only processed after it was
+/// cancelled, when the phase guard no longer applies. Explicit
+/// Done / Record again / Delete remain the discard paths, and a
+/// finished GIF (`has_result`) may be superseded freely.
+fn record_would_discard_unsaved_take(has_spool: bool, has_result: bool) -> bool {
+    has_spool && !has_result
+}
+
 /// Which view a startup window (if any) should show, and whether
 /// one is needed at all. Welcome wins on first run; a recovery
 /// offer opens its view; `--settings` / no-frame opens settings;
@@ -1360,11 +1373,25 @@ impl Controller {
                 return;
             }
         }
+        if record_would_discard_unsaved_take(
+            self.last_spool.as_ref().is_some_and(|p| p.exists()),
+            self.last_result.is_some(),
+        ) {
+            // Unsaved take (cancelled/failed encode or cancelled
+            // save dialogue): Record must never discard it, even
+            // when the intent was queued behind the dialogue and
+            // arrives after cancellation restored the Idle phase.
+            self.report_error(
+                "unsaved recording kept — Retry to save it, or use Record again / Delete to discard it",
+            );
+            self.frame_set_state(frame_state_for_phase(self.phase));
+            self.show_view(UiView::Result);
+            return;
+        }
         if self.session.is_some() {
-            // Record pressed while a take exists, or after a
-            // cancelled encode: discard the old take (GIF + spool
-            // via the session, or spool-only if already encoded and
-            // shown) and fall through to a fresh recording.
+            // Record pressed while a finished take exists:
+            // discard its spool (the GIF remains) and fall
+            // through to a fresh recording.
             if self.phase == Phase::Result {
                 self.discard_result_spool();
             } else if let Some(session) = &mut self.session {
@@ -1876,7 +1903,10 @@ impl Controller {
     }
 
     fn record_again(&mut self) {
-        if matches!(self.phase, Phase::Recording | Phase::Paused) {
+        if matches!(
+            self.phase,
+            Phase::Recording | Phase::Paused | Phase::Encoding
+        ) {
             return;
         }
         if self.encoding {
@@ -1917,8 +1947,11 @@ impl Controller {
     }
 
     fn delete_take(&mut self) -> Result<(), String> {
-        if matches!(self.phase, Phase::Recording | Phase::Paused) {
-            return Err("recording in progress; stop or cancel it first".into());
+        if matches!(
+            self.phase,
+            Phase::Recording | Phase::Paused | Phase::Encoding
+        ) {
+            return Err("recording or save dialogue in progress; finish it first".into());
         }
         if self.encoding {
             return Err("encoding in progress; cancel it before deleting".into());
@@ -2005,18 +2038,35 @@ impl Controller {
     }
 
     fn retry_encode(&mut self) {
-        if self.encoding || matches!(self.phase, Phase::Recording | Phase::Paused) {
+        if self.encoding
+            || matches!(
+                self.phase,
+                Phase::Recording | Phase::Paused | Phase::Encoding
+            )
+        {
             return;
         }
         if let Some(mut session) = self.session.take() {
             if session.state() == SessionState::Encoding {
                 // Ask-first asks again on retry; cancelling keeps
-                // the spool and the cancelled/retry state.
+                // the spool and the cancelled/retry state. Publish
+                // Encoding before the modal dialogue blocks this
+                // thread so the control bar locks (as in
+                // begin_encode); a Record queued behind the
+                // dialogue is still rejected afterwards by the
+                // unsaved-take guard in start_recording.
                 if self.settings.ask_first {
+                    self.phase = Phase::Encoding;
+                    self.sync_snapshot();
                     match self.choose_output_path() {
                         Some(path) => session.set_output_path(Some(path)),
                         None => {
                             self.session = Some(session);
+                            self.phase = if self.last_result.is_some() {
+                                Phase::Result
+                            } else {
+                                Phase::Idle
+                            };
                             self.set_encode_status(EncodeStatus::Cancelled, None);
                             self.show_view(UiView::Result);
                             emit_to_main(&self.app, "encode-cancelled", ());
@@ -2032,7 +2082,15 @@ impl Controller {
         }
         if let Some(spool) = self.last_spool.clone() {
             if spool.exists() {
+                // Same dialogue locking as the session path above.
+                self.phase = Phase::Encoding;
+                self.sync_snapshot();
                 let Some(out) = self.choose_output_path() else {
+                    self.phase = if self.last_result.is_some() {
+                        Phase::Result
+                    } else {
+                        Phase::Idle
+                    };
                     self.set_encode_status(EncodeStatus::Cancelled, None);
                     self.show_view(UiView::Result);
                     emit_to_main(&self.app, "encode-cancelled", ());
@@ -2090,12 +2148,26 @@ impl Controller {
         }
         // Choose the output before consuming the recovery offer,
         // so cancelling the ask-first dialog keeps the offer.
+        // Publish Encoding first so the control bar locks while
+        // the modal dialogue blocks this thread; a Record queued
+        // behind it cannot discard an unsaved take afterwards
+        // (start_recording guard) and the offer itself is only
+        // consumed once a path is chosen.
+        self.phase = Phase::Encoding;
+        self.sync_snapshot();
+        let restore_phase = if self.last_result.is_some() {
+            Phase::Result
+        } else {
+            Phase::Idle
+        };
         let Some(out) = self.choose_output_path() else {
+            self.phase = restore_phase;
             return Err("save dialogue cancelled; recording kept for recovery".into());
         };
         if let Some(parent) = out.parent() {
             if !parent.as_os_str().is_empty() {
                 if let Err(e) = std::fs::create_dir_all(parent) {
+                    self.phase = restore_phase;
                     self.report_error(&format!("creating save folder failed: {e}"));
                     return Err(format!("creating save folder failed: {e}"));
                 }
@@ -3271,6 +3343,20 @@ mod tests {
         assert!(!derive_can_retry(EncodeStatus::Ready, true, false));
         assert!(!derive_can_retry(EncodeStatus::Encoding, true, false));
         assert!(!derive_can_retry(EncodeStatus::Idle, true, false));
+    }
+
+    #[test]
+    fn queued_record_cannot_discard_unsaved_take() {
+        // Spool-only take (cancelled/failed encode, cancelled
+        // save dialogue on Stop/Retry/recovery): a Record intent
+        // queued behind the dialogue must be rejected when it is
+        // processed after cancellation.
+        assert!(record_would_discard_unsaved_take(true, false));
+        // Finished GIF: Record may supersede it (spool only goes).
+        assert!(!record_would_discard_unsaved_take(true, true));
+        // Nothing recorded / spool already gone: Record is free.
+        assert!(!record_would_discard_unsaved_take(false, false));
+        assert!(!record_would_discard_unsaved_take(false, true));
     }
 
     #[test]
