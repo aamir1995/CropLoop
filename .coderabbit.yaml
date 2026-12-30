@@ -1,0 +1,42 @@
+# CodeRabbit configuration for CropLoop.
+# Reviews run on every pull request; CI must also pass before merge.
+language: en-GB
+reviews:
+  profile: assertive
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: true
+  auto_review:
+    enabled: true
+    auto_incremental_review: true
+    drafts: false
+  path_filters:
+    - "!**/*.lock"
+    - "!package-lock.json"
+    - "!Cargo.lock"
+    - "!spikes/**/out/**"
+  path_instructions:
+    - path: "crates/**"
+      instructions: >
+        Engine crates must not depend on Tauri. Flag changes to
+        timing, spool format, or encoder output without tests.
+        File size with crisp quality is the core promise: flag
+        encoder changes that likely increase GIF size.
+    - path: "src-tauri/**"
+      instructions: >
+        No webview in the idle/frame path. Single main window;
+        views, not new windows. Flag blocking work on UI threads.
+    - path: "docs/**"
+      instructions: >
+        Project voice: decisions are project decisions, no
+        individual attribution. Never name competitor products;
+        use neutral wording like "established frame-first tools".
+    - path: "**"
+      instructions: >
+        GIF only: no MP4/WebM/APNG, audio, webcam, telemetry,
+        accounts, or network calls. AGPL-3.0-or-later; flag new
+        dependencies and check licence compatibility.
+chat:
+  auto_reply: true
