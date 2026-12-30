@@ -1,0 +1,10 @@
+[package]
+name = "croploop-core"
+description = "CropLoop core engine crate (no Tauri dependency)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[dependencies]

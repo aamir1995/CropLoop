@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=CropLoop
+Comment=Spike 2 portal probe (throwaway; not the real app)
+Exec=/usr/bin/true
+Icon=io.github.croploop.CropLoop
+Terminal=false
+NoDisplay=true
+Categories=Utility;

@@ -1,0 +1,13 @@
+[package]
+name = "croploop-session"
+description = "CropLoop record-session engine crate (no Tauri dependency)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+croploop-core = { workspace = true }
+croploop-capture = { workspace = true }
+croploop-encode = { workspace = true }
+croploop-spool = { workspace = true }

@@ -1,0 +1,12 @@
+[package]
+name = "croploop-spool"
+description = "CropLoop spool engine crate (no Tauri dependency)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[dependencies]
+croploop-core = { workspace = true }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

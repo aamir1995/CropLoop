@@ -1,0 +1,4 @@
+out/*.gif
+out/*.spool*
+out/*.log
+__pycache__/

@@ -1,0 +1,11 @@
+/target
+**/target
+*.gif
+!docs/*.gif
+.DS_Store
+out/
+__pycache__/
+node_modules/
+dist/
+dist-release/
+src-tauri/gen/

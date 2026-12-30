@@ -1,0 +1,1196 @@
+//! CropLoop record session: the platform-independent record flow.
+//!
+//! Engine crate — no Tauri dependency. A [`RecordSession`] owns one
+//! capture backend and drives the take lifecycle:
+//!
+//! ```text
+//! Idle --start--> Recording <--pause/resume--> Paused
+//!                    |  stop / safety / cap / source lost
+//!                    v
+//!                 Encoding --encode--> Result
+//!                    ^                   |
+//!                    +-- re-export smaller (stays in Result)
+//! ```
+//!
+//! Recording is record-to-spool (plan §7): captured frames pass a
+//! hold-newest fps limiter, a byte-capped queue and the spool
+//! writer; encoding happens only after Stop, from the spool, so a
+//! cancelled encode or a crash never loses the take. Presentation
+//! time is the backend's monotonic pts minus paused intervals;
+//! delays come from actual timestamps, never an assumed schedule.
+//!
+//! The session is single-threaded and pull-driven: the app calls
+//! [`RecordSession::pump`] in a loop (typically on a capture
+//! thread) and receives [`SessionEvent`]s through the callback
+//! given at construction. Events are delivered synchronously on
+//! the calling thread.
+
+mod settings;
+
+#[cfg(test)]
+mod tests;
+
+pub use settings::{config_dir, parse_hotkey, settings_path, Hotkey, Settings};
+
+pub use croploop_core::Region;
+pub use croploop_encode::Quality;
+
+use std::collections::VecDeque;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use croploop_capture::{BorderPreference, CaptureBackend, CaptureConfig, CaptureError};
+use croploop_core::timing::{quantize_delays, HoldNewestLimiter};
+use croploop_core::MIN_DELAY_CS;
+use croploop_encode::{DirtyRectEncoder, EncodeError, EncodeFrame, Encoder};
+use croploop_spool::{
+    create_spool_file, paths, read_spool_file, OverlayMetadata, SpoolWriter, WriteOutcome,
+    DEFAULT_CAP_BYTES,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionState {
+    Idle,
+    Recording,
+    Paused,
+    /// Recording finished, spool closed, waiting to encode (or an
+    /// encode was cancelled and can be retried).
+    Encoding,
+    /// A GIF has been produced; re-export / discard are available.
+    Result,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionConfig {
+    pub fps: u32,
+    pub quality: Quality,
+    pub save_dir: PathBuf,
+    pub spool_dir: PathBuf,
+    pub spool_cap_bytes: u64,
+    /// Safety stop: recording stops and saves at this presentation
+    /// duration, so a forgotten recording cannot run forever.
+    pub max_duration: Duration,
+    /// Byte cap on the in-memory queue between limiter and spool
+    /// writer. Frames arriving while the queue is full are dropped
+    /// (and counted) instead of growing memory without bound.
+    pub queue_cap_bytes: usize,
+    pub cursor_enabled: bool,
+    /// Explicit GIF output path. `None` auto-names the file in
+    /// `save_dir` at encode time. Set by the ask-first save
+    /// dialog today; an agent/CLI front-end will set it directly,
+    /// so output naming is never hard-wired to the human flow.
+    pub output_path: Option<PathBuf>,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            fps: 10,
+            quality: Quality::Balanced,
+            save_dir: default_save_dir(),
+            spool_dir: paths::cache_dir().unwrap_or_else(|| std::env::temp_dir().join("CropLoop")),
+            spool_cap_bytes: DEFAULT_CAP_BYTES,
+            max_duration: Duration::from_secs(120),
+            queue_cap_bytes: 64 * 1024 * 1024,
+            cursor_enabled: true,
+            output_path: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum SessionEvent {
+    StateChanged(SessionState),
+    /// Spool passed the warn fraction of its cap (emitted once).
+    CapWarning {
+        bytes: u64,
+        cap: u64,
+    },
+    /// `max_duration` reached: recording stopped and will save.
+    SafetyStop,
+    /// Spool cap reached: recording stopped and will save.
+    CapStop,
+    /// Capture source went away; the take so far will save.
+    SourceLost(String),
+    EncodeProgress {
+        frames_done: u64,
+        frames_total: u64,
+    },
+    EncodeFinished(TakeResult),
+    EncodeCancelled,
+    Error(String),
+}
+
+/// A finished (or re-exported) take.
+#[derive(Debug, Clone)]
+pub struct TakeResult {
+    pub gif_path: PathBuf,
+    pub spool_path: PathBuf,
+    /// Output dimensions (quality scale applied).
+    pub width: u32,
+    pub height: u32,
+    pub duration: Duration,
+    /// Frames dropped during recording (queue overflow and
+    /// size-mismatched frames; limiter replacements are not
+    /// counted — the limiter does not report them, and holding the
+    /// newest frame is its normal operation, not a loss).
+    pub dropped_frames: u64,
+    /// Frames in the spool the GIF was encoded from.
+    pub frames: u64,
+    pub size_bytes: u64,
+    pub quality: Quality,
+    /// Configured frame rate (0 when encoding a spool file
+    /// directly, where the original setting is unknown).
+    pub fps: u32,
+    /// Recorded region (source-relative; size is the spool canvas).
+    pub region: Region,
+    /// Why recording stopped: "user", "safety_stop", "spool_cap",
+    /// "source_lost", or "file_encode" for direct spool encodes.
+    /// Stable strings for diagnostics / agent front-ends.
+    pub stop_reason: String,
+}
+
+impl TakeResult {
+    /// Machine-readable metadata for this take (JSON object).
+    /// Front-ends that are not the result window — diagnostics
+    /// today, agent/CLI mode later — report a take through this
+    /// instead of scraping human-facing strings. Paths are
+    /// included as-is; callers sharing the output decide whether
+    /// to redact them.
+    pub fn metadata_json(&self) -> String {
+        fn esc(s: &str) -> String {
+            let mut out = String::with_capacity(s.len() + 2);
+            out.push('"');
+            for c in s.chars() {
+                match c {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+            out
+        }
+        let quality = match self.quality {
+            Quality::Small => "Small",
+            Quality::Balanced => "Balanced",
+            Quality::Sharp => "Sharp",
+        };
+        format!(
+            "{{\"gif_path\":{},\"spool_path\":{},\"width\":{},\"height\":{},\
+             \"duration_ms\":{},\"frames\":{},\"dropped_frames\":{},\
+             \"size_bytes\":{},\"quality\":\"{}\",\"fps\":{},\
+             \"region\":{{\"x\":{},\"y\":{},\"width\":{},\"height\":{}}},\
+             \"stop_reason\":\"{}\"}}",
+            esc(&self.gif_path.to_string_lossy()),
+            esc(&self.spool_path.to_string_lossy()),
+            self.width,
+            self.height,
+            self.duration.as_millis(),
+            self.frames,
+            self.dropped_frames,
+            self.size_bytes,
+            quality,
+            self.fps,
+            self.region.x,
+            self.region.y,
+            self.region.width,
+            self.region.height,
+            self.stop_reason,
+        )
+    }
+}
+
+#[derive(Debug)]
+pub enum SessionError {
+    InvalidState(String),
+    Capture(String),
+    Spool(String),
+    Encode(String),
+    Io(std::io::Error),
+    Cancelled,
+}
+
+impl SessionError {
+    /// Stable machine-readable error code. Human-facing text is
+    /// `Display`; codes let diagnostics and future agent/CLI
+    /// front-ends branch without parsing messages. Codes are
+    /// append-only once shipped.
+    pub fn code(&self) -> &'static str {
+        match self {
+            SessionError::InvalidState(_) => "invalid_state",
+            SessionError::Capture(_) => "capture_error",
+            SessionError::Spool(_) => "spool_error",
+            SessionError::Encode(_) => "encode_error",
+            SessionError::Io(_) => "io_error",
+            SessionError::Cancelled => "cancelled",
+        }
+    }
+}
+
+impl std::fmt::Display for SessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SessionError::InvalidState(m) => write!(f, "invalid session state: {m}"),
+            SessionError::Capture(m) => write!(f, "capture error: {m}"),
+            SessionError::Spool(m) => write!(f, "spool error: {m}"),
+            SessionError::Encode(m) => write!(f, "encode error: {m}"),
+            SessionError::Io(e) => write!(f, "io error: {e}"),
+            SessionError::Cancelled => write!(f, "cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for SessionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            SessionError::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for SessionError {
+    fn from(e: std::io::Error) -> Self {
+        SessionError::Io(e)
+    }
+}
+
+/// One quality step down for "Re-export smaller":
+/// Sharp → Balanced → Small → (no step; thin frames instead).
+pub fn quality_step_down(q: Quality) -> Option<Quality> {
+    match q {
+        Quality::Sharp => Some(Quality::Balanced),
+        Quality::Balanced => Some(Quality::Small),
+        Quality::Small => None,
+    }
+}
+
+/// Default folder for finished GIFs: `Pictures/CropLoop` under the
+/// user profile (`USERPROFILE` on Windows, `HOME` elsewhere),
+/// falling back to `./CropLoop` when neither is set.
+pub fn default_save_dir() -> PathBuf {
+    let home = if cfg!(target_os = "windows") {
+        std::env::var_os("USERPROFILE")
+    } else {
+        std::env::var_os("HOME")
+    };
+    match home {
+        Some(home) if !home.is_empty() => PathBuf::from(home).join("Pictures").join("CropLoop"),
+        _ => PathBuf::from("./CropLoop"),
+    }
+}
+
+/// Civil date (year, month, day) from days since the Unix epoch
+/// (Howard Hinnant's algorithm), so no date crate is needed.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    (if month <= 2 { y + 1 } else { y }, month, day)
+}
+
+/// Auto-save file name for a take finishing at `now`:
+/// `CropLoop_YYYYMMDD_HHMMSS.gif` in UTC, with a `-1`, `-2`, …
+/// suffix when that name is already taken in `dir`. UTC (rather
+/// than local time) keeps the name unambiguous and needs no
+/// timezone database.
+pub fn auto_save_path(dir: &Path, now: SystemTime) -> PathBuf {
+    let secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (year, month, day) = civil_from_days(secs.div_euclid(86_400));
+    let tod = secs.rem_euclid(86_400);
+    let (hh, mm, ss) = (tod / 3600, (tod % 3600) / 60, tod % 60);
+    let stem = format!("CropLoop_{year:04}{month:02}{day:02}_{hh:02}{mm:02}{ss:02}");
+    let first = dir.join(format!("{stem}.gif"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 1.. {
+        let candidate = dir.join(format!("{stem}-{n}.gif"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!("collision suffix search is unbounded")
+}
+
+static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn unique_suffix() -> String {
+    let n = UNIQUE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{n}", std::process::id())
+}
+
+/// Encode a spool file to a GIF at `out`.
+///
+/// Delays are quantized from the spool timestamps against the
+/// spool's stop clock (or last frame + minimum delay for a
+/// recovered spool without one). With `thin`, every other frame is
+/// dropped and its delay merged into the kept frame before it, so
+/// total duration is preserved. The GIF is written to a temporary
+/// file beside `out` and renamed into place only on success, so
+/// cancelling (progress returning `false`) or failing never leaves
+/// a partial GIF at `out` and never touches an existing file there.
+pub fn encode_spool_file(
+    spool: &Path,
+    out: &Path,
+    quality: Quality,
+    thin: bool,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<TakeResult, SessionError> {
+    let contents = read_spool_file(spool).map_err(|e| SessionError::Spool(e.to_string()))?;
+    if contents.frames.is_empty() {
+        return Err(SessionError::Spool("spool contains no frames".to_string()));
+    }
+    let (width, height) = (contents.header.region.width, contents.header.region.height);
+    let spool_frames = contents.frames.len() as u64;
+
+    let pts_secs: Vec<f64> = contents
+        .frames
+        .iter()
+        .map(|f| f.pts_cs as f64 / 100.0)
+        .collect();
+    let stop_secs = match contents.stop_pts_cs {
+        Some(stop_cs) => stop_cs as f64 / 100.0,
+        None => pts_secs[pts_secs.len() - 1] + f64::from(MIN_DELAY_CS) / 100.0,
+    };
+    let delays = quantize_delays(&pts_secs, stop_secs);
+    let total_delay_cs: u64 = delays.iter().map(|&d| u64::from(d)).sum();
+
+    // Build encoder frames, thinning by merging each dropped
+    // frame's delay into the kept frame before it.
+    let mut encode_frames: Vec<EncodeFrame> = Vec::new();
+    if thin && contents.frames.len() > 1 {
+        let mut i = 0;
+        while i < contents.frames.len() {
+            let mut delay = delays[i];
+            if i + 1 < contents.frames.len() {
+                delay += delays[i + 1];
+            }
+            encode_frames.push(EncodeFrame {
+                width,
+                height,
+                delay_cs: delay,
+                bgra: contents.frames[i].bgra.clone(),
+            });
+            i += 2;
+        }
+    } else {
+        for (frame, &delay) in contents.frames.iter().zip(&delays) {
+            encode_frames.push(EncodeFrame {
+                width,
+                height,
+                delay_cs: delay,
+                bgra: frame.bgra.clone(),
+            });
+        }
+    }
+    let frames_total = encode_frames.len() as u64;
+
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let temp_path = out.with_extension(format!("part-{}.tmp", unique_suffix()));
+    let encode_result = (|| -> Result<(), SessionError> {
+        let file = std::fs::File::create(&temp_path)?;
+        let mut writer = std::io::BufWriter::new(file);
+        let mut encoder = DirtyRectEncoder::new();
+        let mut adapter = |done: u64| progress(done, frames_total);
+        encoder
+            .encode(
+                encode_frames.into_iter(),
+                quality,
+                &mut writer,
+                &mut adapter,
+            )
+            .map_err(|e| match e {
+                EncodeError::Cancelled => SessionError::Cancelled,
+                EncodeError::Io(e) => SessionError::Io(e),
+                EncodeError::InvalidInput(m) => SessionError::Encode(m),
+            })?;
+        writer.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = encode_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&temp_path, out) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(SessionError::Io(e));
+    }
+
+    let scale = quality.scale();
+    Ok(TakeResult {
+        gif_path: out.to_path_buf(),
+        spool_path: spool.to_path_buf(),
+        width: ((f64::from(width) * scale).round() as u32).max(1),
+        height: ((f64::from(height) * scale).round() as u32).max(1),
+        duration: Duration::from_millis(total_delay_cs * 10),
+        dropped_frames: 0,
+        frames: spool_frames,
+        size_bytes: std::fs::metadata(out).map(|m| m.len()).unwrap_or(0),
+        quality,
+        fps: 0,
+        region: contents.header.region,
+        stop_reason: "file_encode".to_string(),
+    })
+}
+
+/// A spool left behind by a crash or quit, offered for recovery.
+#[derive(Debug, Clone)]
+pub struct RecoveryOffer {
+    pub spool_path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub frames: u64,
+    pub duration: Duration,
+    pub clean_end: bool,
+    pub truncated: bool,
+    pub size_bytes: u64,
+}
+
+/// Scan `dir` for readable `*.clsp` spools with at least one frame.
+/// Unreadable files, empty spools and other extensions are skipped;
+/// a missing directory yields no offers. Sorted by path.
+pub fn scan_recovery(dir: &Path) -> Vec<RecoveryOffer> {
+    let mut offers = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return offers;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_spool = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("clsp"));
+        if !is_spool {
+            continue;
+        }
+        let Ok(contents) = read_spool_file(&path) else {
+            continue;
+        };
+        if contents.frames.is_empty() {
+            continue;
+        }
+        let stop_cs = contents.stop_pts_cs.unwrap_or_else(|| {
+            contents.frames[contents.frames.len() - 1].pts_cs + u64::from(MIN_DELAY_CS)
+        });
+        offers.push(RecoveryOffer {
+            width: contents.header.region.width,
+            height: contents.header.region.height,
+            frames: contents.frames.len() as u64,
+            duration: Duration::from_millis(stop_cs * 10),
+            clean_end: contents.clean_end,
+            truncated: contents.truncated,
+            size_bytes: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+            spool_path: path,
+        });
+    }
+    offers.sort_by(|a, b| a.spool_path.cmp(&b.spool_path));
+    offers
+}
+
+/// The limiter accumulates its tick in f64 seconds, so after a few
+/// intervals the tick can sit a hair past a frame that landed
+/// exactly on it (0.30000000000000004 vs a 300 ms frame) and the
+/// frame would be held and replaced by the next. Offering frames
+/// 1 µs "late" — far below a centisecond, so spool timestamps are
+/// unaffected — makes on-tick frames emit as intended.
+const LIMITER_EPSILON_SECS: f64 = 1e-6;
+
+enum DrainOutcome {
+    Ok,
+    CapReached,
+}
+
+/// One record session over a capture backend `B`. See the crate
+/// docs for the lifecycle. The take's region size is fixed at
+/// [`start`](RecordSession::start); the frame may move
+/// ([`set_crop`](RecordSession::set_crop)) but never resize.
+pub struct RecordSession<B: CaptureBackend> {
+    config: SessionConfig,
+    backend: B,
+    events: Box<dyn FnMut(SessionEvent) + Send>,
+    state: SessionState,
+    limiter: HoldNewestLimiter<Vec<u8>>,
+    queue: VecDeque<(u64, Vec<u8>)>, // (pts_cs, bgra)
+    queue_bytes: usize,
+    writer: Option<SpoolWriter<std::fs::File>>,
+    spool_path: Option<PathBuf>,
+    take_region: Option<Region>,
+    result: Option<TakeResult>,
+    dropped_frames: u64,
+    frames_written: u64,
+    cap_warned: bool,
+    /// Completed paused time, subtracted from backend pts.
+    paused_total: Duration,
+    /// Backend pts of the last frame seen before pausing; the
+    /// pause interval is measured to the last frame seen while
+    /// paused, so presentation resumes one frame-step later.
+    pause_anchor_pts: Option<Duration>,
+    last_raw_pts: Option<Duration>,
+    last_presentation: Duration,
+    /// Wall-clock presentation tracking. Backend pts only advance
+    /// when frames arrive; on a static screen no frames arrive, so
+    /// without this a static tail before Stop would be truncated
+    /// and the safety stop would never fire. Presentation time is
+    /// the max of backend-pts-based and wall-based time.
+    started_at: Option<Instant>,
+    pause_started_at: Option<Instant>,
+    paused_wall_total: Duration,
+    stop_reason: String,
+}
+
+impl<B: CaptureBackend> RecordSession<B> {
+    pub fn new(
+        mut config: SessionConfig,
+        backend: B,
+        events: Box<dyn FnMut(SessionEvent) + Send>,
+    ) -> Self {
+        if config.fps == 0 {
+            config.fps = 10;
+        }
+        Self {
+            limiter: HoldNewestLimiter::new(f64::from(config.fps)),
+            config,
+            backend,
+            events,
+            state: SessionState::Idle,
+            queue: VecDeque::new(),
+            queue_bytes: 0,
+            writer: None,
+            spool_path: None,
+            take_region: None,
+            result: None,
+            dropped_frames: 0,
+            frames_written: 0,
+            cap_warned: false,
+            paused_total: Duration::ZERO,
+            pause_anchor_pts: None,
+            last_raw_pts: None,
+            last_presentation: Duration::ZERO,
+            started_at: None,
+            pause_started_at: None,
+            paused_wall_total: Duration::ZERO,
+            stop_reason: "user".to_string(),
+        }
+    }
+
+    pub fn state(&self) -> SessionState {
+        self.state
+    }
+
+    pub fn dropped_frames(&self) -> u64 {
+        self.dropped_frames
+    }
+
+    pub fn spool_path(&self) -> Option<&Path> {
+        self.spool_path.as_deref()
+    }
+
+    pub fn result(&self) -> Option<&TakeResult> {
+        self.result.as_ref()
+    }
+
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    pub fn config(&self) -> &SessionConfig {
+        &self.config
+    }
+
+    fn emit(&mut self, event: SessionEvent) {
+        (self.events)(event);
+    }
+
+    fn set_state(&mut self, state: SessionState) {
+        self.state = state;
+        self.emit(SessionEvent::StateChanged(state));
+    }
+
+    fn invalid(&self, action: &str) -> SessionError {
+        SessionError::InvalidState(format!("cannot {action} while {:?}", self.state))
+    }
+
+    fn wall_presentation(&self) -> Duration {
+        let Some(started) = self.started_at else {
+            return Duration::ZERO;
+        };
+        let mut paused = self.paused_wall_total;
+        if let Some(pause_start) = self.pause_started_at {
+            paused += pause_start.elapsed();
+        }
+        started.elapsed().saturating_sub(paused)
+    }
+
+    /// Advance last_presentation to wall time when the backend
+    /// has gone quiet (static screen). Never moves backwards.
+    fn advance_to_wall_clock(&mut self) {
+        let wall = self.wall_presentation();
+        if wall > self.last_presentation {
+            self.last_presentation = wall;
+        }
+    }
+
+    /// Begin recording `region` (source-relative crop; its size is
+    /// the spool canvas for the whole take). Idle only.
+    pub fn start(&mut self, region: Region) -> Result<(), SessionError> {
+        if self.state != SessionState::Idle {
+            return Err(self.invalid("start recording"));
+        }
+        if region.is_empty() {
+            return Err(SessionError::InvalidState(
+                "cannot start recording an empty region".to_string(),
+            ));
+        }
+        std::fs::create_dir_all(&self.config.spool_dir)?;
+        std::fs::create_dir_all(&self.config.save_dir)?;
+
+        // Unique timestamped spool file; create_new semantics via
+        // create_spool_file, retrying on a name collision.
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let mut spool_path = None;
+        let mut spool_file = None;
+        for _ in 0..16 {
+            let name = format!(
+                "croploop_{}_{:09}_{}.clsp",
+                stamp.as_secs(),
+                stamp.subsec_nanos(),
+                unique_suffix()
+            );
+            let candidate = self.config.spool_dir.join(name);
+            match create_spool_file(&candidate) {
+                Ok(file) => {
+                    spool_path = Some(candidate);
+                    spool_file = Some(file);
+                    break;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if !msg.contains("exists") && !msg.contains("Exists") {
+                        return Err(SessionError::Spool(msg));
+                    }
+                }
+            }
+        }
+        let (spool_path, spool_file) = match (spool_path, spool_file) {
+            (Some(p), Some(f)) => (p, f),
+            _ => {
+                return Err(SessionError::Spool(
+                    "could not create a unique spool file".to_string(),
+                ))
+            }
+        };
+        let writer = SpoolWriter::with_cap_bytes(spool_file, region, self.config.spool_cap_bytes)
+            .map_err(|e| {
+            let _ = std::fs::remove_file(&spool_path);
+            SessionError::Spool(e.to_string())
+        })?;
+
+        if let Err(e) = self.backend.start(CaptureConfig {
+            crop: region,
+            cursor_enabled: self.config.cursor_enabled,
+            border: BorderPreference::default(),
+        }) {
+            drop(writer);
+            let _ = std::fs::remove_file(&spool_path);
+            let msg = e.to_string();
+            self.emit(SessionEvent::Error(msg.clone()));
+            return Err(SessionError::Capture(msg));
+        }
+
+        self.writer = Some(writer);
+        self.spool_path = Some(spool_path);
+        self.take_region = Some(region);
+        self.result = None;
+        self.dropped_frames = 0;
+        self.frames_written = 0;
+        self.cap_warned = false;
+        self.paused_total = Duration::ZERO;
+        self.pause_anchor_pts = None;
+        self.last_raw_pts = None;
+        self.last_presentation = Duration::ZERO;
+        self.started_at = Some(Instant::now());
+        self.pause_started_at = None;
+        self.paused_wall_total = Duration::ZERO;
+        self.stop_reason = "user".to_string();
+        self.queue.clear();
+        self.queue_bytes = 0;
+        self.limiter = HoldNewestLimiter::new(f64::from(self.config.fps));
+        self.limiter.start(0.0);
+        self.set_state(SessionState::Recording);
+        Ok(())
+    }
+
+    /// Move the capture frame. The size is locked for the take: a
+    /// different size is clamped back to the take size, keeping
+    /// the new x/y.
+    pub fn set_crop(&mut self, region: Region) {
+        let region = match self.take_region {
+            Some(take) => Region::new(region.x, region.y, take.width, take.height),
+            None => region,
+        };
+        self.backend.set_crop(region);
+    }
+
+    fn enqueue(&mut self, emitted: Vec<(f64, Vec<u8>)>) {
+        for (pts_secs, bgra) in emitted {
+            if self.queue_bytes + bgra.len() > self.config.queue_cap_bytes {
+                // Queue full: drop the incoming frame rather than
+                // blocking capture or growing without bound. Its
+                // timestamp still advanced the timeline, so the
+                // next written frame's delay carries the gap.
+                self.dropped_frames += 1;
+                continue;
+            }
+            self.queue_bytes += bgra.len();
+            let pts_cs = (pts_secs * 100.0).round().max(0.0) as u64;
+            self.queue.push_back((pts_cs, bgra));
+        }
+    }
+
+    fn drain_queue(&mut self) -> Result<DrainOutcome, SessionError> {
+        while let Some((pts_cs, bgra)) = self.queue.pop_front() {
+            self.queue_bytes -= bgra.len();
+            let (outcome, bytes) = {
+                let writer = self.writer.as_mut().ok_or_else(|| {
+                    SessionError::Spool("spool writer missing while recording".to_string())
+                })?;
+                let outcome = writer
+                    .write_frame(pts_cs, &bgra, OverlayMetadata::default())
+                    .map_err(|e| SessionError::Spool(e.to_string()))?;
+                (outcome, writer.bytes_written())
+            };
+            match outcome {
+                WriteOutcome::Written => self.frames_written += 1,
+                WriteOutcome::WrittenWarnCap => {
+                    self.frames_written += 1;
+                    if !self.cap_warned {
+                        self.cap_warned = true;
+                        let cap = self.config.spool_cap_bytes;
+                        self.emit(SessionEvent::CapWarning { bytes, cap });
+                    }
+                }
+                WriteOutcome::CapReached => {
+                    // This frame and anything queued behind it are
+                    // refused; the spool so far is complete.
+                    self.dropped_frames += 1 + self.queue.len() as u64;
+                    self.queue.clear();
+                    self.queue_bytes = 0;
+                    return Ok(DrainOutcome::CapReached);
+                }
+            }
+        }
+        Ok(DrainOutcome::Ok)
+    }
+
+    /// Close the spool and backend, landing in Encoding. Returns
+    /// whether the spool cap was hit while flushing. The caller
+    /// emits the specific stop event (if any) and StateChanged.
+    fn finalize_to_encoding(&mut self, flush_limiter: bool) -> Result<bool, SessionError> {
+        // The stop clock is now, not the last frame: a static tail
+        // is carried by the final frame's delay (plan §7).
+        self.advance_to_wall_clock();
+        let mut capped = false;
+        if flush_limiter {
+            let emitted = self.limiter.flush();
+            self.enqueue(emitted);
+            capped = matches!(self.drain_queue()?, DrainOutcome::CapReached);
+        }
+        let stop_cs = (self.last_presentation.as_secs_f64() * 100.0).round() as u64;
+        let finish_result = match self.writer.take() {
+            Some(writer) => writer
+                .finish(stop_cs)
+                .map(|_| ())
+                .map_err(|e| SessionError::Spool(e.to_string())),
+            None => Ok(()),
+        };
+        self.backend.stop();
+        self.state = SessionState::Encoding;
+        finish_result?;
+        Ok(capped)
+    }
+
+    fn handle_source_lost(&mut self, message: String) -> Result<(), SessionError> {
+        let has_frames =
+            self.frames_written > 0 || !self.queue.is_empty() || self.limiter.has_held();
+        if !has_frames {
+            // Nothing recorded: discard the empty spool.
+            self.backend.stop();
+            drop(self.writer.take());
+            if let Some(path) = self.spool_path.take() {
+                let _ = std::fs::remove_file(path);
+            }
+            self.take_region = None;
+            self.emit(SessionEvent::Error(message.clone()));
+            self.set_state(SessionState::Idle);
+            return Err(SessionError::Capture(message));
+        }
+        self.stop_reason = "source_lost".to_string();
+        let capped = self.finalize_to_encoding(true)?;
+        self.emit(SessionEvent::SourceLost(message));
+        if capped {
+            self.emit(SessionEvent::CapStop);
+        }
+        self.emit(SessionEvent::StateChanged(SessionState::Encoding));
+        Ok(())
+    }
+
+    /// One capture cycle: pull one frame (waiting up to `timeout`)
+    /// and process it. A no-op outside Recording/Paused.
+    ///
+    /// Recording: the frame's pts becomes pause-excluded
+    /// presentation time, passes the fps limiter and the
+    /// byte-capped queue into the spool. Spool cap, safety duration
+    /// and source loss all finalize stop-and-save into Encoding.
+    /// Paused: frames are pulled and discarded so the pause
+    /// interval can be excluded on resume.
+    pub fn pump(&mut self, timeout: Duration) -> Result<(), SessionError> {
+        match self.state {
+            SessionState::Recording => self.pump_recording(timeout),
+            SessionState::Paused => self.pump_paused(timeout),
+            _ => Ok(()),
+        }
+    }
+
+    fn pump_paused(&mut self, timeout: Duration) -> Result<(), SessionError> {
+        match self.backend.next_frame(timeout) {
+            Ok(Some(frame)) => {
+                self.last_raw_pts = Some(match self.last_raw_pts {
+                    Some(last) => last.max(frame.pts),
+                    None => frame.pts,
+                });
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(CaptureError::SourceLost(msg)) => self.handle_source_lost(msg),
+            Err(e) => Err(SessionError::Capture(e.to_string())),
+        }
+    }
+
+    fn pump_recording(&mut self, timeout: Duration) -> Result<(), SessionError> {
+        let frame = match self.backend.next_frame(timeout) {
+            Ok(frame) => frame,
+            Err(CaptureError::SourceLost(msg)) => return self.handle_source_lost(msg),
+            Err(e) => return Err(SessionError::Capture(e.to_string())),
+        };
+
+        let Some(frame) = frame else {
+            // Static-screen tick: no new frame, but time still
+            // passes. Advance presentation to wall clock, emit a
+            // held frame whose tick has arrived, and enforce the
+            // safety stop even though no frames are arriving.
+            self.advance_to_wall_clock();
+            let emitted = self
+                .limiter
+                .poll(self.last_presentation.as_secs_f64() + LIMITER_EPSILON_SECS);
+            self.enqueue(emitted);
+            if matches!(self.drain_queue()?, DrainOutcome::CapReached) {
+                self.stop_reason = "spool_cap".to_string();
+                self.finalize_to_encoding(false)?;
+                self.emit(SessionEvent::CapStop);
+                self.emit(SessionEvent::StateChanged(SessionState::Encoding));
+            } else if self.last_presentation >= self.config.max_duration {
+                self.stop_reason = "safety_stop".to_string();
+                let capped = self.finalize_to_encoding(true)?;
+                self.emit(SessionEvent::SafetyStop);
+                if capped {
+                    self.stop_reason = "spool_cap".to_string();
+                    self.emit(SessionEvent::CapStop);
+                }
+                self.emit(SessionEvent::StateChanged(SessionState::Encoding));
+            }
+            return Ok(());
+        };
+
+        self.last_raw_pts = Some(match self.last_raw_pts {
+            Some(last) => last.max(frame.pts),
+            None => frame.pts,
+        });
+        let presentation = frame
+            .pts
+            .saturating_sub(self.paused_total)
+            .max(self.last_presentation);
+        self.last_presentation = presentation;
+
+        let take = self.take_region.unwrap_or(frame.region);
+        let size_ok = frame.region.width == take.width
+            && frame.region.height == take.height
+            && frame.bgra.len() == (take.width * take.height * 4) as usize;
+        let mut capped = false;
+        if size_ok {
+            let emitted = self.limiter.offer(
+                presentation.as_secs_f64() + LIMITER_EPSILON_SECS,
+                frame.bgra,
+            );
+            self.enqueue(emitted);
+            capped = matches!(self.drain_queue()?, DrainOutcome::CapReached);
+        } else {
+            // Crop clamped at a monitor edge: the canvas size is
+            // fixed for the take, so skip and count it. The
+            // timeline still advanced via last_presentation.
+            self.dropped_frames += 1;
+        }
+
+        if capped {
+            self.stop_reason = "spool_cap".to_string();
+            self.finalize_to_encoding(false)?;
+            self.emit(SessionEvent::CapStop);
+            self.emit(SessionEvent::StateChanged(SessionState::Encoding));
+        } else if presentation >= self.config.max_duration {
+            self.stop_reason = "safety_stop".to_string();
+            let capped = self.finalize_to_encoding(true)?;
+            self.emit(SessionEvent::SafetyStop);
+            if capped {
+                self.stop_reason = "spool_cap".to_string();
+                self.emit(SessionEvent::CapStop);
+            }
+            self.emit(SessionEvent::StateChanged(SessionState::Encoding));
+        }
+        Ok(())
+    }
+
+    /// Pause recording. Any held frame is flushed to the spool
+    /// first so the last change before pausing is kept. If that
+    /// flush hits the spool cap, the take finalizes to Encoding
+    /// instead (CapStop event).
+    pub fn pause(&mut self) -> Result<(), SessionError> {
+        if self.state != SessionState::Recording {
+            return Err(self.invalid("pause"));
+        }
+        self.pause_anchor_pts = self.last_raw_pts;
+        let emitted = self.limiter.flush();
+        self.enqueue(emitted);
+        if matches!(self.drain_queue()?, DrainOutcome::CapReached) {
+            self.stop_reason = "spool_cap".to_string();
+            self.finalize_to_encoding(false)?;
+            self.emit(SessionEvent::CapStop);
+            self.emit(SessionEvent::StateChanged(SessionState::Encoding));
+            return Ok(());
+        }
+        self.pause_started_at = Some(Instant::now());
+        self.set_state(SessionState::Paused);
+        Ok(())
+    }
+
+    /// Resume recording: the paused interval is excluded from
+    /// presentation time and the limiter restarts so the next frame
+    /// emits immediately.
+    pub fn resume(&mut self) -> Result<(), SessionError> {
+        if self.state != SessionState::Paused {
+            return Err(self.invalid("resume"));
+        }
+        if let (Some(anchor), Some(last)) = (self.pause_anchor_pts, self.last_raw_pts) {
+            self.paused_total += last.saturating_sub(anchor);
+        }
+        self.pause_anchor_pts = None;
+        if let Some(pause_start) = self.pause_started_at.take() {
+            self.paused_wall_total += pause_start.elapsed();
+        }
+        self.limiter.start(self.last_presentation.as_secs_f64());
+        self.set_state(SessionState::Recording);
+        Ok(())
+    }
+
+    /// Stop recording and close the spool (Encoding). The stop
+    /// clock is the last presentation time, so a static tail is
+    /// carried by the final frame's delay.
+    pub fn stop(&mut self) -> Result<(), SessionError> {
+        if !matches!(self.state, SessionState::Recording | SessionState::Paused) {
+            return Err(self.invalid("stop"));
+        }
+        let capped = self.finalize_to_encoding(true)?;
+        if capped {
+            self.stop_reason = "spool_cap".to_string();
+            self.emit(SessionEvent::CapStop);
+        }
+        self.emit(SessionEvent::StateChanged(SessionState::Encoding));
+        Ok(())
+    }
+
+    /// Abandon the recording: stop capture, delete the spool,
+    /// back to Idle. Recording/Paused only.
+    pub fn cancel_discard(&mut self) -> Result<(), SessionError> {
+        if !matches!(self.state, SessionState::Recording | SessionState::Paused) {
+            return Err(self.invalid("cancel and discard"));
+        }
+        self.backend.stop();
+        drop(self.writer.take());
+        if let Some(path) = self.spool_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+        self.take_region = None;
+        self.queue.clear();
+        self.queue_bytes = 0;
+        self.set_state(SessionState::Idle);
+        Ok(())
+    }
+
+    /// Set (or clear) the explicit GIF output path used by the
+    /// next encode. The ask-first dialog calls this after Stop;
+    /// clearing returns to auto-naming in the save folder.
+    pub fn set_output_path(&mut self, path: Option<PathBuf>) {
+        self.config.output_path = path;
+    }
+
+    /// Encode the closed spool to a GIF: the explicit
+    /// `output_path` when set, otherwise auto-named in the save
+    /// folder. Encoding only. Cancelling (progress returning
+    /// `false`) removes the partial GIF, keeps the spool and stays
+    /// in Encoding so encode can be retried.
+    pub fn encode(
+        &mut self,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<TakeResult, SessionError> {
+        if self.state != SessionState::Encoding {
+            return Err(self.invalid("encode"));
+        }
+        let spool = self
+            .spool_path
+            .clone()
+            .ok_or_else(|| SessionError::Spool("no spool to encode".to_string()))?;
+        let out = match &self.config.output_path {
+            Some(path) => path.clone(),
+            None => {
+                std::fs::create_dir_all(&self.config.save_dir)?;
+                auto_save_path(&self.config.save_dir, SystemTime::now())
+            }
+        };
+        let quality = self.config.quality;
+
+        let events = &mut self.events;
+        let mut reporting = |done: u64, total: u64| {
+            events(SessionEvent::EncodeProgress {
+                frames_done: done,
+                frames_total: total,
+            });
+            progress(done, total)
+        };
+        match encode_spool_file(&spool, &out, quality, false, &mut reporting) {
+            Ok(mut result) => {
+                result.dropped_frames = self.dropped_frames;
+                result.fps = self.config.fps;
+                if let Some(region) = self.take_region {
+                    result.region = region;
+                }
+                result.stop_reason = self.stop_reason.clone();
+                self.result = Some(result.clone());
+                self.state = SessionState::Result;
+                self.emit(SessionEvent::EncodeFinished(result.clone()));
+                self.emit(SessionEvent::StateChanged(SessionState::Result));
+                Ok(result)
+            }
+            Err(SessionError::Cancelled) => {
+                self.emit(SessionEvent::EncodeCancelled);
+                Err(SessionError::Cancelled)
+            }
+            Err(e) => {
+                self.emit(SessionEvent::Error(e.to_string()));
+                Err(e)
+            }
+        }
+    }
+
+    /// Re-export the result one quality step smaller
+    /// (Sharp → Balanced → Small; already Small thins every other
+    /// frame, merging delays). The existing GIF is replaced only
+    /// when the new one is no larger; otherwise the current result
+    /// is kept and returned unchanged. Result only.
+    pub fn reexport_smaller(
+        &mut self,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<TakeResult, SessionError> {
+        if self.state != SessionState::Result {
+            return Err(self.invalid("re-export smaller"));
+        }
+        let current = self
+            .result
+            .clone()
+            .ok_or_else(|| SessionError::InvalidState("no result to re-export".to_string()))?;
+        let (quality, thin) = match quality_step_down(current.quality) {
+            Some(q) => (q, false),
+            None => (Quality::Small, true),
+        };
+        // Encode beside the GIF, then swap only if smaller-or-equal.
+        let temp_out = current
+            .gif_path
+            .with_extension(format!("reexport-{}.gif", unique_suffix()));
+        let events = &mut self.events;
+        let mut reporting = |done: u64, total: u64| {
+            events(SessionEvent::EncodeProgress {
+                frames_done: done,
+                frames_total: total,
+            });
+            progress(done, total)
+        };
+        let encoded = encode_spool_file(
+            &current.spool_path,
+            &temp_out,
+            quality,
+            thin,
+            &mut reporting,
+        );
+        let mut new_result = match encoded {
+            Ok(r) => r,
+            Err(SessionError::Cancelled) => {
+                self.emit(SessionEvent::EncodeCancelled);
+                return Err(SessionError::Cancelled);
+            }
+            Err(e) => {
+                self.emit(SessionEvent::Error(e.to_string()));
+                return Err(e);
+            }
+        };
+        if new_result.size_bytes > current.size_bytes {
+            let _ = std::fs::remove_file(&temp_out);
+            return Ok(current);
+        }
+        std::fs::rename(&temp_out, &current.gif_path)?;
+        new_result.gif_path = current.gif_path.clone();
+        new_result.dropped_frames = self.dropped_frames;
+        new_result.fps = current.fps;
+        new_result.region = current.region;
+        new_result.stop_reason = current.stop_reason.clone();
+        self.result = Some(new_result.clone());
+        self.emit(SessionEvent::EncodeFinished(new_result.clone()));
+        self.emit(SessionEvent::StateChanged(SessionState::Result));
+        Ok(new_result)
+    }
+
+    /// Delete the take (GIF if produced, plus spool) and return to
+    /// Idle. Encoding/Result only.
+    pub fn discard_take(&mut self) -> Result<(), SessionError> {
+        if !matches!(self.state, SessionState::Encoding | SessionState::Result) {
+            return Err(self.invalid("discard take"));
+        }
+        if let Some(result) = self.result.take() {
+            let _ = std::fs::remove_file(&result.gif_path);
+        }
+        if let Some(path) = self.spool_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+        self.take_region = None;
+        self.set_state(SessionState::Idle);
+        Ok(())
+    }
+}

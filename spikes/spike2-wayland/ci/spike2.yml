@@ -1,0 +1,120 @@
+# CropLoop Spike 2: Wayland portal probe in headless GNOME/KDE.
+# Parent: copy to .github/workflows/spike2.yml in the repo. Assumes the
+# spike lives at spikes/spike2-wayland/ in the repo; adjust SPIKE_DIR
+# if the layout differs.
+#
+# Matrix rationale:
+# - ubuntu-24.04 jobs are the FALLBACK case (GNOME 46 / portal 1.18:
+#   no host Registry, no GNOME GlobalShortcuts backend). ubuntu-latest
+#   is also 24.04 today; pinned explicitly so the fallback stays
+#   reproducible when latest moves on.
+# - fedora container jobs are the CURRENT case (GNOME 48+/KDE 6,
+#   portal >= 1.20: Registry + GlobalShortcuts should exist).
+# The probe exits 0 when detection completes; findings are in the
+# uploaded JSON artifacts, not the job colour.
+name: spike2-wayland
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "spikes/spike2-wayland/**"
+      - ".github/workflows/spike2.yml"
+
+env:
+  SPIKE_DIR: spikes/spike2-wayland
+
+jobs:
+  gnome-ubuntu2404-fallback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GNOME + portal + PipeWire
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            gnome-shell xdg-desktop-portal xdg-desktop-portal-gnome \
+            pipewire wireplumber dbus python3-pip python3-dbusmock \
+            desktop-file-utils
+          python3 -m pip install --break-system-packages dbus-next dbus-fast
+      - name: Run headless GNOME probe
+        run: bash "$SPIKE_DIR/scripts/run-gnome.sh"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: spike2-gnome-ubuntu2404
+          path: ${{ env.SPIKE_DIR }}/out/
+
+  gnome-fedora-current:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    container:
+      image: fedora:latest
+      options: --privileged
+    steps:
+      - name: Bootstrap git for checkout
+        run: dnf install -y git tar
+      - uses: actions/checkout@v4
+      - name: Install GNOME + portal + PipeWire
+        run: |
+          dnf install -y \
+            gnome-shell xdg-desktop-portal xdg-desktop-portal-gnome \
+            pipewire wireplumber dbus-daemon dbus-tools python3-pip \
+            python3-dbusmock desktop-file-utils mesa-dri-drivers \
+            mesa-libEGL procps-ng
+          python3 -m pip install --break-system-packages dbus-next dbus-fast
+      - name: Run headless GNOME probe
+        run: bash "$SPIKE_DIR/scripts/run-gnome.sh"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: spike2-gnome-fedora
+          path: ${{ env.SPIKE_DIR }}/out/
+
+  kde-ubuntu2404:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install KWin + portal + PipeWire
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            kwin-wayland xdg-desktop-portal xdg-desktop-portal-kde \
+            pipewire wireplumber dbus python3-pip python3-dbusmock \
+            desktop-file-utils
+          python3 -m pip install --break-system-packages dbus-next dbus-fast
+      - name: Run headless KDE probe
+        run: bash "$SPIKE_DIR/scripts/run-kde.sh"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: spike2-kde-ubuntu2404
+          path: ${{ env.SPIKE_DIR }}/out/
+
+  kde-fedora-current:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    container:
+      image: fedora:latest
+      options: --privileged
+    steps:
+      - name: Bootstrap git for checkout
+        run: dnf install -y git tar
+      - uses: actions/checkout@v4
+      - name: Install KWin + portal + PipeWire
+        run: |
+          dnf install -y \
+            kwin xdg-desktop-portal xdg-desktop-portal-kde \
+            pipewire wireplumber dbus-daemon dbus-tools python3-pip \
+            python3-dbusmock desktop-file-utils mesa-dri-drivers \
+            mesa-libEGL procps-ng
+          python3 -m pip install --break-system-packages dbus-next dbus-fast
+      - name: Run headless KDE probe
+        run: bash "$SPIKE_DIR/scripts/run-kde.sh"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: spike2-kde-fedora
+          path: ${{ env.SPIKE_DIR }}/out/

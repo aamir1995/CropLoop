@@ -1,0 +1,349 @@
+{
+  "environment": {
+    "gifski": "gifski 1.34.0",
+    "cpu_count": 4
+  },
+  "clips": {
+    "terminal": {
+      "meta": {
+        "name": "terminal",
+        "fps": 10,
+        "duration_s": 30.0,
+        "width": 800,
+        "height": 450
+      },
+      "encoders": {
+        "dirty-rect": {
+          "bytes": 28657,
+          "encode_s": 2.879381182999964,
+          "frames_in": 300,
+          "frames_out": 119,
+          "coalesced": 181,
+          "ssim_mean": 0.9953,
+          "ssim_min": 0.9774,
+          "psnr_mean_db": 39.37,
+          "decoded_frames": 119,
+          "gradient_energy_ratio": 0.942,
+          "peak_rss_mb_process": 1254.9
+        },
+        "pillow-naive": {
+          "bytes": 542996,
+          "encode_s": 16.182489185999998,
+          "frames_in": 300,
+          "frames_out": 300,
+          "coalesced": 0,
+          "ssim_mean": 0.9991,
+          "ssim_min": 0.9804,
+          "psnr_mean_db": 63.5,
+          "decoded_frames": 119,
+          "gradient_energy_ratio": 1.0,
+          "peak_rss_mb_process": 1311.9
+        },
+        "gifski-q90": {
+          "bytes": 69619,
+          "encode_s": 15.517899262000014,
+          "frames_in": 300,
+          "frames_out": null,
+          "coalesced": null,
+          "ssim_mean": 0.9997,
+          "ssim_min": 0.9923,
+          "psnr_mean_db": 57.05,
+          "decoded_frames": 121,
+          "gradient_energy_ratio": 1.002,
+          "peak_rss_mb_process": 1311.9
+        },
+        "gifski-q70": {
+          "bytes": 31896,
+          "encode_s": 14.016262446999974,
+          "frames_in": 300,
+          "frames_out": null,
+          "coalesced": null,
+          "ssim_mean": 0.9994,
+          "ssim_min": 0.9922,
+          "psnr_mean_db": 49.6,
+          "decoded_frames": 122,
+          "gradient_energy_ratio": 1.005,
+          "peak_rss_mb_process": 1311.9
+        },
+        "gifski-q90-fast": {
+          "bytes": 61657,
+          "encode_s": 12.265054712999984,
+          "frames_in": 300,
+          "frames_out": null,
+          "coalesced": null,
+          "ssim_mean": 0.9997,
+          "ssim_min": 0.9923,
+          "psnr_mean_db": 56.97,
+          "decoded_frames": 121,
+          "gradient_energy_ratio": 1.001,
+          "peak_rss_mb_process": 1311.9
+        },
+        "gifski-q80-m60": {
+          "bytes": 51939,
+          "encode_s": 14.168483084999991,
+          "frames_in": 300,
+          "frames_out": null,
+          "coalesced": null,
+          "ssim_mean": 0.9996,
+          "ssim_min": 0.9923,
+          "psnr_mean_db": 52.87,
+          "decoded_frames": 122,
+          "gradient_energy_ratio": 1.005,
+          "peak_rss_mb_process": 1311.9
+        }
+      }
+    },
+    "docs": {
+      "meta": {
+        "name": "docs",
+        "fps": 10,
+        "duration_s": 30.0,
+        "width": 800,
+        "height": 450
+      },
+      "encoders": {
+        "dirty-rect": {
+          "bytes": 1402407,
+          "encode_s": 5.25390556900004,
+          "frames_in": 300,
+          "frames_out": 116,
+          "coalesced": 184,
+          "ssim_mean": 0.9946,
+          "ssim_min": 0.9754,
+          "psnr_mean_db": 39.23,
+          "decoded_frames": 116,
+          "gradient_energy_ratio": 0.99,
+          "peak_rss_mb_process": 1311.9
+        },
+        "pillow-naive": {
+          "bytes": 1891166,
+          "encode_s": 18.740798348,
+          "frames_in": 300,
+          "frames_out": 300,
+          "coalesced": 0,
+          "ssim_mean": 0.9977,
+          "ssim_min": 0.9859,
+          "psnr_mean_db": 56.86,
+          "decoded_frames": 116,
+          "gradient_energy_ratio": 1.0,
+          "peak_rss_mb_process": 1311.9
+        },
+        "gifski-q90": {
+          "bytes": 1952990,
+          "encode_s": 17.002038266,
+          "frames_in": 300,
+          "frames_out": null,
+          "coalesced": null,
+          "ssim_mean": 0.9958,
+          "ssim_min": 0.9785,
+          "psnr_mean_db": 54.5,
+          "decoded_frames": 126,
+          "gradient_energy_ratio": 1.01,
+          "peak_rss_mb_process": 1311.9
+        },
+        "gifski-q70": {
+          "bytes": 1324938,
+          "encode_s": 16.92106019099998,
+          "frames_in": 300,
+          "frames_out": null,
+          "coalesced": null,
+          "ssim_mean": 0.9844,
+          "ssim_min": 0.9577,
+          "psnr_mean_db": 45.63,
+          "decoded_frames": 125,
+          "gradient_energy_ratio": 1.072,
+          "peak_rss_mb_process": 1311.9
+        },
+        "gifski-q90-fast": {
+          "bytes": 1928046,
+          "encode_s": 15.386364740000033,
+          "frames_in": 300,
+          "frames_out": null,
+          "coalesced": null,
+          "ssim_mean": 0.9954,
+          "ssim_min": 0.9761,
+          "psnr_mean_db": 53.52,
+          "decoded_frames": 126,
+          "gradient_energy_ratio": 1.013,
+          "peak_rss_mb_process": 1311.9
+        },
+        "gifski-q80-m60": {
+          "bytes": 1486133,
+          "encode_s": 18.64910888999998,
+          "frames_in": 300,
+          "frames_out": null,
+          "coalesced": null,
+          "ssim_mean": 0.9875,
+          "ssim_min": 0.9647,
+          "psnr_mean_db": 47.58,
+          "decoded_frames": 125,
+          "gradient_energy_ratio": 1.058,
+          "peak_rss_mb_process": 1311.9
+        }
+      }
+    },
+    "smooth": {
+      "meta": {
+        "name": "smooth",
+        "fps": 15,
+        "duration_s": 10.0,
+        "width": 800,
+        "height": 450
+      },
+      "encoders": {
+        "dirty-rect": {
+          "bytes": 6452083,
+          "encode_s": 15.70511254500002,
+          "frames_in": 150,
+          "frames_out": 150,
+          "coalesced": 0,
+          "ssim_mean": 0.8629,
+          "ssim_min": 0.8273,
+          "psnr_mean_db": 29.05,
+          "decoded_frames": 150,
+          "gradient_energy_ratio": 1.078,
+          "peak_rss_mb_process": 1311.9
+        },
+        "pillow-naive": {
+          "bytes": 6556486,
+          "encode_s": 46.9601282509999,
+          "frames_in": 150,
+          "frames_out": 150,
+          "coalesced": 0,
+          "ssim_mean": 0.8857,
+          "ssim_min": 0.8495,
+          "psnr_mean_db": 29.98,
+          "decoded_frames": 150,
+          "gradient_energy_ratio": 1.022,
+          "peak_rss_mb_process": 1359.7
+        },
+        "gifski-q90": {
+          "bytes": 14593390,
+          "encode_s": 48.76795177600002,
+          "frames_in": 150,
+          "frames_out": null,
+          "coalesced": null,
+          "ssim_mean": 0.8233,
+          "ssim_min": 0.7878,
+          "psnr_mean_db": 30.98,
+          "decoded_frames": 150,
+          "gradient_energy_ratio": 3.851,
+          "peak_rss_mb_process": 1359.7
+        },
+        "gifski-q70": {
+          "bytes": 8054626,
+          "encode_s": 41.05440764399998,
+          "frames_in": 150,
+          "frames_out": null,
+          "coalesced": null,
+          "ssim_mean": 0.8312,
+          "ssim_min": 0.792,
+          "psnr_mean_db": 30.45,
+          "decoded_frames": 150,
+          "gradient_energy_ratio": 2.656,
+          "peak_rss_mb_process": 1359.7
+        },
+        "gifski-q90-fast": {
+          "bytes": 14552742,
+          "encode_s": 25.16947700000003,
+          "frames_in": 150,
+          "frames_out": null,
+          "coalesced": null,
+          "ssim_mean": 0.8125,
+          "ssim_min": 0.7732,
+          "psnr_mean_db": 30.78,
+          "decoded_frames": 150,
+          "gradient_energy_ratio": 4.029,
+          "peak_rss_mb_process": 1359.7
+        },
+        "gifski-q80-m60": {
+          "bytes": 6892383,
+          "encode_s": 28.61930255499999,
+          "frames_in": 150,
+          "frames_out": null,
+          "coalesced": null,
+          "ssim_mean": 0.8152,
+          "ssim_min": 0.7787,
+          "psnr_mean_db": 30.07,
+          "decoded_frames": 150,
+          "gradient_energy_ratio": 3.186,
+          "peak_rss_mb_process": 1359.7
+        }
+      }
+    }
+  },
+  "spool": {
+    "png": {
+      "bytes": 147840,
+      "chunks": 300,
+      "write_s": 2.4360554200000024,
+      "read_s": 0.742,
+      "frames_back": 300,
+      "truncated": false,
+      "reexport_s": 2.44,
+      "reexport_bytes": 28657
+    },
+    "webp-lossless": {
+      "bytes": 58340,
+      "chunks": 300,
+      "write_s": 2.7610691500000257,
+      "read_s": 2.777,
+      "frames_back": 300,
+      "truncated": false,
+      "reexport_s": 1.38,
+      "reexport_bytes": 28657
+    },
+    "qoi": {
+      "bytes": 185032,
+      "chunks": 300,
+      "write_s": 3.6630097820000174,
+      "read_s": 0.344,
+      "frames_back": 300,
+      "truncated": false,
+      "reexport_s": 1.79,
+      "reexport_bytes": 28657
+    },
+    "qoi+zlib": {
+      "bytes": 94546,
+      "chunks": 300,
+      "write_s": 3.4022726360000206,
+      "read_s": 1.272,
+      "frames_back": 300,
+      "truncated": false,
+      "reexport_s": 1.35,
+      "reexport_bytes": 28657
+    },
+    "docs-png": {
+      "bytes": 1956761,
+      "chunks": 300,
+      "write_s": 3.48310569399996
+    },
+    "docs-qoi+zlib": {
+      "bytes": 1319761,
+      "chunks": 300,
+      "write_s": 22.372504233999962
+    }
+  },
+  "crash_recovery": {
+    "0.25": {
+      "recovered_frames": 55,
+      "truncated_detected": true,
+      "last_pts_s": 5.4
+    },
+    "0.5": {
+      "recovered_frames": 100,
+      "truncated_detected": true,
+      "last_pts_s": 9.9
+    },
+    "0.9": {
+      "recovered_frames": 200,
+      "truncated_detected": true,
+      "last_pts_s": 19.9
+    },
+    "0.999": {
+      "recovered_frames": 297,
+      "truncated_detected": false,
+      "last_pts_s": 29.6
+    }
+  }
+}

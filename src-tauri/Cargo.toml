@@ -1,0 +1,56 @@
+[package]
+name = "croploop"
+description = "CropLoop — tiny, frame-first, direct-to-GIF screen recorder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+default-run = "croploop"
+
+[lib]
+name = "croploop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# protocol-asset: serves the result-window GIF preview via
+# convertFileSrc (assetProtocol in tauri.conf.json, runtime scope).
+tauri = { version = "2", features = ["protocol-asset"] }
+croploop-core = { workspace = true }
+croploop-capture = { workspace = true }
+croploop-encode = { workspace = true }
+croploop-spool = { workspace = true }
+croploop-frame = { workspace = true }
+# Path dep (not workspace) so this crate does not need a root
+# workspace edit to pick up the M4 session crate.
+croploop-session = { path = "../crates/croploop-session" }
+# serde/serde_json (MIT OR Apache-2.0) are already transitive deps
+# of Tauri itself; declaring them here only names what the IPC
+# command payloads (ResultInfo/SettingsInfo/...) already compile
+# against. No new code enters the binary from this line.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Windows-only app wiring: recording hotkeys, single-instance
+# mutex, clipboard (CF_HDROP/CF_UNICODETEXT). The native frame and
+# capture backends carry their own windows deps in their crates.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Threading",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    # CreateMutexW is gated on this in the windows crate
+    # (SECURITY_ATTRIBUTES parameter type).
+    "Win32_Security",
+    # Ask-first native save dialog (comdlg32) and OS-version
+    # registry read for diagnostics. Same `windows` crate, no
+    # new dependency.
+    "Win32_UI_Controls_Dialogs",
+    "Win32_System_Registry",
+] }

@@ -1,0 +1,52 @@
+# CropLoop Spike 3 — native capture probe.
+# Parent: place this file at .github/workflows/spike3.yml in the repo.
+# It assumes the probe lives at spikes/spike3-capture/ in the repo root.
+# Findings are data: the probe exits 0 when detection completes, even
+# if capture was blocked by the CI environment; the JSON artifact is
+# the result either way.
+name: spike3-capture
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "spikes/spike3-capture/**"
+      - ".github/workflows/spike3.yml"
+
+jobs:
+  probe:
+    name: spike3 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build probe
+        timeout-minutes: 10
+        run: cargo build --release --manifest-path spikes/spike3-capture/Cargo.toml
+
+      - name: Run probe
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set +e
+          ./spikes/spike3-capture/target/release/spike3-capture --out spike3-result.json
+          code=$?
+          echo "probe exit code: $code"
+          cat spike3-result.json || echo "no result JSON produced"
+          exit $code
+
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spike3-result-${{ matrix.os }}
+          path: spike3-result.json
+          if-no-files-found: warn

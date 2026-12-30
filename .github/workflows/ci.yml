@@ -1,0 +1,104 @@
+# CropLoop CI. Parent: copy to .github/workflows/ci.yml.
+name: ci
+
+on:
+  push:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "src-tauri/**"
+      - "src/**"
+      - "index.html"
+      - "package.json"
+      - "package-lock.json"
+      - "vite.config.ts"
+      - "tsconfig.json"
+      - ".github/workflows/ci.yml"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "src-tauri/**"
+      - "src/**"
+      - "index.html"
+      - "package.json"
+      - "package-lock.json"
+      - "vite.config.ts"
+      - "tsconfig.json"
+      - ".github/workflows/ci.yml"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  engine:
+    name: engine (fmt/clippy/test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check (engine crates)
+        run: cargo fmt --all --check
+      - name: Clippy (engine crates)
+        run: >
+          cargo clippy
+          -p croploop-core -p croploop-capture
+          -p croploop-encode -p croploop-spool -p croploop-frame
+          -p croploop-session --all-targets -- -D warnings
+      - name: Test (engine crates)
+        run: >
+          cargo test
+          -p croploop-core -p croploop-capture
+          -p croploop-encode -p croploop-spool -p croploop-frame
+          -p croploop-session
+      - name: E2E smoke (M4 synthetic source -> spool -> GIF)
+        run: cargo run --release -p croploop-session --example smoke
+      - name: Benchmark (M1 engine, Spike 4 reproduction)
+        run: cargo run --release -p croploop-encode --example benchmark
+
+  frontend:
+    name: frontend (typecheck/build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+
+  windows-app:
+    name: windows app build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Generate placeholder icons (tauri-build needs icon.ico)
+        run: |
+          pip install pillow
+          python scripts/generate-icons.py
+      - name: Clippy (app crate)
+        run: cargo clippy -p croploop --all-targets -- -D warnings
+      - name: Build app (no bundle; release workflow bundles)
+        run: npx tauri build --no-bundle
+      - name: Frame self-test (M2 click-through, RAM, cold start)
+        run: cargo run --release -p croploop-frame --example frame_selftest
+      - name: Capture self-test (M3 WGC frames, crop, toggles)
+        run: cargo run --release -p croploop-capture --example capture_selftest

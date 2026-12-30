@@ -1,0 +1,74 @@
+# CropLoop release. Parent: copy to .github/workflows/release.yml.
+# Tag v* -> Windows NSIS installer + SHA256SUMS -> DRAFT release.
+# A human reviews and publishes; nothing ships automatically.
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version tag for the draft release (e.g. v0.2.0-beta.1)"
+        required: true
+        default: "v0.2.0-beta.1"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # Installer budget from docs/PLAN.md §4.
+  INSTALLER_BUDGET_BYTES: 20971520
+
+jobs:
+  windows-nsis:
+    name: windows NSIS installer + draft release
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      - name: Build NSIS installer
+        run: |
+          pip install pillow
+          python scripts/generate-icons.py
+          npx tauri build --bundles nsis
+
+      - name: Collect installer, checksum, size budget
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem -Recurse -Path target/release/bundle/nsis -Filter *.exe |
+            Select-Object -First 1
+          if (-not $installer) { throw "NSIS installer not found" }
+          New-Item -ItemType Directory -Force dist-release | Out-Null
+          Copy-Item $installer.FullName dist-release/
+          $name = $installer.Name
+          $hash = (Get-FileHash "dist-release/$name" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name" | Set-Content -Encoding ascii dist-release/SHA256SUMS
+          $size = $installer.Length
+          $mb = [math]::Round($size / 1MB, 2)
+          "Installer: $name" >> $env:GITHUB_STEP_SUMMARY
+          "Size: $size bytes ($mb MB), budget $env:INSTALLER_BUDGET_BYTES bytes" >> $env:GITHUB_STEP_SUMMARY
+          if ($size -gt [int64]$env:INSTALLER_BUDGET_BYTES) {
+            throw "Installer $size bytes exceeds 20 MB budget"
+          }
+
+      - name: Create draft release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.version || github.ref_name }}
+          draft: true
+          prerelease: ${{ contains(inputs.version || github.ref_name, '-') }}
+          generate_release_notes: true
+          files: |
+            dist-release/*.exe
+            dist-release/SHA256SUMS

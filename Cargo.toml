@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/croploop-core",
+    "crates/croploop-capture",
+    "crates/croploop-encode",
+    "crates/croploop-spool",
+    "crates/croploop-frame",
+    "crates/croploop-session",
+    "src-tauri",
+]
+# Spike probes are standalone throwaway crates with their own
+# manifests/lockfiles; keep them out of the product workspace.
+exclude = ["spikes"]
+
+[workspace.package]
+version = "0.2.0-beta.1"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+homepage = "https://github.com/aamir1995/CropLoop"
+repository = "https://github.com/aamir1995/CropLoop"
+
+[workspace.dependencies]
+croploop-core = { path = "crates/croploop-core" }
+croploop-capture = { path = "crates/croploop-capture" }
+croploop-encode = { path = "crates/croploop-encode" }
+croploop-spool = { path = "crates/croploop-spool" }
+croploop-frame = { path = "crates/croploop-frame" }
+croploop-session = { path = "crates/croploop-session" }
+
+[profile.release]
+# Size matters (installer budget ≤20 MB); keep symbols out of the
+# shipped binary. Panic behaviour stays unwind: capture/encode
+# threads must be able to fail without taking the app down.
+strip = true
+lto = "thin"
+codegen-units = 1

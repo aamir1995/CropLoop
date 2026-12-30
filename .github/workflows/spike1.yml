@@ -1,0 +1,52 @@
+# CropLoop Spike 1 — native frame click-through probe.
+# Parent: place this file at .github/workflows/spike1.yml in the repo.
+# It assumes the probe lives at spikes/spike1-frame/ in the repo root.
+name: spike1-frame
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "spikes/spike1-frame/**"
+      - ".github/workflows/spike1.yml"
+
+jobs:
+  probe:
+    name: spike1 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    # Hard cap: a hung GUI probe must not burn the job (default is 6 hours).
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build probe
+        timeout-minutes: 10
+        run: cargo build --release --manifest-path spikes/spike1-frame/Cargo.toml
+
+      - name: Run probe
+        # The probe exits non-zero if interior clicks are dropped; the
+        # JSON artifact is uploaded either way (next step is always()).
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set +e
+          ./spikes/spike1-frame/target/release/spike1-frame --out spike1-result.json
+          code=$?
+          echo "probe exit code: $code"
+          cat spike1-result.json || echo "no result JSON produced"
+          exit $code
+
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spike1-result-${{ matrix.os }}
+          path: spike1-result.json
+          if-no-files-found: warn
