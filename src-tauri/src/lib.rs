@@ -2925,12 +2925,19 @@ fn get_settings(shared: State<'_, Shared>) -> SettingsInfo {
 }
 
 /// Persist settings; they apply from the next recording.
-#[tauri::command]
+/// Resolves only with the actual outcome, like `recover_take`:
+/// `async` + no ack timeout, so a slow controller (busy behind a
+/// save dialogue, say) can never commit after the frontend has
+/// already reported failure and kept its older acknowledged
+/// settings as the base for the next patch. If the controller
+/// is gone the ack sender is dropped with the command and this
+/// rejects instead of hanging.
+#[tauri::command(async)]
 fn save_settings(settings: SettingsInfo, shared: State<'_, Shared>) -> Result<(), String> {
     let (ack_tx, ack_rx) = mpsc::channel();
     shared.send(ControllerCmd::SaveSettings(settings, ack_tx));
     ack_rx
-        .recv_timeout(Duration::from_secs(10))
+        .recv()
         .map_err(|_| "controller did not answer save_settings".to_string())?
 }
 
