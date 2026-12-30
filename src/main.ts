@@ -710,7 +710,12 @@ function renderBar(): void {
   const { phase, encoding } = ui;
   const recording = phase === "recording";
   const paused = phase === "paused";
-  const busy = recording || paused || encoding;
+  // Lock on the phase, not just the encoding flag: while the
+  // ask-before-saving dialogue is open the phase is already
+  // "encoding" but no encode is running yet, and Record then
+  // would discard the finished, unsaved take.
+  const encodingPhase = phase === "encoding" || encoding;
+  const busy = recording || paused || encodingPhase;
 
   const record = el<HTMLButtonElement>("#transport-record");
   record.disabled = busy;
@@ -727,12 +732,12 @@ function renderBar(): void {
   const dot = el<HTMLSpanElement>("#phase-dot");
   dot.className =
     "phase-dot" +
-    (recording ? " phase-recording" : paused ? " phase-paused" : encoding ? " phase-encoding" : "");
+    (recording ? " phase-recording" : paused ? " phase-paused" : encodingPhase ? " phase-encoding" : "");
   el<HTMLSpanElement>("#phase-label").textContent = recording
     ? "Recording"
     : paused
       ? "Paused"
-      : encoding
+      : encodingPhase
         ? "Encoding…"
         : phase === "result"
           ? "Ready — take shown above"
@@ -894,12 +899,22 @@ function renderRecovery(): void {
       recoveryBusy.add(recovery.spoolPath);
       paintRecoveryItem(recovery.spoolPath);
       setRecoveryStatus("Recovering recording…", "info", true);
-      void invoke("recover_take", { spoolPath: recovery.spoolPath }).catch((err) => {
-        recoveryBusy.delete(recovery.spoolPath);
-        paintRecoveryItem(recovery.spoolPath);
-        setRecoveryStatus(`Could not recover: ${errorText(err)}`, "error", true);
-      });
-      // Success arrives as ui-state-changed switching to the result view.
+      // The command resolves only with the actual outcome
+      // (encode started), and rejects when recovery does not
+      // start — e.g. the ask-before-saving dialogue was
+      // cancelled and the offer kept — so busy state is
+      // released then, not on mere dispatch.
+      void invoke("recover_take", { spoolPath: recovery.spoolPath })
+        .then(() => {
+          recoveryBusy.delete(recovery.spoolPath);
+        })
+        .catch((err) => {
+          recoveryBusy.delete(recovery.spoolPath);
+          paintRecoveryItem(recovery.spoolPath);
+          setRecoveryStatus(`Could not recover: ${errorText(err)}`, "error", true);
+        });
+      // Success also arrives as ui-state-changed switching to
+      // the result view, which prunes the offer from the list.
     });
     discardButton.addEventListener("click", () => {
       if (recoveryBusy.has(recovery.spoolPath)) return;

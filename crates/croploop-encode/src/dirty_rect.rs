@@ -217,13 +217,13 @@ impl Encoder for DirtyRectEncoder {
         if scaled.len() > sample_count {
             hist.add_bgra(&scaled[scaled.len() - 1].2);
         }
-        let entries = hist.entries();
+        let pre_thinning_entries = hist.entries();
         // Busy (video-like) content has tens of thousands of
         // distinct quantised colours; UI content a few thousand
         // (benchmark: motion/mixed/smooth ~90-105k, ui/docs <6k).
         // Busy content switches to the busy knobs: smaller palette,
         // perceptual change threshold, lower frame-rate cap.
-        let busy = settings.adaptive_palette && entries.len() > 16_384;
+        let busy = settings.adaptive_palette && pre_thinning_entries.len() > 16_384;
         let (max_colors, threshold, perceptual, max_fps) = if busy {
             (
                 settings.busy_max_colors,
@@ -241,6 +241,22 @@ impl Encoder for DirtyRectEncoder {
         };
         let (scaled, thinned) = thin_frames(scaled, max_fps);
         self.thinned = thinned;
+        // Palette coverage for retained frames: the pre-thinning
+        // samples above decide "busy", but thinning can retain a
+        // frame those samples skipped (its colour would map to
+        // the nearest sampled colour and could vanish). Add
+        // kept-frame samples to the same histogram — all of them
+        // when 16 or fewer are kept, else 16 evenly spaced plus
+        // the final kept frame — without respreading the
+        // existing sample indices.
+        let kept_samples = scaled.len().min(16);
+        for i in 0..kept_samples {
+            hist.add_bgra(&scaled[i * scaled.len() / kept_samples].2);
+        }
+        if scaled.len() > kept_samples {
+            hist.add_bgra(&scaled[scaled.len() - 1].2);
+        }
+        let entries = hist.entries();
         // One index is reserved for transparency.
         let max_palette = (max_colors - 1) as usize;
         let palette = build_palette(&entries, max_palette, grid);
@@ -473,6 +489,38 @@ mod tests {
                 .iter()
                 .any(|rgb| rgb.iter().all(|&c| c >= 240)),
             "palette retains the final frame's white: {gct:?}"
+        );
+    }
+
+    #[test]
+    fn palette_sampling_covers_retained_frames() {
+        // 18 frames at 5 cs, Balanced: pre-thinning palette
+        // samples skip frame 8, but thinning retains it (14
+        // frames kept). If kept-frame samples are not added to
+        // the histogram, frame 8's white maps to dark grey and
+        // the retained white frame vanishes.
+        let frames: Vec<EncodeFrame> = (0..18)
+            .map(|i| {
+                let level = if i == 8 {
+                    255
+                } else if i % 2 == 0 {
+                    16
+                } else {
+                    32
+                };
+                solid(16, 16, [level, level, level], 5)
+            })
+            .collect();
+        let (out, stats, _) = encode(frames, Quality::Balanced);
+        assert!(stats.frames_written >= 3, "white frame is written");
+        let gct_entries = 1usize << ((out[10] & 0x07) + 1);
+        let gct = &out[13..13 + gct_entries * 3];
+        assert!(
+            gct.as_chunks::<3>()
+                .0
+                .iter()
+                .any(|rgb| rgb.iter().all(|&c| c >= 240)),
+            "palette retains the retained frame's white: {gct:?}"
         );
     }
 

@@ -496,7 +496,7 @@ enum ControllerCmd {
     SaveSettings(SettingsInfo, Sender<Result<(), String>>),
     ReexportSmaller,
     RetryEncode,
-    RecoverTake(PathBuf),
+    RecoverTake(PathBuf, Sender<Result<(), String>>),
     DiscardRecovery(PathBuf),
     MarkOnboardingSeen(Sender<Result<(), String>>),
     SetOnboardingSeen(bool, Sender<Result<(), String>>),
@@ -1038,7 +1038,9 @@ impl Controller {
             }
             ControllerCmd::ReexportSmaller => self.reexport_smaller(),
             ControllerCmd::RetryEncode => self.retry_encode(),
-            ControllerCmd::RecoverTake(path) => self.recover_take(path),
+            ControllerCmd::RecoverTake(path, ack) => {
+                let _ = ack.send(self.recover_take(path));
+            }
             ControllerCmd::DiscardRecovery(path) => self.discard_recovery(&path),
             ControllerCmd::MarkOnboardingSeen(ack) => {
                 let _ = ack.send(self.set_onboarding_seen(true));
@@ -1306,7 +1308,15 @@ impl Controller {
     /// open on the recording view (elapsed clock + transport);
     /// frame-toolbar Record keeps the previous behaviour below.
     fn start_recording(&mut self, region: Region, keep_window: bool) {
-        if self.encoding || matches!(self.phase, Phase::Recording | Phase::Paused) {
+        if self.encoding
+            || matches!(
+                self.phase,
+                Phase::Recording | Phase::Paused | Phase::Encoding
+            )
+        {
+            // Phase::Encoding covers the ask-before-saving
+            // dialogue, where no encode runs yet: starting a new
+            // take then would discard the finished, unsaved one.
             self.report_error("already recording or encoding; Record ignored");
             self.frame_set_state(frame_state_for_phase(self.phase));
             return;
@@ -2059,25 +2069,35 @@ impl Controller {
         Some(canonical)
     }
 
-    fn recover_take(&mut self, spool_path: PathBuf) {
+    /// Start recovering a spool. The result is the actual
+    /// outcome for the frontend's busy state: `Err` whenever
+    /// recovery does not start (including a cancelled
+    /// ask-before-saving dialogue, which keeps the offer), so
+    /// the Recover/Discard buttons are released again.
+    fn recover_take(&mut self, spool_path: PathBuf) -> Result<(), String> {
         let Some(spool_path) = self.validated_recovery_path(&spool_path) else {
             self.report_error("recovery path is not a CropLoop spool; ignored");
-            return;
+            return Err("recovery path is not a CropLoop spool".into());
         };
-        if self.encoding || matches!(self.phase, Phase::Recording | Phase::Paused) {
+        if self.encoding
+            || matches!(
+                self.phase,
+                Phase::Recording | Phase::Paused | Phase::Encoding
+            )
+        {
             self.report_error("busy; recovery encode not started");
-            return;
+            return Err("busy; recovery encode not started".into());
         }
         // Choose the output before consuming the recovery offer,
         // so cancelling the ask-first dialog keeps the offer.
         let Some(out) = self.choose_output_path() else {
-            return;
+            return Err("save dialogue cancelled; recording kept for recovery".into());
         };
         if let Some(parent) = out.parent() {
             if !parent.as_os_str().is_empty() {
                 if let Err(e) = std::fs::create_dir_all(parent) {
                     self.report_error(&format!("creating save folder failed: {e}"));
-                    return;
+                    return Err(format!("creating save folder failed: {e}"));
                 }
             }
         }
@@ -2097,6 +2117,7 @@ impl Controller {
         self.snapshot.lock().expect("snapshot lock").result = None;
         self.phase = Phase::Encoding;
         self.spawn_file_encode(spool_path, out, self.settings.quality, false);
+        Ok(())
     }
 
     fn discard_recovery(&mut self, spool_path: &Path) {
@@ -2918,10 +2939,22 @@ fn get_recovery(shared: State<'_, Shared>) -> Vec<RecoveryInfo> {
     shared.snapshot().recovery
 }
 
-/// Encode a recovered spool; the window switches to the result view.
-#[tauri::command]
-fn recover_take(spool_path: String, shared: State<'_, Shared>) {
-    shared.send(ControllerCmd::RecoverTake(PathBuf::from(spool_path)));
+/// Encode a recovered spool; the window switches to the result
+/// view. Resolves only with the actual outcome (encode started)
+/// and rejects when recovery does not start, so the frontend
+/// can release its busy state. `async` + no ack timeout: the
+/// ask-before-saving dialogue may stay open as long as the user
+/// needs, and that wait must not freeze the window.
+#[tauri::command(async)]
+fn recover_take(spool_path: String, shared: State<'_, Shared>) -> Result<(), String> {
+    let (ack_tx, ack_rx) = mpsc::channel();
+    shared.send(ControllerCmd::RecoverTake(
+        PathBuf::from(spool_path),
+        ack_tx,
+    ));
+    ack_rx
+        .recv()
+        .map_err(|_| "controller did not answer recover_take".to_string())?
 }
 
 #[tauri::command]
