@@ -16,18 +16,6 @@ on:
       - "tsconfig.json"
       - ".github/workflows/ci.yml"
   pull_request:
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "crates/**"
-      - "src-tauri/**"
-      - "src/**"
-      - "index.html"
-      - "package.json"
-      - "package-lock.json"
-      - "vite.config.ts"
-      - "tsconfig.json"
-      - ".github/workflows/ci.yml"
 
 env:
   CARGO_TERM_COLOR: always
