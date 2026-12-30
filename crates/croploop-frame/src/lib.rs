@@ -382,6 +382,7 @@ mod stub {
     impl FrameHandle {
         pub fn show(&self) {}
         pub fn set_state(&self, _state: FrameState) {}
+        pub fn set_region_size(&self, _width: u32, _height: u32) {}
         pub fn close(&self) {}
     }
 

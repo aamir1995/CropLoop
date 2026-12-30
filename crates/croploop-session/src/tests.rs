@@ -522,9 +522,9 @@ fn encode_spool_file_thin_preserves_duration() {
     .unwrap();
     assert_eq!(full.duration, thin.duration);
     assert_eq!(thin.frames, 20); // spool frame count
-                                 // Small scales 160x90 by 2/3.
-    assert_eq!((thin.width, thin.height), (107, 60));
-    assert_eq!(gif_dims(&thin.gif_path), (107, 60));
+                                 // Small scales 160x90 by 1/2.
+    assert_eq!((thin.width, thin.height), (80, 45));
+    assert_eq!(gif_dims(&thin.gif_path), (80, 45));
     s.discard_take().unwrap();
 }
 

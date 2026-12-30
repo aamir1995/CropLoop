@@ -1,104 +1,174 @@
 # Encoder optimisation
 
-The dirty-rect encoder (`crates/croploop-encode`) after the first
-real-hardware test: 1920×1080 at 20 fps for 7–10 s of real content
-produced a 26 MB GIF. The synthetic 800×450 clips from Spike 4 /
-M1 are mostly static UI, which flatters a dirty-rect encoder; real
-content has grain, gradients and motion in every frame. This pass
-keeps the approved design (shared palette, no dithering,
-sub-rectangle diffs with transparency, coalescing) and adds lossy
-knobs that mostly eat grain and gradient churn rather than detail.
-No new dependencies.
+The dirty-rect encoder (`crates/croploop-encode`) after two
+optimisation passes. The first followed the initial real-hardware
+test (1920×1080 at 20 fps for 7–10 s of real content produced a
+26 MB GIF): lossy colour quantisation, a change threshold against
+the displayed frame, an adaptive palette, fitted colour-table/LZW
+sizes and preset frame-rate caps cut synthetic motion files by
+45% at Balanced. Files were still reported big at 1080p/20 fps
+unless quality or resolution was heavily degraded, so the second
+pass (below) makes the lossy knobs content-adaptive and retunes
+the presets. No new dependencies in either pass.
 
-## Techniques
+The design throughout: shared palette, no dithering,
+sub-rectangle diffs with transparency, identical-frame
+coalescing, record-to-spool then encode after Stop.
 
-- **Lossy colour quantisation** (`quant_step`). Source colours are
-  snapped to a per-channel grid (step 4 for Balanced/Sharp, 8 for
-  Small) before palette building and indexing. Near-identical
-  colours merge, and — more importantly — a pixel drifting slowly
-  through a gradient stops changing value every frame.
-- **Change threshold against the displayed frame**
-  (`change_threshold`). A pixel is redrawn only if its quantised
-  colour differs from the colour currently on screen by more than
-  the threshold in some channel; otherwise it stays transparent
-  inside the dirty rectangle. Comparing against the displayed
-  colour (not the previous source frame) bounds the error at
-  threshold + palette error and prevents drift: a slow fade still
-  redraws once it has moved far enough. Frames where nothing
-  exceeds the threshold coalesce into the previous delay, like
-  identical frames did before.
-- **Palette from a full-resolution histogram.** Up to 16 evenly
-  spaced frames are histogrammed at full resolution over the
-  quantisation grid. The old stride sampling could step over 1–2 px
-  text strokes at 1080p and miss text colours entirely.
-- **Popularity/median-cut hybrid palette.** Frequent colours (flat
-  backgrounds, text, UI accents — anything over 0.02% of sampled
-  pixels, up to a third of the palette) are reserved verbatim; the
-  remaining slots are weighted median cut. Pure population-weighted
-  median cut starves rare text colours when video fills most of
-  the frame, which is exactly the mixed UI+video case.
-- **Adaptive palette size (Balanced).** Content with more than
-  16,384 distinct quantised colours in the sample is video-like
-  (the benchmark motion/mixed clips measure ~90–105k; UI/docs
-  measure ~5k) and is capped at 127 palette entries. On motion
-  content the smaller table and LZW code size save far more than
-  the extra colours are worth; on UI content the full 255-entry
-  palette is nearly free because diff frames are small.
-- **Colour table and LZW minimum code size fitted to content.**
-  The global table is the smallest power of two holding the
-  palette plus the transparent index (which now sits right after
-  the palette instead of always at 255). A flat terminal clip uses
-  a 64-entry table and 6-bit minimum codes instead of 256/8-bit.
-- **Frame-rate caps with delay-preserving thinning**
-  (`max_fps`). Frames above the cap are dropped and their delay
-  merged into the previous kept frame; total duration and the
-  final frame are preserved. Error diffusion on the keep deadline
-  gives the right average rate (20 fps → 15 fps cap keeps 3 of
-  every 4 frames, delays 5/5/10 cs).
-- **Faster LZW.** The dictionary is a flat `(prefix, byte)` table
-  with generation stamps (O(1) clear) instead of a `HashMap`; it
-  was the encode bottleneck on 1080p motion. The GIF is also
-  assembled in memory and written only on success, so cancelling
-  leaves nothing behind for any caller.
-- **Lower peak memory.** Full-size frames are moved, not cloned,
-  into the scaled set, and indexing/writing is a single pass that
-  consumes scaled frames. Peak is roughly one BGRA copy of the
-  take (~1.3 GB for 8 s of 1080p) plus the output GIF. Streaming
-  two-pass over the spool remains the known fix if that ever
-  matters (see M1_ENGINE.md).
+## Second pass: content-adaptive ("busy") settings
 
-Not done, deliberately: splitting the dirty rectangle into
-multiple sub-rectangle images per frame. That needs 0-delay
-sub-frames, which some GIF players clamp to 100 ms; transparent
-runs inside one bounding box already compress well. Spatial
-blur/denoise was also rejected — it would soften text, the thing
-the encoder exists to keep crisp.
+The benchmark clips separate cleanly by distinct quantised
+colours in the sampled histogram: UI/docs/terminal measure
+57–5,857, motion/mixed/smooth measure ~90–105k. Content over
+16,384 distinct colours is treated as video-like ("busy") and
+switches to a second set of knobs; UI-like content keeps the
+crisp base settings, so text recording is unchanged (ui1080
+Balanced is within 0.4% of its previous size at the same PSNR).
+
+- **Perceptual change threshold for busy content.** The redraw
+  test compares the quantised colour against the displayed
+  colour (error bounded, no drift, as before), but with a
+  luma-weighted RMS metric (weights 3/4/2 for R/G/B, the same
+  weights as nearest-colour mapping) instead of the largest
+  single-channel difference. Blue-only drift is tolerated,
+  green/luma changes redraw. Measured alone at threshold 12 on
+  motion1080: −8% size at −0.1 dB, where the max-channel metric
+  at 12 gave −2%. At the shipped busy threshold of 18, combined
+  with the palette and frame-rate changes below, motion1080
+  Balanced is −51% at −2.0 dB. The perceptual metric is *not*
+  used for Balanced UI content: there it measured 3–6% larger
+  files than the max-channel metric at thresholds 4–8 (exact UI
+  colours; suppressing a pixel breaks LZW strings without saving
+  a redraw), so Balanced base keeps max-channel 8. Small and
+  Sharp use the perceptual metric throughout (16 and 5), where it
+  measured neutral-to-better.
+- **Smaller busy palette: 63 entries** (was 127), so busy
+  content uses a 64-entry colour table and 6-bit LZW minimum
+  codes. Alone, 127→63 entries measured −26% on motion1080 and
+  −28% on mixed1080 at about −2 dB; the refinement below claws
+  some of that back. Frequent colours are still reserved
+  verbatim, so text colours in a mostly-video frame stay exact.
+- **Variance median cut + Lloyd refinement**, applied when the
+  palette is small relative to the colour population (busy
+  content or a ≤64-entry palette). Median-cut boxes split by
+  weighted SSE instead of population × range, then three Lloyd
+  (k-means) iterations move non-reserved entries to their
+  assigned colours' weighted centroids; reserved colours never
+  move. At a 63-entry palette this measured a further −7% size
+  and +0.4 dB on motion1080, −2% and +0.4 dB on mixed1080. It is
+  deliberately not applied to UI-like content at a 255-entry
+  palette, where a more exact palette only adds index churn
+  (measured +3–6% size for +0.5–1.0 dB on ui1080/docs).
+- **Lower busy frame-rate cap**: Balanced 15→12 fps, Small
+  10→8 fps for busy content only; UI scroll keeps 15 fps at
+  Balanced. Delay-preserving thinning as before. 15→12 fps alone
+  measured −18% on motion1080 at unchanged PSNR (the cost is
+  smoothness, which PSNR does not capture).
+- **Small is now genuinely small**: scale 1/2 (1080p → 960×540,
+  was 2/3 → 1280×720), quantisation step 4 (was 8; the coarser
+  grid measured *larger* on motion content because the palette
+  fits better and indices churn more), perceptual threshold
+  16/20, 10/8 fps. Small motion1080 is −62% (15.1 MB → 5.7 MB
+  for 8 s); Small ui1080 is −36% at 960×540.
+- **Sharp** keeps full resolution, 255 colours and 30 fps; the
+  perceptual threshold (5, replacing max-channel 3) plus palette
+  refinement on busy content make it slightly smaller *and*
+  slightly higher-PSNR on motion/mixed (−3%/−6%, +0.3/+0.4 dB).
+
+The histogram is now taken before frame-rate thinning, so the
+busy decision can choose the thinning rate; sampling frames that
+will be thinned only widens palette colour coverage.
+
+### Measured and rejected
+
+- **Dithering.** Ordered Bayer (amplitude 16) at Balanced:
+  motion1080 +16% size, mixed1080 +13%, ui1080 +75%, PSNR down
+  in every case. Floyd–Steinberg error diffusion: motion1080
+  +68%, smooth +344%. Dithering breaks flat runs, defeats the
+  change threshold and flickers temporally; zero dithering
+  stands at every preset.
+- **Anisotropic (chroma-coarse) quantisation grid** (steps
+  4/4/16 for R/G/B): motion1080 −2% at −1.2 dB, mixed1080 +5%,
+  ui1080 −3% at −4.7 dB. The blue error costs more PSNR than
+  the size saving is worth, and a better-fitting palette churns
+  indices. Uniform step 4 stands. (Step 2 measured −1% on
+  motion at the same PSNR but +4% on ui1080 and slower; step 8
+  measured +24% on motion. Step 4 is the sweet spot.)
+- **LZW early dictionary clear.** Capping the dictionary at
+  1,023/2,047 entries (clearing before it fills, so codes stay
+  shorter) measured +19%/+8% on motion1080: even on grainy
+  content the long strings in a full 4,096-entry dictionary earn
+  their 12-bit codes. Deferred clear (only when full) stands;
+  `gifwrite.rs` is unchanged in this pass.
+- **Splitting the dirty rectangle into row bands** (multiple
+  sub-rectangle images per frame) still needs 0-delay sub-frames,
+  which some GIF players clamp to 100 ms; transparent runs inside
+  one bounding box already compress well. Not done.
+- **Per-frame local palettes / palette segments.** Would need
+  displayed-frame tracking in RGB instead of palette indices and
+  a palette build per segment; the global palette with Lloyd
+  refinement already recovers much of the small-palette loss.
+  Deferred unless real-content quality at 63 colours disappoints.
+- **Two-pass size-target mode.** No clean API shape yet (a target
+  needs a user-facing size budget), and re-encoding at a stepped
+  -down preset from the spool already exists at the session
+  layer. Deferred.
+- **Spatial blur/denoise and chroma subsampling** remain
+  rejected: they soften text, the thing the encoder exists to
+  keep crisp.
+
+## First pass (summary)
+
+- **Lossy colour quantisation** (`quant_step`): source colours
+  snapped to a per-channel grid before palette building and
+  indexing, so near-identical colours merge and slow gradient
+  drift stops changing value every frame.
+- **Change threshold against the displayed frame**: a pixel is
+  redrawn only if its quantised colour differs from the colour
+  currently on screen by more than the threshold; otherwise it
+  stays transparent inside the dirty rectangle. Comparing
+  against the displayed colour bounds the error and prevents
+  drift. Frames where nothing exceeds the threshold coalesce.
+- **Palette from a full-resolution histogram** of up to 16 evenly
+  spaced frames (stride sampling could step over 1–2 px text
+  strokes at 1080p), built as a popularity/median-cut hybrid:
+  frequent colours reserved verbatim, remaining slots weighted
+  median cut.
+- **Colour table and LZW minimum code size fitted to content**:
+  smallest power-of-two table holding palette plus transparent
+  index.
+- **Frame-rate caps with delay-preserving thinning**, error
+  diffusion on the keep deadline.
+- **Faster LZW**: flat `(prefix, byte)` dictionary with
+  generation stamps (O(1) clear); GIF assembled in memory and
+  written only on success, so cancelling leaves nothing behind.
+- **Lower peak memory**: frames moved, not cloned; single-pass
+  indexing/writing. Peak is roughly one BGRA copy of the take
+  (~1.3 GB for 8 s of 1080p) plus the output GIF.
 
 ## Presets
 
 | Knob | Small | Balanced (default) | Sharp |
 |---|---|---|---|
-| Scale | 2/3 (1080p → 1280×720) | 1.0 | 1.0 |
-| Palette cap (incl. transparent) | 64 | 256, adaptive to 128 on busy content | 256 |
-| Quantisation step | 8 | 4 | 4 |
-| Change threshold | 16 | 8 | 3 |
-| Frame-rate cap | 10 fps | 15 fps | 30 fps |
+| Scale | 1/2 (1080p → 960×540) | 1.0 | 1.0 |
+| Palette cap (incl. transparent) | 64 | 256, busy 64 | 256 |
+| Quantisation step | 4 | 4 | 4 |
+| Change threshold | 16 perceptual, busy 20 | 8 max-channel, busy 18 perceptual | 5 perceptual |
+| Frame-rate cap | 10 fps, busy 8 | 15 fps, busy 12 | 30 fps |
 
-Honest trade-offs: Small gives up resolution, colours, colour
-precision and frame rate — it is the sharing preset. Balanced
-keeps full resolution so text stays crisp and spends its lossy
-budget on grain/gradient churn and on dropping 1 in 4 frames at
-20 fps. Sharp keeps the full frame rate and near-lossless colour;
-on motion content it is barely smaller than the old encoder,
-because that is what maximum fidelity costs. Sharp is now
-measurably sharper than before (see PSNR below) — previously it
-differed from Balanced only in palette sampling and could
-actually produce a worse palette at 1080p.
+Honest trade-offs: Small gives up resolution, colours and frame
+rate — it is the sharing preset, and now roughly a third of its
+previous motion size. Balanced keeps full resolution so text
+stays crisp; UI-like content is encoded exactly as before, while
+video-like content spends fidelity (63 colours, perceptual
+threshold 18, 12 fps) to roughly halve file size. Sharp keeps
+the full frame rate and near-lossless colour; on motion content
+it remains large, because that is what maximum fidelity costs.
 
 Expected sizes from the benchmark below (8 s, 1920×1080@20):
-UI scroll/text ≈ 1.7 MB Small / 4.6 MB Balanced / 6.3 MB Sharp;
-static UI + moving inset ≈ 2.9 / 13 / 25 MB; full-frame motion
-with grain ≈ 15 / 73 / 128 MB. The motion clip is deliberately
+UI scroll/text ≈ 1.1 MB Small / 4.7 MB Balanced / 6.4 MB Sharp;
+static UI + moving inset ≈ 1.1 / 6.8 / 24 MB; full-frame motion
+with grain ≈ 5.7 / 37 / 127 MB. The motion clip is deliberately
 brutal (every pixel has ±6 grain and the whole frame moves);
 real video is kinder, but full-frame 1080p motion in GIF is
 inherently large and Small (or a smaller region) is the answer
@@ -107,18 +177,17 @@ there.
 ## Benchmark
 
 `cargo run --release -p croploop-encode --example benchmark`
-(optional `[clip] [preset]` filters). The original 800×450 clips
-(terminal/docs 30 s @10 fps, smooth 10 s @15 fps) are unchanged.
-New clips are 1920×1080 @20 fps, 8 s: `ui1080` (docs page scroll
-with holds, header search caret, moving cursor), `motion1080`
-(full-frame colour waves, moving blobs, ±6 grain, moving caption
-card), `mixed1080` (static editor UI, 1024×400 moving inset,
-typing line, progress bar, circling cursor). 1080p frames are
-generated on demand so the benchmark never holds a whole clip
-next to the encoder's frame store; generation time is therefore
-inside the measured encode time for those clips (the same before
-and after, so comparisons are fair, but absolute times overstate
-encode-only time, especially for motion).
+(optional `[clip] [preset]` filters). Clips: 800×450 terminal/docs
+(30 s @10 fps) and smooth (10 s @15 fps); 1920×1080 @20 fps, 8 s:
+`ui1080` (docs page scroll with holds, header search caret,
+moving cursor), `motion1080` (full-frame colour waves, moving
+blobs, ±6 grain, moving caption card), `mixed1080` (static editor
+UI, moving inset, typing line, progress bar, circling cursor).
+1080p frames are generated on demand so the benchmark never holds
+a whole clip next to the encoder's frame store; generation time
+is therefore inside the measured encode time for those clips
+(the same before and after, so comparisons are fair, but absolute
+times overstate encode-only time, especially for motion).
 
 PSNR is measured by decoding the GIF with a small benchmark-only
 reader (self-tested against the encoder's LZW) and comparing
@@ -127,67 +196,66 @@ time, subsampling pixels. It is not reported for Small (scaled
 output is not pixel-comparable). Note PSNR on scrolling/thinned
 clips includes temporal lag, not just colour error.
 
-Before numbers were measured with the benchmark extension plus a
-memory-only encoder change (move instead of clone) that does not
-change output bytes — verified against the M1 table (terminal
-28.2 KiB, docs 1,321.5 KiB, smooth 6,514.3 KiB, Balanced).
-
-Sizes in KiB; PSNR in dB (Balanced/Sharp only).
+"Before" is the encoder at the start of the second pass,
+re-measured on the same machine (it reproduced the first-pass
+table exactly). Sizes in KiB; PSNR in dB (Balanced/Sharp only).
 
 | Clip | Preset | Before | After | Change | PSNR before → after |
 |---|---|---:|---:|---:|---|
-| terminal | Small | 24.3 | 20.1 | −17% | — |
-| terminal | Balanced | 28.2 | 27.6 | −2% | 44.8 → 48.2 |
-| terminal | Sharp | 25.5 | 27.6 | +8% | 42.8 → 48.2 |
-| docs | Small | 944.3 | 710.2 | −25% | — |
-| docs | Balanced | 1,321.5 | 1,368.5 | +4% | 42.7 → 42.1 |
-| docs | Sharp | 1,314.9 | 1,426.8 | +9% | 41.3 → 42.3 |
-| smooth | Small | 3,630.2 | 1,432.2 | −61% | — |
-| smooth | Balanced | 6,514.3 | 4,429.5 | −32% | 29.1 → 26.1 |
-| smooth | Sharp | 6,525.8 | 6,353.3 | −3% | 29.1 → 28.2 |
-| ui1080 | Small | 4,069.5 | 1,725.5 | −58% | — |
-| ui1080 | Balanced | 5,700.9 | 4,715.5 | −17% | 40.9 → 40.7 |
-| ui1080 | Sharp | 5,807.7 | 6,434.1 | +11% | 37.7 → 41.9 |
-| motion1080 | Small | 54,453.7 | 15,060.8 | −72% | — |
-| motion1080 | Balanced | 135,351.8 | 75,061.9 | −45% | 29.3 → 27.5 |
-| motion1080 | Sharp | 135,774.2 | 131,481.3 | −3% | 29.3 → 29.5 |
-| mixed1080 | Small | 10,041.6 | 2,940.6 | −71% | — |
-| mixed1080 | Balanced | 25,207.5 | 13,380.4 | −47% | 36.1 → 33.9 |
-| mixed1080 | Sharp | 24,881.0 | 25,392.6 | +2% | 36.4 → 36.2 |
+| terminal | Small | 20.1 | 14.6 | −27% | — |
+| terminal | Balanced | 27.6 | 27.6 | 0% | 48.2 → 48.2 |
+| terminal | Sharp | 27.6 | 27.6 | 0% | 48.2 → 48.2 |
+| docs | Small | 710.2 | 479.2 | −33% | — |
+| docs | Balanced | 1,368.5 | 1,368.5 | 0% | 42.1 → 42.1 |
+| docs | Sharp | 1,426.8 | 1,403.8 | −2% | 42.3 → 42.2 |
+| smooth | Small | 1,432.2 | 797.1 | −44% | — |
+| smooth | Balanced | 4,429.5 | 2,604.4 | −41% | 26.1 → 23.9 |
+| smooth | Sharp | 6,353.3 | 6,186.4 | −3% | 28.2 → 28.5 |
+| ui1080 | Small | 1,725.5 | 1,106.2 | −36% | — |
+| ui1080 | Balanced | 4,715.5 | 4,735.4 | +0.4% | 40.7 → 40.7 |
+| ui1080 | Sharp | 6,434.1 | 6,398.9 | −1% | 41.9 → 41.8 |
+| motion1080 | Small | 15,060.8 | 5,676.0 | −62% | — |
+| motion1080 | Balanced | 75,061.9 | 36,999.0 | −51% | 27.5 → 25.5 |
+| motion1080 | Sharp | 131,481.3 | 127,131.9 | −3% | 29.5 → 29.8 |
+| mixed1080 | Small | 2,940.6 | 1,133.8 | −61% | — |
+| mixed1080 | Balanced | 13,380.4 | 6,799.5 | −49% | 33.9 → 32.0 |
+| mixed1080 | Sharp | 25,392.6 | 23,971.7 | −6% | 36.2 → 36.6 |
 
 Reading the results:
 
-- The target was a 40–60% reduction on motion content at
-  Balanced: motion1080 −45% and mixed1080 −47% meet it, with
-  PSNR down 1.8–2.2 dB (the lossy budget being spent). Small is
-  −71–72% on those clips.
-- Text/UI quality holds: ui1080 Balanced PSNR 40.7 dB vs 40.9
-  before at −17% size; terminal PSNR improves. Docs Balanced is
-  the one size regression (+4%, PSNR −0.6 dB) — the adaptive
-  palette gives docs-like content the full 255 colours because
-  diff frames are small; the old 255-colour palette with stride
-  sampling happened to be slightly smaller there.
-- Sharp trades size for fidelity on UI clips (+8–11%) with
-  PSNR up 1–4.2 dB; on motion it is roughly size-neutral.
+- Balanced video-like content roughly halves again
+  (motion1080 −51%, mixed1080 −49%, smooth −41%) at 1.9–2.2 dB
+  PSNR cost, while Balanced UI content is unchanged
+  (terminal/docs identical, ui1080 +0.4% at the same PSNR; the
+  small ui1080 shift is the pre-thinning histogram sampling
+  slightly different frames).
+- Small is −27% to −62% everywhere, at 960×540 for 1080p input.
+- Sharp is slightly smaller and slightly higher-PSNR on busy
+  content, essentially unchanged on UI.
 - Encode times (same machine, generation included at 1080p)
-  improved where it matters: ui1080 Balanced 11.5 s → 5.4 s,
-  mixed1080 Balanced 11.4 s → 7.8 s, motion1080 Balanced
-  30.0 s → 19.5 s, despite the full-resolution histogram.
-  The small 800×450 clips are slightly slower than before
-  (terminal Balanced 0.28 s → 0.57 s) because of histogramming;
-  still far inside the stop-tail budget.
+  improved on the busy clips that dominate the stop tail:
+  motion1080 Balanced 16.3 s → 13.8 s, mixed1080 Balanced
+  6.1 s → 5.4 s, smooth Balanced 1.4 s → 1.3 s. UI clips are
+  within noise of before.
 
 ## Limitations
 
-- Synthetic clips only. Real-content size/quality (the 26 MB
-  take) needs re-measuring on hardware; the motion clip's grain
-  is harsher than typical screen content and kinder than a noisy
-  camera feed.
-- PSNR is a proxy. Text readability at 100% zoom, scroll
-  smoothness at the 15 fps Balanced cap, and threshold ghosting
-  on slow fades need eyeballs on real clips.
-- Peak memory is still roughly one BGRA copy of the take.
-- The 16,384 distinct-colour adaptive-palette threshold is tuned
-  on these clips; real UI with a photographic wallpaper may cross
-  it and get the 127-entry palette (still decent, just not
-  maximal).
+- Synthetic clips only. Real-content size/quality needs
+  re-measuring on hardware; the motion clip's grain is harsher
+  than typical screen content and kinder than a noisy camera
+  feed. In particular the busy threshold (18 perceptual) and
+  63-entry busy palette need eyeballs on real video-like takes:
+  gradient banding, threshold ghosting on slow fades, and text
+  over video are the risks PSNR cannot settle.
+- The busy gate is a step change: content just over 16,384
+  distinct quantised colours (e.g. UI over a photographic
+  wallpaper) gets the 63-entry palette, perceptual threshold and
+  12 fps cap at Balanced. The benchmark separation (under 6k vs
+  over 90k) suggests real UI usually stays well under, but this
+  needs confirming on real takes.
+- PSNR is a proxy. Text readability at 100% zoom and scroll
+  smoothness at the 12 fps busy cap need eyeballs on real clips.
+- Peak memory is still roughly one BGRA copy of the take
+  (~1.3 GB for 8 s of 1080p) plus the output GIF. Lloyd
+  refinement adds only histogram-sized scratch (assignment is
+  stride-subsampled to ~50k entries).

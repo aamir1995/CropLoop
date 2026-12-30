@@ -1,5 +1,5 @@
-/* CropLoop frontend: single main window (welcome / recording /
-   settings / help / diagnostics / recovery views).
+/* CropLoop frontend: single main window, media-player layout —
+   stage views above a bottom control bar; welcome is a dialog.
    System fonts only, no external assets. Light/dark follows the OS via
    color-scheme + prefers-color-scheme variable swaps. */
 
@@ -78,9 +78,44 @@ body {
 }
 
 .shell {
-  max-width: 760px;
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  max-width: 980px;
   margin: 0 auto;
-  padding: 1rem 1.25rem 1.75rem;
+  padding: 0.85rem 1.25rem 0;
+}
+
+.stage {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-bottom: 1rem;
+}
+
+.view-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.duration-chip {
+  margin: 0;
+  padding: 0.25rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.header-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+  text-align: right;
 }
 
 .view {
@@ -780,9 +815,283 @@ fieldset.panel legend {
 
 @media (max-width: 560px) {
   .shell {
-    padding: 0.85rem 0.85rem 1.25rem;
+    padding: 0.7rem 0.85rem 0;
+  }
+  .header-hint {
+    display: none;
   }
   .actions .btn-danger {
     margin-inline-start: 0;
+  }
+}
+
+/* --- Control bar (media-player footer) ------------------------------- */
+
+.bar-warnings {
+  margin: 0 0 0.5rem;
+  display: grid;
+  gap: 0.4rem;
+}
+
+.bar-warning,
+.bar-note {
+  margin: 0;
+  padding: 0.5rem 0.8rem;
+  border: 1px solid var(--warning-border);
+  border-radius: 8px;
+  background: var(--warning-bg);
+  color: var(--warning-text);
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+
+.bar-note {
+  border-color: var(--border);
+  background: var(--surface-muted);
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.control-bar {
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  margin: 0 -1.25rem;
+  padding: 0.6rem 1.25rem 0.55rem;
+  box-shadow: 0 -2px 10px rgb(0 0 0 / 0.07);
+}
+
+.bar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.9rem;
+}
+
+.bar-transport {
+  justify-content: space-between;
+}
+
+.transport {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.transport-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  border-radius: 999px;
+  font-weight: 600;
+  padding: 0.5rem 1rem;
+}
+
+.transport-record:not(:disabled) {
+  border-color: var(--danger-border);
+}
+
+.record-dot {
+  width: 0.7rem;
+  height: 0.7rem;
+  border-radius: 50%;
+  background: var(--danger);
+  flex: none;
+}
+
+.stop-square {
+  width: 0.65rem;
+  height: 0.65rem;
+  border-radius: 2px;
+  background: currentColor;
+  flex: none;
+}
+
+.clock {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  margin: 0;
+}
+
+.phase-dot {
+  width: 0.7rem;
+  height: 0.7rem;
+  border-radius: 50%;
+  background: var(--muted);
+  flex: none;
+}
+
+.phase-recording {
+  background: var(--danger);
+}
+
+.phase-paused {
+  background: var(--warning-border);
+}
+
+.phase-encoding {
+  background: var(--accent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .phase-recording {
+    animation: phase-pulse 1.6s ease-in-out infinite;
+  }
+}
+
+@keyframes phase-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.elapsed {
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 1.35rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+}
+
+.phase-label {
+  color: var(--muted);
+  font-size: 0.88rem;
+  white-space: nowrap;
+}
+
+.bar-nav {
+  margin-inline-start: auto;
+}
+
+.bar-settings {
+  margin-top: 0.55rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid var(--border);
+  align-items: end;
+}
+
+.bar-field {
+  display: grid;
+  gap: 0.2rem;
+}
+
+.bar-field label {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.bar-field select,
+.bar-field input[type="text"] {
+  font: inherit;
+  font-size: 0.92rem;
+  padding: 0.4rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.bar-field select:disabled,
+.bar-field input:disabled {
+  opacity: 0.5;
+}
+
+.bar-field-folder {
+  flex: 1 1 180px;
+  min-width: 140px;
+}
+
+.bar-field-folder input {
+  width: 100%;
+}
+
+.bar-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding-bottom: 0.45rem;
+  cursor: pointer;
+  font-size: 0.92rem;
+  white-space: nowrap;
+}
+
+.bar-check input[type="checkbox"] {
+  width: 1.05rem;
+  height: 1.05rem;
+  accent-color: var(--accent);
+}
+
+.bar-check:has(input:disabled) {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.bar-status {
+  min-height: 1.2em;
+  margin-top: 0.35rem;
+  font-size: 0.85rem;
+}
+
+.bar-status:empty {
+  display: none;
+}
+
+/* Result actions sit directly above the warnings/control bar. */
+.result-actions {
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--border);
+}
+
+/* --- Welcome dialog --------------------------------------------------- */
+
+.welcome-overlay {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  background: rgb(0 0 0 / 0.45);
+  z-index: 10;
+}
+
+.welcome-dialog {
+  width: min(440px, 100%);
+  padding: 1.4rem 1.5rem 1.2rem;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: 0 12px 40px rgb(0 0 0 / 0.3);
+}
+
+.welcome-dialog h2 {
+  font-size: 1.3rem;
+  margin-bottom: 0.5rem;
+}
+
+.welcome-dialog h2:focus {
+  outline: none;
+}
+
+.welcome-dialog p {
+  margin: 0.4rem 0;
+}
+
+.welcome-dialog .actions {
+  justify-content: flex-end;
+}
+
+@media (max-width: 560px) {
+  .control-bar {
+    margin: 0 -0.85rem;
+    padding-inline: 0.85rem;
+  }
+  .elapsed {
+    font-size: 1.15rem;
+  }
+  .phase-label {
+    display: none;
   }
 }

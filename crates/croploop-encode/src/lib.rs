@@ -13,7 +13,12 @@
 //! pass after the first real 1080p test (26 MB for 7–10 s at
 //! 20 fps) added lossy colour quantisation, a change threshold
 //! against the displayed frame, adaptive palette/table size and
-//! preset frame-rate caps; see docs/ENCODER.md.
+//! preset frame-rate caps. A second pass, after files were still
+//! reported big at 1080p/20 fps, made the lossy knobs
+//! content-adaptive: video-like ("busy") content gets a smaller
+//! palette, a perceptual change threshold and a lower frame-rate
+//! cap, while UI-like content keeps the crisp settings; see
+//! docs/ENCODER.md.
 
 use std::time::Duration;
 
@@ -54,21 +59,41 @@ pub struct EncoderSettings {
     /// between frames.
     pub quant_step: u8,
     /// Change threshold: a pixel whose quantised colour differs
-    /// from the colour currently displayed by at most this much in
-    /// every channel is left transparent (not redrawn). Compared
-    /// against the displayed colour, not the previous source frame,
-    /// so the error at any pixel is bounded by the threshold plus
-    /// palette error and never accumulates drift.
+    /// from the colour currently displayed by at most this much is
+    /// left transparent (not redrawn). Compared against the
+    /// displayed colour, not the previous source frame, so the
+    /// error at any pixel is bounded by the threshold plus palette
+    /// error and never accumulates drift. The metric is per
+    /// `perceptual_threshold`.
     pub change_threshold: u8,
-    /// Adaptive palette: when the sampled content has very many
-    /// distinct quantised colours (video-like), cap the palette at
-    /// 127 entries even if `max_colors` allows more. On motion
-    /// content the smaller table/code size saves far more bytes
-    /// than the extra colours are worth; on UI content (few
-    /// thousand distinct colours) the full palette is nearly free
-    /// because diff frames are small, and it keeps photos and
-    /// gradients in the page faithful.
+    /// Change-threshold metric. `false`: the largest single-channel
+    /// difference must exceed the threshold — right for UI content,
+    /// where colours are exact and any channel change is real
+    /// detail (measured smaller on UI clips). `true`: a
+    /// luma-weighted RMS difference (weights 3/4/2 for R/G/B, the
+    /// same weights as nearest-colour mapping) must exceed the
+    /// threshold, so a large blue-only drift is tolerated while a
+    /// smaller green/luma change redraws — right where grain and
+    /// chroma churn dominate.
+    pub perceptual_threshold: bool,
+    /// Content-adaptive ("busy") settings: when the sampled content
+    /// has very many distinct quantised colours (video-like; the
+    /// benchmark motion/mixed/smooth clips measure ~90–105k, UI and
+    /// docs clips under 6k), the `busy_*` knobs below replace the
+    /// base ones. On motion content a smaller palette/table, a
+    /// perceptual threshold and a lower frame-rate cap save far
+    /// more bytes than they cost in fidelity; on UI content the
+    /// full palette and frame rate are nearly free because diff
+    /// frames are small, and they keep text and photos faithful.
     pub adaptive_palette: bool,
+    /// Palette cap (including transparent) for busy content.
+    pub busy_max_colors: u16,
+    /// Change threshold for busy content, always in the perceptual
+    /// (weighted RMS) metric: busy content is exactly where grain
+    /// and chroma churn make the max-channel metric wasteful.
+    pub busy_change_threshold: u8,
+    /// Frame-rate cap for busy content.
+    pub busy_max_fps: u32,
     /// Frame-rate cap: frames above this rate are thinned (delay
     /// merged into the previous kept frame, total duration and the
     /// final frame preserved). 0 means no cap.
@@ -77,22 +102,27 @@ pub struct EncoderSettings {
 
 impl Quality {
     /// Preset settings. Trade-offs are honest and monotonic: Small
-    /// gives up resolution, colours, colour precision and frame
-    /// rate; Sharp keeps full resolution/rate and near-lossless
-    /// colour, paying in bytes on motion content. Balanced is the
-    /// default for sharing: full resolution (text stays crisp) with
-    /// the lossy knobs set where they mostly eat grain and gradient
-    /// churn rather than detail. See docs/ENCODER.md for measured
-    /// sizes.
+    /// gives up resolution, colours and frame rate; Sharp keeps
+    /// full resolution/rate and near-lossless colour, paying in
+    /// bytes on motion content. Balanced is the default for
+    /// sharing: full resolution (text stays crisp), UI-like content
+    /// encoded as before, and video-like content switched to the
+    /// busy knobs (63-entry palette, perceptual threshold 18,
+    /// 12 fps cap) which roughly halve motion files. See
+    /// docs/ENCODER.md for measured sizes.
     pub fn settings(&self) -> EncoderSettings {
         match self {
             Quality::Small => EncoderSettings {
-                // 1920x1080 -> 1280x720.
-                scale: 2.0 / 3.0,
+                // 1920x1080 -> 960x540.
+                scale: 0.5,
                 max_colors: 64,
-                quant_step: 8,
+                quant_step: 4,
                 change_threshold: 16,
-                adaptive_palette: false,
+                perceptual_threshold: true,
+                adaptive_palette: true,
+                busy_max_colors: 64,
+                busy_change_threshold: 20,
+                busy_max_fps: 8,
                 max_fps: 10,
             },
             Quality::Balanced => EncoderSettings {
@@ -100,15 +130,23 @@ impl Quality {
                 max_colors: 256,
                 quant_step: 4,
                 change_threshold: 8,
+                perceptual_threshold: false,
                 adaptive_palette: true,
+                busy_max_colors: 64,
+                busy_change_threshold: 18,
+                busy_max_fps: 12,
                 max_fps: 15,
             },
             Quality::Sharp => EncoderSettings {
                 scale: 1.0,
                 max_colors: 256,
                 quant_step: 4,
-                change_threshold: 3,
+                change_threshold: 5,
+                perceptual_threshold: true,
                 adaptive_palette: false,
+                busy_max_colors: 256,
+                busy_change_threshold: 5,
+                busy_max_fps: 30,
                 max_fps: 30,
             },
         }
@@ -206,6 +244,12 @@ mod tests {
         assert!(s.quant_step >= b.quant_step && b.quant_step >= sh.quant_step);
         assert!(s.change_threshold >= b.change_threshold);
         assert!(b.change_threshold >= sh.change_threshold);
+        assert!(s.busy_max_colors <= b.busy_max_colors);
+        assert!(b.busy_max_colors <= sh.busy_max_colors);
+        assert!(s.busy_change_threshold >= b.busy_change_threshold);
+        assert!(b.busy_change_threshold >= sh.busy_change_threshold);
+        assert!(s.busy_max_fps <= b.busy_max_fps);
+        assert!(b.busy_max_fps <= sh.busy_max_fps);
         assert!(s.max_fps <= b.max_fps && b.max_fps <= sh.max_fps);
         assert_eq!(Quality::default(), Quality::Balanced);
         assert_eq!(Quality::Small.scale(), s.scale);

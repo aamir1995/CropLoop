@@ -1,8 +1,10 @@
 //! CropLoop app shell (M4 record flow wiring, single-window UI).
 //!
 //! Architecture: Tauri is used only for one lazy main window
-//! (label `main`) hosting welcome / settings / help / diagnostics /
-//! result / recovery views; the capture frame is native-drawn and
+//! (label `main`) hosting welcome (a dialog) / settings / help /
+//! diagnostics / result / recovery views above a media-player-style
+//! control bar (transport, elapsed clock, quick settings, resolution
+//! preset); the capture frame is native-drawn and
 //! no webview exists in the idle/frame path (plan §4). On Windows
 //! the app starts with **no Tauri window at all**
 //! (`app.windows: []` in tauri.conf.json) unless the first-run
@@ -251,6 +253,15 @@ pub struct UiStateInfo {
     pub recovery: Vec<RecoveryInfo>,
     pub hotkey_error: Option<String>,
     pub recent_errors: Vec<String>,
+    /// Recorded time (paused intervals excluded), live while
+    /// recording/paused and frozen at the take duration after
+    /// Stop. Drives the control-bar mm:ss clock.
+    pub elapsed_ms: u64,
+    /// Current frame region size, for the resolution preset
+    /// dropdown and size warnings. 0×0 when no frame has reported
+    /// yet (e.g. `--settings` with no frame in this process).
+    pub region_width: u32,
+    pub region_height: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -391,6 +402,9 @@ struct Snapshot {
     border_status: String,
     /// Capture source summary of the most recent take.
     source_summary: String,
+    elapsed_ms: u64,
+    region_width: u32,
+    region_height: u32,
 }
 
 impl Snapshot {
@@ -416,6 +430,9 @@ impl Snapshot {
             backend_name: "not started yet".to_string(),
             border_status: "not requested yet".to_string(),
             source_summary: "unknown".to_string(),
+            elapsed_ms: 0,
+            region_width: 0,
+            region_height: 0,
         }
     }
 }
@@ -456,6 +473,7 @@ enum ControllerCmd {
     FrameReady {
         handle: FrameHandle,
         hwnd: isize,
+        region: Region,
     },
     FrameFailed(String),
     FrameClosed,
@@ -486,6 +504,38 @@ enum ControllerCmd {
     /// Welcome "Get started": back to the frame, or to settings
     /// when there is no frame (never quit from a welcome button).
     DismissWelcome,
+    /// Control-bar transport (record/pause/resume/stop/cancel).
+    Transport(TransportAction),
+    /// Control-bar resolution preset; ack reports whether the
+    /// frame could be asked (the applied size returns via
+    /// `RegionChanged`, after work-area clamping).
+    SetRegionSize {
+        width: u32,
+        height: u32,
+        ack: Sender<Result<(), String>>,
+    },
+}
+
+/// Control-bar transport actions; the frame toolbar and hotkeys
+/// reach the same controller methods by their own routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransportAction {
+    Record,
+    Pause,
+    Resume,
+    Stop,
+    Cancel,
+}
+
+/// Plausible region sizes for the preset dropdown: at least the
+/// frame minimum, at most a very large monitor. The frame clamps
+/// to its work area on top of this.
+fn validate_region_size(width: u32, height: u32) -> Result<(), String> {
+    if (160..=7680).contains(&width) && (90..=4320).contains(&height) {
+        Ok(())
+    } else {
+        Err(format!("unsupported region size {width}×{height}"))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -529,6 +579,9 @@ fn ui_state(snapshot: &Arc<Mutex<Snapshot>>) -> UiStateInfo {
         recovery: snap.recovery.clone(),
         hotkey_error: snap.hotkey_error.clone(),
         recent_errors: snap.recent_errors.clone(),
+        elapsed_ms: snap.elapsed_ms,
+        region_width: snap.region_width,
+        region_height: snap.region_height,
     }
 }
 
@@ -660,6 +713,7 @@ fn spawn_frame_thread(tx: Sender<ControllerCmd>) {
             let _ = tx.send(ControllerCmd::FrameReady {
                 handle: frame.handle(),
                 hwnd: frame.raw_handle(),
+                region: frame.region(),
             });
             frame.show();
             frame.run_message_loop();
@@ -700,6 +754,11 @@ struct Controller {
     last_result: Option<ResultInfo>,
     spool_dir: PathBuf,
     pending_pump_error: Option<String>,
+    /// Last region the frame reported; control-bar Record starts
+    /// on it, exactly as the frame's own Record button would.
+    last_region: Option<Region>,
+    /// Throttles elapsed-clock snapshot publishes while recording.
+    last_elapsed_publish: Instant,
 }
 
 impl Controller {
@@ -713,6 +772,14 @@ impl Controller {
     /// command so the frontend never renders from stale or
     /// partially-updated state.
     fn sync_snapshot(&mut self) {
+        // Live elapsed while a take is running; frozen elsewhere
+        // (begin_encode / encode-finished set the final value).
+        if matches!(self.phase, Phase::Recording | Phase::Paused) {
+            if let Some(session) = &self.session {
+                self.snapshot.lock().expect("snapshot lock").elapsed_ms =
+                    session.elapsed().as_millis() as u64;
+            }
+        }
         {
             let mut snap = self.snapshot.lock().expect("snapshot lock");
             snap.phase = match self.phase {
@@ -843,6 +910,15 @@ impl Controller {
             if let Some(message) = self.pending_pump_error.take() {
                 self.report_error(&message);
             }
+            // Control-bar clock: republish ~4×/s while recording
+            // (only when the window exists — no webview, no cost).
+            if matches!(self.phase, Phase::Recording | Phase::Paused)
+                && self.last_elapsed_publish.elapsed() >= Duration::from_millis(250)
+                && self.snapshot.lock().expect("snapshot lock").window_open
+            {
+                self.last_elapsed_publish = Instant::now();
+                self.sync_snapshot();
+            }
         }
     }
 
@@ -850,11 +926,16 @@ impl Controller {
     fn handle(&mut self, cmd: ControllerCmd) -> bool {
         match cmd {
             ControllerCmd::Frame(event) => return self.on_frame_event(event),
-            ControllerCmd::FrameReady { handle, hwnd } => {
+            ControllerCmd::FrameReady {
+                handle,
+                hwnd,
+                region,
+            } => {
                 self.frame = Some(handle);
                 self.frame_hwnd = hwnd;
                 self.frame_alive = true;
                 self.frame_alive_flag.store(true, Ordering::SeqCst);
+                self.note_region(region);
             }
             ControllerCmd::FrameFailed(message) => {
                 eprintln!("croploop: native frame unavailable ({message}); opening settings");
@@ -917,6 +998,10 @@ impl Controller {
             }
             ControllerCmd::OpenSettings => self.show_view(UiView::Settings),
             ControllerCmd::CloseMainWindow => return self.close_main_window(),
+            ControllerCmd::Transport(action) => self.on_transport(action),
+            ControllerCmd::SetRegionSize { width, height, ack } => {
+                let _ = ack.send(self.set_region_size(width, height));
+            }
             ControllerCmd::DismissWelcome => {
                 if !self
                     .snapshot
@@ -936,6 +1021,56 @@ impl Controller {
             }
         }
         true
+    }
+
+    /// Remember the frame's region (control-bar Record target and
+    /// preset dropdown). Only size reaches the snapshot: position
+    /// changes while dragging must not spam the webview.
+    fn note_region(&mut self, region: Region) {
+        self.last_region = Some(region);
+        let mut snap = self.snapshot.lock().expect("snapshot lock");
+        snap.region_width = region.width;
+        snap.region_height = region.height;
+    }
+
+    fn on_transport(&mut self, action: TransportAction) {
+        match action {
+            TransportAction::Record => match self.last_region {
+                Some(region) => self.start_recording(region, true),
+                None => {
+                    self.report_error("no frame yet — position the frame, then press Record");
+                    self.show_view(UiView::Result);
+                }
+            },
+            TransportAction::Pause => self.pause(),
+            TransportAction::Resume => self.resume(),
+            TransportAction::Stop => {
+                if matches!(self.phase, Phase::Recording | Phase::Paused) {
+                    self.frame_set_state(FrameState::Idle);
+                    self.begin_encode();
+                }
+            }
+            TransportAction::Cancel => self.cancel_recording(),
+        }
+    }
+
+    fn set_region_size(&mut self, width: u32, height: u32) -> Result<(), String> {
+        validate_region_size(width, height)?;
+        if matches!(self.phase, Phase::Recording | Phase::Paused) || self.encoding {
+            return Err("region size is locked while recording".into());
+        }
+        match (&self.frame, self.frame_alive) {
+            (Some(frame), true) => {
+                frame.set_region_size(width, height);
+                // Optimistic only until RegionChanged lands with
+                // the clamped size actually applied.
+                if let Some(region) = self.last_region {
+                    self.note_region(Region::new(region.x, region.y, width, height));
+                }
+                Ok(())
+            }
+            _ => Err("the frame is not running in this window".into()),
+        }
     }
 
     fn frame_set_state(&self, state: FrameState) {
@@ -967,8 +1102,9 @@ impl Controller {
     }
 
     fn on_frame_event(&mut self, event: FrameEvent) -> bool {
+        self.note_region(event.region);
         match event.intent {
-            FrameIntent::Record => self.start_recording(event.region),
+            FrameIntent::Record => self.start_recording(event.region, false),
             FrameIntent::Pause => self.pause(),
             FrameIntent::Resume => self.resume(),
             FrameIntent::Stop => {
@@ -1069,7 +1205,10 @@ impl Controller {
         self.app.exit(0);
     }
 
-    fn start_recording(&mut self, region: Region) {
+    /// `keep_window`: control-bar Record keeps the main window
+    /// open on the recording view (elapsed clock + transport);
+    /// frame-toolbar Record keeps the previous behaviour below.
+    fn start_recording(&mut self, region: Region, keep_window: bool) {
         if self.encoding || matches!(self.phase, Phase::Recording | Phase::Paused) {
             self.report_error("already recording or encoding; Record ignored");
             self.frame_set_state(match self.phase {
@@ -1095,8 +1234,12 @@ impl Controller {
         // The frame is the recording surface. Close the main
         // window if it was showing the take/welcome; leave it if
         // the user is in settings/help/diagnostics/recovery so
-        // unsaved edits are not thrown away.
-        {
+        // unsaved edits are not thrown away. Control-bar Record
+        // instead keeps the window on the recording view, where
+        // the elapsed clock and transport live.
+        if keep_window {
+            self.show_view(UiView::Result);
+        } else {
             let snap = self.snapshot.lock().expect("snapshot lock");
             if snap.window_open && matches!(snap.current_view, UiView::Result | UiView::Welcome) {
                 drop(snap);
@@ -1148,6 +1291,7 @@ impl Controller {
         {
             let mut snap = self.snapshot.lock().expect("snapshot lock");
             snap.result = None;
+            snap.elapsed_ms = 0;
             snap.frames_done = 0;
             snap.frames_total = 0;
             snap.hotkey_error = None;
@@ -1221,6 +1365,7 @@ impl Controller {
         self.session = None;
         self.last_spool = None;
         self.phase = Phase::Idle;
+        self.snapshot.lock().expect("snapshot lock").elapsed_ms = 0;
         self.set_encode_status(EncodeStatus::Idle, None);
         self.frame_show_idle();
     }
@@ -1278,6 +1423,17 @@ impl Controller {
             return;
         }
         self.stop_hotkeys();
+        // Freeze the control-bar clock at the recorded duration;
+        // the session wall clock keeps running after Stop.
+        if let Some(session) = &self.session {
+            if matches!(
+                session.state(),
+                SessionState::Recording | SessionState::Paused
+            ) {
+                self.snapshot.lock().expect("snapshot lock").elapsed_ms =
+                    session.elapsed().as_millis() as u64;
+            }
+        }
         let needs_stop = self
             .session
             .as_ref()
@@ -1407,6 +1563,7 @@ impl Controller {
                     let mut snap = self.snapshot.lock().expect("snapshot lock");
                     snap.encoding = false;
                     snap.frames_done = snap.frames_total;
+                    snap.elapsed_ms = info.duration_ms;
                     snap.result = Some(info.clone());
                 }
                 self.phase = Phase::Result;
@@ -1546,7 +1703,11 @@ impl Controller {
         }
         self.last_spool = None;
         self.last_result = None;
-        self.snapshot.lock().expect("snapshot lock").result = None;
+        {
+            let mut snap = self.snapshot.lock().expect("snapshot lock");
+            snap.result = None;
+            snap.elapsed_ms = 0;
+        }
         self.set_encode_status(EncodeStatus::Idle, None);
     }
 
@@ -2729,6 +2890,50 @@ fn open_settings(shared: State<'_, Shared>) {
     shared.send(ControllerCmd::OpenSettings);
 }
 
+/// Control-bar transport. Record starts on the frame's current
+/// region and keeps the main window open (clock + transport);
+/// pause/resume/stop/cancel mirror the frame toolbar and hotkeys.
+#[tauri::command]
+fn record_start(shared: State<'_, Shared>) {
+    shared.send(ControllerCmd::Transport(TransportAction::Record));
+}
+
+#[tauri::command]
+fn record_pause(shared: State<'_, Shared>) {
+    shared.send(ControllerCmd::Transport(TransportAction::Pause));
+}
+
+#[tauri::command]
+fn record_resume(shared: State<'_, Shared>) {
+    shared.send(ControllerCmd::Transport(TransportAction::Resume));
+}
+
+#[tauri::command]
+fn record_stop(shared: State<'_, Shared>) {
+    shared.send(ControllerCmd::Transport(TransportAction::Stop));
+}
+
+#[tauri::command]
+fn record_cancel(shared: State<'_, Shared>) {
+    shared.send(ControllerCmd::Transport(TransportAction::Cancel));
+}
+
+/// Control-bar resolution preset: resize the frame region. The
+/// size actually applied (after work-area clamping) returns in
+/// the snapshot via the frame's `RegionChanged`.
+#[tauri::command]
+fn set_region_preset(width: u32, height: u32, shared: State<'_, Shared>) -> Result<(), String> {
+    let (ack_tx, ack_rx) = mpsc::channel();
+    shared.send(ControllerCmd::SetRegionSize {
+        width,
+        height,
+        ack: ack_tx,
+    });
+    ack_rx
+        .recv_timeout(Duration::from_secs(10))
+        .map_err(|_| "controller did not answer set_region_preset".to_string())?
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
@@ -2795,6 +3000,12 @@ pub fn run() {
             mark_onboarding_seen,
             set_onboarding_seen,
             open_settings,
+            record_start,
+            record_pause,
+            record_resume,
+            record_stop,
+            record_cancel,
+            set_region_preset,
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -2833,6 +3044,8 @@ pub fn run() {
                 last_result: None,
                 spool_dir,
                 pending_pump_error: None,
+                last_region: None,
+                last_elapsed_publish: Instant::now(),
             };
             // The controller decides whether a startup window is
             // needed (welcome / recovery / settings) after its
@@ -2919,6 +3132,16 @@ mod tests {
             assert_eq!(serde_json::to_string(&view).unwrap(), format!("\"{text}\""));
         }
         assert_eq!(UiView::parse("result-window"), None);
+    }
+
+    #[test]
+    fn region_preset_sizes_are_validated() {
+        assert!(validate_region_size(800, 450).is_ok());
+        assert!(validate_region_size(1920, 1080).is_ok());
+        assert!(validate_region_size(159, 450).is_err());
+        assert!(validate_region_size(800, 89).is_err());
+        assert!(validate_region_size(0, 0).is_err());
+        assert!(validate_region_size(99_999, 450).is_err());
     }
 
     #[test]

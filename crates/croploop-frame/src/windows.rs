@@ -44,6 +44,11 @@ const WM_APP_APPLY_SIZE: u32 = WM_APP + 1;
 const WM_APP_SET_STATE: u32 = WM_APP + 2;
 /// [`FrameHandle::close`]: destroy the frame window.
 const WM_APP_CLOSE: u32 = WM_APP + 3;
+/// [`FrameHandle::set_region_size`]: `wParam` = width, `lParam` =
+/// height (physical px). Applied like a toolbar preset (clamped to
+/// the work area, ignored while resize is locked) and reported
+/// back as `RegionChanged`.
+const WM_APP_SET_REGION_SIZE: u32 = WM_APP + 4;
 
 fn state_code(state: FrameState) -> usize {
     match state {
@@ -736,6 +741,18 @@ extern "system" fn frame_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
                 }
                 LRESULT(0)
             }
+            WM_APP_SET_REGION_SIZE => {
+                // Main-window resolution preset: same path as a
+                // toolbar preset click. Resize stays locked while
+                // recording/paused, exactly as on the toolbar.
+                if !inner.state.resize_locked() && w.0 > 0 && l.0 > 0 {
+                    inner.region =
+                        apply_preset(inner.region, (w.0 as u32, l.0 as u32), work_area(hwnd));
+                    sync_window(hwnd, inner);
+                    inner.emit(FrameIntent::RegionChanged);
+                }
+                LRESULT(0)
+            }
             WM_APP_CLOSE => {
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
@@ -967,6 +984,21 @@ impl FrameHandle {
     /// and re-syncs the window (border colour, toolbar, edit boxes).
     pub fn set_state(&self, state: FrameState) {
         self.post(WM_APP_SET_STATE, state_code(state));
+    }
+
+    /// Resize the region to `width`×`height` at its current
+    /// origin (main-window resolution preset). The wndproc clamps
+    /// to the work area, ignores it while resize is locked, and
+    /// emits `RegionChanged` with the size actually applied.
+    pub fn set_region_size(&self, width: u32, height: u32) {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(self.hwnd as *mut c_void),
+                WM_APP_SET_REGION_SIZE,
+                WPARAM(width as usize),
+                LPARAM(height as isize),
+            );
+        }
     }
 
     /// Destroy the frame window; its message loop then exits.

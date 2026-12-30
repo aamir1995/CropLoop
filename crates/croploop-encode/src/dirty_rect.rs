@@ -4,12 +4,16 @@
 //! frames with transparency for unchanged pixels inside the diff
 //! box.
 //!
-//! Optimisation pass (docs/ENCODER.md): lossy colour quantisation
-//! before palette building, a change threshold against the
-//! *displayed* frame so near-identical pixels stay transparent,
-//! a popularity/median-cut palette from a full-resolution
-//! histogram, colour-table/LZW sizes fitted to the content, and
-//! preset frame-rate caps with delay-preserving thinning.
+//! Optimisation passes (docs/ENCODER.md): lossy colour
+//! quantisation before palette building, a change threshold
+//! against the *displayed* frame so near-identical pixels stay
+//! transparent, a popularity/median-cut palette from a
+//! full-resolution histogram, colour-table/LZW sizes fitted to
+//! the content, preset frame-rate caps with delay-preserving
+//! thinning, and content-adaptive ("busy") settings: video-like
+//! content (very many distinct quantised colours) gets a smaller
+//! palette, a perceptual change threshold and a lower frame-rate
+//! cap, while UI-like content keeps the crisp base settings.
 
 use std::io::Write;
 use std::time::Instant;
@@ -149,10 +153,11 @@ impl Encoder for DirtyRectEncoder {
         };
         if !(settings.scale > 0.0 && settings.scale <= 1.0)
             || !(2..=256).contains(&settings.max_colors)
+            || !(2..=256).contains(&settings.busy_max_colors)
         {
             return Err(EncodeError::InvalidInput(format!(
-                "bad settings scale={} max_colors={}",
-                settings.scale, settings.max_colors
+                "bad settings scale={} max_colors={} busy_max_colors={}",
+                settings.scale, settings.max_colors, settings.busy_max_colors
             )));
         }
         let frames: Vec<EncodeFrame> = frames.collect();
@@ -190,29 +195,46 @@ impl Encoder for DirtyRectEncoder {
             })
             .collect();
         let (width, height) = (scaled[0].0, scaled[0].1);
-        let (scaled, thinned) = thin_frames(scaled, settings.max_fps);
-        self.thinned = thinned;
         self.coalesced = 0;
 
         // Shared palette from a full-resolution histogram of up to
         // 16 evenly spaced frames. Full resolution matters: stride
-        // sampling steps over thin text strokes at 1080p.
+        // sampling steps over thin text strokes at 1080p. The
+        // histogram is taken before frame-rate thinning so the
+        // busy decision below can also choose the thinning rate;
+        // sampling frames that will be thinned only widens the
+        // palette's colour coverage.
         let sample_count = scaled.len().min(16);
         let mut hist = Histogram::new(grid);
         for i in 0..sample_count {
             hist.add_bgra(&scaled[i * scaled.len() / sample_count].2);
         }
-        // One index is reserved for transparency.
-        let max_palette = (settings.max_colors - 1) as usize;
         let entries = hist.entries();
-        // Adaptive palette (Balanced): video-like content has tens
-        // of thousands of distinct quantised colours; UI content a
-        // few thousand. Cap busy content at 127 palette entries.
-        let max_palette = if settings.adaptive_palette && entries.len() > 16_384 {
-            max_palette.min(127)
+        // Busy (video-like) content has tens of thousands of
+        // distinct quantised colours; UI content a few thousand
+        // (benchmark: motion/mixed/smooth ~90-105k, ui/docs <6k).
+        // Busy content switches to the busy knobs: smaller palette,
+        // perceptual change threshold, lower frame-rate cap.
+        let busy = settings.adaptive_palette && entries.len() > 16_384;
+        let (max_colors, threshold, perceptual, max_fps) = if busy {
+            (
+                settings.busy_max_colors,
+                settings.busy_change_threshold,
+                true,
+                settings.busy_max_fps,
+            )
         } else {
-            max_palette
+            (
+                settings.max_colors,
+                settings.change_threshold,
+                settings.perceptual_threshold,
+                settings.max_fps,
+            )
         };
+        let (scaled, thinned) = thin_frames(scaled, max_fps);
+        self.thinned = thinned;
+        // One index is reserved for transparency.
+        let max_palette = (max_colors - 1) as usize;
         let palette = build_palette(&entries, max_palette, grid);
         drop(hist);
         let transparent = palette.len() as u8;
@@ -232,7 +254,7 @@ impl Encoder for DirtyRectEncoder {
 
         let w = width as usize;
         let npix = w * height as usize;
-        let threshold = i32::from(settings.change_threshold);
+        let threshold = i32::from(threshold);
         let mut displayed: Vec<u8> = vec![0; npix];
         let mut frame_idx: Vec<u8> = vec![0; npix];
         let mut redraw: Vec<u8> = vec![0; npix];
@@ -298,9 +320,24 @@ impl Encoder for DirtyRectEncoder {
                     let shown = displayed[i];
                     let redraw_px = idx != shown && {
                         let shown_rgb = palette[shown as usize];
-                        (0..3).any(|c| {
-                            (i32::from(quantized[c]) - i32::from(shown_rgb[c])).abs() > threshold
-                        })
+                        if perceptual {
+                            // Luma-weighted RMS difference (weights
+                            // 3/4/2, as in nearest-colour mapping):
+                            // blue-only drift is tolerated, green /
+                            // luma changes redraw. Compared against
+                            // the displayed colour, so the weighted
+                            // error stays bounded by the threshold
+                            // plus palette error.
+                            let d = [0, 1, 2]
+                                .map(|c| i32::from(quantized[c]) - i32::from(shown_rgb[c]));
+                            3 * d[0] * d[0] + 4 * d[1] * d[1] + 2 * d[2] * d[2]
+                                > 9 * threshold * threshold
+                        } else {
+                            (0..3).any(|c| {
+                                (i32::from(quantized[c]) - i32::from(shown_rgb[c])).abs()
+                                    > threshold
+                            })
+                        }
                     };
                     redraw[i] = u8::from(redraw_px);
                     if redraw_px {
@@ -411,8 +448,8 @@ mod tests {
     fn small_preset_scales_down() {
         let (out, _, _) = encode(vec![solid(1920, 1080, [10, 20, 30], 10)], Quality::Small);
         // Logical screen width/height at bytes 6..10, little-endian.
-        assert_eq!(u16::from_le_bytes([out[6], out[7]]), 1280);
-        assert_eq!(u16::from_le_bytes([out[8], out[9]]), 720);
+        assert_eq!(u16::from_le_bytes([out[6], out[7]]), 960);
+        assert_eq!(u16::from_le_bytes([out[8], out[9]]), 540);
     }
 
     #[test]
@@ -428,13 +465,29 @@ mod tests {
         assert_eq!(stats.frames_written, 2);
         assert_eq!(enc.coalesced, 1);
 
-        // Sharp's threshold (2) redraws the small shift too.
+        // An 8/4-level R/G shift is within Balanced's max-channel
+        // threshold (8) but exceeds Sharp's perceptual threshold
+        // (weighted RMS ~5.3 > 5): Balanced coalesces, Sharp
+        // redraws.
         let frames = vec![
             solid(32, 32, [100, 100, 100], 5),
-            solid(32, 32, [104, 102, 100], 5),
+            solid(32, 32, [110, 106, 100], 5),
         ];
+        let (_, stats, _) = encode(frames.clone(), Quality::Balanced);
+        assert_eq!(stats.frames_written, 1);
         let (_, stats, _) = encode(frames, Quality::Sharp);
         assert_eq!(stats.frames_written, 2);
+
+        // A blue-only shift of 12 levels is within Sharp's
+        // perceptual threshold (weighted RMS ~5.7 > 5 redraws;
+        // 8 levels is ~3.8 and coalesces), where a max-channel
+        // threshold of 5 would redraw both.
+        let frames = vec![
+            solid(32, 32, [100, 100, 100], 5),
+            solid(32, 32, [100, 100, 108], 5),
+        ];
+        let (_, stats, _) = encode(frames, Quality::Sharp);
+        assert_eq!(stats.frames_written, 1);
     }
 
     #[test]
@@ -517,12 +570,39 @@ mod tests {
             delay_cs: 10,
             bgra,
         };
-        // Balanced caps the table at 128 entries (packed 0xf6);
-        // Sharp keeps 256 (0xf7).
+        // Balanced busy settings cap the table at 64 entries
+        // (packed 0xf5); Sharp keeps 256 (0xf7).
         let (out, _, _) = encode(vec![frame.clone()], Quality::Balanced);
-        assert_eq!(out[10], 0xf6, "Balanced busy-content table");
+        assert_eq!(out[10], 0xf5, "Balanced busy-content table");
         let (out, _, _) = encode(vec![frame], Quality::Sharp);
         assert_eq!(out[10], 0xf7, "Sharp table");
+    }
+
+    #[test]
+    fn busy_content_uses_lower_frame_rate_cap() {
+        // 41 noise frames at 20 fps: busy content, so Balanced
+        // thins to its 12 fps busy cap (more than the 10 frames
+        // the 15 fps base cap would thin), Sharp keeps all.
+        let noise = |seed: u32| {
+            let mut bgra = Vec::new();
+            for i in 0..256u32 * 256 {
+                let h = (i ^ seed.wrapping_mul(0x9e37_79b9)).wrapping_mul(2_654_435_761);
+                bgra.extend_from_slice(&[(h >> 8) as u8, (h >> 16) as u8, (h >> 24) as u8, 255]);
+            }
+            EncodeFrame {
+                width: 256,
+                height: 256,
+                delay_cs: 5,
+                bgra,
+            }
+        };
+        let frames: Vec<EncodeFrame> = (0..41).map(noise).collect();
+        let (_, stats, enc) = encode(frames.clone(), Quality::Balanced);
+        assert!(enc.thinned > 10, "busy cap thinned {}", enc.thinned);
+        assert!(stats.frames_written < 31);
+        let (_, stats, enc) = encode(frames, Quality::Sharp);
+        assert_eq!(enc.thinned, 0);
+        assert_eq!(stats.frames_written, 41);
     }
 
     #[test]
@@ -532,7 +612,11 @@ mod tests {
             max_colors: 128,
             quant_step: 3,
             change_threshold: 8,
+            perceptual_threshold: false,
             adaptive_palette: true,
+            busy_max_colors: 64,
+            busy_change_threshold: 18,
+            busy_max_fps: 12,
             max_fps: 15,
         });
         let err = enc
