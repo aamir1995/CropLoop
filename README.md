@@ -8,7 +8,10 @@ watermark, no upload, no video formats — GIF only, done well.
 CropLoop is a free and open-source (AGPL-3.0-or-later) tool for everyone: developers and technical writers making GIFs
 for READMEs, documentation and bug reports, and anyone who wants
 to show, not tell — a quick how-to for a colleague, a bug clip for
-support, a moment worth sharing.
+support, a moment worth sharing. AI agents are first-class users
+too: agent mode (CLI/MCP, on the user's machine or headless) is
+planned on the same recording core, with consent and audit
+controls — see Platform support below.
 
 > **Status: first Windows beta, 0.2.0-beta.2.** Windows only for now
 > (Windows 10 version 2004+ / 11); macOS and Linux are later stages,
@@ -60,6 +63,7 @@ are in [docs/BETA.md](docs/BETA.md). Changes are listed in
 | macOS | 13+ (Apple Silicon) | Planned — ScreenCaptureKit; Screen Recording permission required |
 | Linux Wayland | GNOME / KDE | Planned — xdg-desktop-portal + PipeWire; global shortcuts need GNOME 48+ / portal 1.20+, with fallbacks on older desktops |
 | Linux X11 | Cinnamon-class desktops | Planned — floating frame, after Wayland |
+| AI agents (CLI/MCP) | Same OS support as above | Planned next stage — CLI + MCP server over the shared core, headless or on the user's machine, with consent, recording indicator and audit log |
 
 Delivery is staged: Windows beta → agent mode (CLI/MCP, headless,
 for AI agents recording on the user's machine or headless, sharing
