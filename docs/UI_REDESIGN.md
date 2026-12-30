@@ -25,11 +25,14 @@ the record of the single-window snapshot architecture it builds on.
   `aria-keyshortcuts`, labels and visible focus rings throughout.
 - **Control bar, row 2 (quick settings):** frame rate, quality,
   resolution preset dropdown, cursor toggle, "ask before saving",
-  save folder. These save immediately through the existing
-  `save_settings` command and apply from the next recording; they
-  lock while recording/paused/encoding so the settings a take used
-  are never ambiguous. The Settings view keeps hotkeys, the startup
-  welcome toggle and quality/size guidance.
+  save folder. Except for the resolution preset, these save
+  immediately through the existing `save_settings` command and
+  apply from the next recording. The resolution preset applies
+  immediately, is not persisted, and a restart restores the
+  default 800×450. They lock while recording/paused/encoding so
+  the settings a take used are never ambiguous. The Settings view
+  keeps hotkeys, the startup welcome toggle and quality/size
+  guidance.
 - **Welcome is a dialog only:** brief text, Get started, and a
   "Don't show this again" checkbox (ticked by default), as a modal
   `alertdialog` over the stage with the control bar unreachable
@@ -74,9 +77,10 @@ the record of the single-window snapshot architecture it builds on.
     15+ fps on at least 1280×720 (a milder size note from 2.5×).
     Ratios are data-rate arithmetic, not a promised file size —
     content decides the final size;
-  - degraded quality for Small: output downscaled to about
-    two-thirds (with the resulting dimensions) and frame rate capped
-    at 10 fps, so fine text may soften;
+  - degraded quality for Small: output downscaled to half size
+    (scale 0.5, e.g. 1920×1080 → 960×540, with the resulting
+    dimensions shown) and frame rate capped at 10 fps, so fine
+    text may soften;
   - frame-rate caps that make a selection ineffective (Small above
     10 fps, Balanced above 15 fps), and Sharp at high frame rates.
 - **Kept:** single lazy window destroyed on close, no webview in the

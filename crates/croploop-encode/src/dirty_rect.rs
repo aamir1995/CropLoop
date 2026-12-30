@@ -198,16 +198,24 @@ impl Encoder for DirtyRectEncoder {
         self.coalesced = 0;
 
         // Shared palette from a full-resolution histogram of up to
-        // 16 evenly spaced frames. Full resolution matters: stride
-        // sampling steps over thin text strokes at 1080p. The
-        // histogram is taken before frame-rate thinning so the
-        // busy decision below can also choose the thinning rate;
-        // sampling frames that will be thinned only widens the
-        // palette's colour coverage.
+        // 16 evenly spaced frames, plus the final frame when the
+        // stride would skip it, so a colour introduced only at
+        // the end is represented. (Respreading the 16 samples to
+        // end exactly on the final frame was tried and rejected:
+        // the new stride aliases with periodic content and can
+        // drop a recurring colour from the palette.) Full
+        // resolution matters: stride sampling steps over thin
+        // text strokes at 1080p. The histogram is taken before
+        // frame-rate thinning so the busy decision below can also
+        // choose the thinning rate; sampling frames that will be
+        // thinned only widens the palette's colour coverage.
         let sample_count = scaled.len().min(16);
         let mut hist = Histogram::new(grid);
         for i in 0..sample_count {
             hist.add_bgra(&scaled[i * scaled.len() / sample_count].2);
+        }
+        if scaled.len() > sample_count {
+            hist.add_bgra(&scaled[scaled.len() - 1].2);
         }
         let entries = hist.entries();
         // Busy (video-like) content has tens of thousands of
@@ -442,6 +450,30 @@ mod tests {
         assert_eq!(enc.coalesced, 1);
         assert_eq!(&out[0..6], b"GIF89a");
         assert_eq!(stats.bytes_written, out.len() as u64);
+    }
+
+    #[test]
+    fn palette_sampling_includes_final_frame() {
+        // More than the 16 sampled frames, with white introduced
+        // only by the final frame: palette sampling must include
+        // that frame or white maps to the dark colour and the
+        // final frame coalesces away.
+        let mut frames: Vec<EncodeFrame> =
+            (0..16).map(|_| solid(16, 16, [16, 16, 16], 5)).collect();
+        frames.push(solid(16, 16, [255, 255, 255], 5));
+        let (out, stats, _) = encode(frames, Quality::Sharp);
+        assert_eq!(stats.frames_written, 2, "final white frame is written");
+        // Global colour table starts at byte 13; its size is
+        // 2^(n+1) entries, n in the packed field's low 3 bits.
+        let gct_entries = 1usize << ((out[10] & 0x07) + 1);
+        let gct = &out[13..13 + gct_entries * 3];
+        assert!(
+            gct.as_chunks::<3>()
+                .0
+                .iter()
+                .any(|rgb| rgb.iter().all(|&c| c >= 240)),
+            "palette retains the final frame's white: {gct:?}"
+        );
     }
 
     #[test]

@@ -245,13 +245,35 @@ let settingsDirty = false;
 let settingsSaving = false;
 let settingsAppliedOnce = false;
 
+// Settings saves are serialised through a queue of field-scoped
+// patches applied to the last backend-acknowledged settings (see
+// queueSettingsSave). This window is the only writer of these
+// fields (onboardingSeen is owned by set_onboarding_seen), and a
+// state snapshot can lag an acknowledged save, so acknowledged
+// settings — not ui.settings — are the base every save builds on
+// and what the settings controls render from.
+type SettingsPatch = Partial<Omit<SettingsInfo, "onboardingSeen">>;
+let acknowledgedSettings: SettingsInfo | null = null;
+let settingsSaveQueue: Promise<void> = Promise.resolve();
+
 // Diagnostics local state.
 let diagnosticsLoaded = false;
 
 // Control-bar local state. Quick settings save immediately; the
 // folder text is the only free-text field, so it alone can be dirty.
-let barSaving = false;
+// A count, not a flag: several quick-setting saves can be queued.
+let barSaveCount = 0;
 let folderDirty = false;
+
+// Recovery-view local state. The list is rebuilt only when the
+// recovery data actually changes (signature cache), so state
+// refreshes cannot cancel an armed discard or steal focus; armed
+// and busy state live here, keyed by spool path, so they also
+// survive a rebuild when the data does change.
+let recoverySignature: string | null = null;
+const recoveryArmed = new Set<string>();
+const recoveryBusy = new Set<string>();
+const recoveryArmTimers = new Map<string, number>();
 // Clock interpolation between backend elapsed updates (~4/s while
 // recording): base value + when it arrived; paused freezes it.
 let clockBaseMs = 0;
@@ -321,6 +343,12 @@ function applyState(next: UiState): void {
   const previousSeq = appliedViewSeq;
   ui = next;
   loaded = true;
+  // Seed the acknowledged settings once; afterwards only
+  // onboardingSeen (owned by the backend command) is taken from
+  // snapshots, which can lag a save this window just made.
+  acknowledgedSettings = acknowledgedSettings
+    ? { ...acknowledgedSettings, onboardingSeen: next.settings.onboardingSeen }
+    : { ...next.settings };
   el<HTMLElement>("#loading-panel").hidden = true;
   el<HTMLSpanElement>("#version").textContent = next.version;
 
@@ -717,10 +745,10 @@ function renderBar(): void {
     (el<HTMLElement>(id) as HTMLInputElement | HTMLSelectElement).disabled = busy;
   }
 
-  // Reflect backend settings, without clobbering an in-flight save
-  // or the folder text being typed.
-  if (!barSaving) {
-    const settings = ui.settings;
+  // Reflect acknowledged settings, without clobbering a queued or
+  // in-flight save or the folder text being typed.
+  if (barSaveCount === 0) {
+    const settings = acknowledgedSettings ?? ui.settings;
     const fpsSelect = el<HTMLSelectElement>("#fps");
     if (!Array.from(fpsSelect.options).some((o) => Number(o.value) === settings.fps)) {
       const option = document.createElement("option");
@@ -765,15 +793,65 @@ function renderSettingsFromState(): void {
   // Never clobber unsaved hotkey edits with a state refresh.
   // (Quick settings live in the control bar; see renderBar.)
   if (settingsAppliedOnce && settingsDirty) return;
-  el<HTMLInputElement>("#pause-hotkey").value = ui.settings.pauseHotkey;
-  el<HTMLInputElement>("#stop-hotkey").value = ui.settings.stopHotkey;
+  const settings = acknowledgedSettings ?? ui.settings;
+  el<HTMLInputElement>("#pause-hotkey").value = settings.pauseHotkey;
+  el<HTMLInputElement>("#stop-hotkey").value = settings.stopHotkey;
   settingsAppliedOnce = true;
+}
+
+/** Repaint one recovery item's buttons from the armed/busy sets,
+ * without rebuilding the list. */
+function paintRecoveryItem(spoolPath: string): void {
+  const list = el<HTMLUListElement>("#recovery-list");
+  list
+    .querySelectorAll<HTMLButtonElement>("button[data-spool-path]")
+    .forEach((btn) => {
+      if (btn.dataset.spoolPath !== spoolPath) return;
+      btn.disabled = recoveryBusy.has(spoolPath);
+      if (btn.dataset.action === "discard") {
+        const armed = recoveryArmed.has(spoolPath);
+        btn.textContent = armed ? "Confirm discard" : "Discard";
+        btn.classList.toggle("btn-danger-armed", armed);
+      }
+    });
+}
+
+function disarmRecoveryDiscard(spoolPath: string): void {
+  window.clearTimeout(recoveryArmTimers.get(spoolPath));
+  recoveryArmTimers.delete(spoolPath);
+  recoveryArmed.delete(spoolPath);
 }
 
 function renderRecovery(): void {
   if (!ui) return;
+  // State refreshes arrive constantly (elapsed clock, encode
+  // progress, …); rebuilding the buttons for each one would cancel
+  // an armed discard and drop keyboard focus. Rebuild only when
+  // the recovery data itself changes.
+  const signature = JSON.stringify(ui.recovery);
+  if (signature === recoverySignature) return;
+  recoverySignature = signature;
+
   const list = el<HTMLUListElement>("#recovery-list");
   el<HTMLDivElement>("#recovery-empty").hidden = ui.recovery.length !== 0;
+
+  // Forget armed/busy state for spools that are no longer offered.
+  const present = new Set(ui.recovery.map((r) => r.spoolPath));
+  for (const spoolPath of [...recoveryArmed]) {
+    if (!present.has(spoolPath)) disarmRecoveryDiscard(spoolPath);
+  }
+  for (const spoolPath of [...recoveryBusy]) {
+    if (!present.has(spoolPath)) recoveryBusy.delete(spoolPath);
+  }
+
+  // Remember focus inside the list so a rebuild can restore it to
+  // the equivalent button (or the heading if that item is gone).
+  const active = document.activeElement as HTMLElement | null;
+  const focusSpool =
+    active && list.contains(active) ? active.dataset.spoolPath : undefined;
+  const focusAction =
+    active && list.contains(active) ? active.dataset.action : undefined;
+
   list.replaceChildren();
   for (const recovery of ui.recovery) {
     const item = document.createElement("li");
@@ -801,55 +879,70 @@ function renderRecovery(): void {
     recoverButton.type = "button";
     recoverButton.className = "btn btn-primary";
     recoverButton.textContent = "Recover";
+    recoverButton.dataset.action = "recover";
+    recoverButton.dataset.spoolPath = recovery.spoolPath;
     const discardButton = document.createElement("button");
     discardButton.type = "button";
     discardButton.className = "btn btn-danger-outline";
-    discardButton.textContent = "Discard";
+    discardButton.dataset.action = "discard";
+    discardButton.dataset.spoolPath = recovery.spoolPath;
     actions.append(recoverButton, discardButton);
 
-    let discardArmed = false;
-    let discardTimer: number | undefined;
     recoverButton.addEventListener("click", () => {
-      recoverButton.disabled = true;
-      discardButton.disabled = true;
+      if (recoveryBusy.has(recovery.spoolPath)) return;
+      disarmRecoveryDiscard(recovery.spoolPath);
+      recoveryBusy.add(recovery.spoolPath);
+      paintRecoveryItem(recovery.spoolPath);
       setRecoveryStatus("Recovering recording…", "info", true);
       void invoke("recover_take", { spoolPath: recovery.spoolPath }).catch((err) => {
+        recoveryBusy.delete(recovery.spoolPath);
+        paintRecoveryItem(recovery.spoolPath);
         setRecoveryStatus(`Could not recover: ${errorText(err)}`, "error", true);
-        recoverButton.disabled = false;
-        discardButton.disabled = false;
       });
       // Success arrives as ui-state-changed switching to the result view.
     });
     discardButton.addEventListener("click", () => {
-      if (!discardArmed) {
-        discardArmed = true;
-        discardButton.textContent = "Confirm discard";
-        discardButton.classList.add("btn-danger-armed");
-        discardTimer = window.setTimeout(() => {
-          discardArmed = false;
-          discardButton.textContent = "Discard";
-          discardButton.classList.remove("btn-danger-armed");
-        }, 4_000);
+      if (recoveryBusy.has(recovery.spoolPath)) return;
+      if (!recoveryArmed.has(recovery.spoolPath)) {
+        recoveryArmed.add(recovery.spoolPath);
+        paintRecoveryItem(recovery.spoolPath);
+        recoveryArmTimers.set(
+          recovery.spoolPath,
+          window.setTimeout(() => {
+            disarmRecoveryDiscard(recovery.spoolPath);
+            paintRecoveryItem(recovery.spoolPath);
+          }, 4_000),
+        );
         return;
       }
-      window.clearTimeout(discardTimer);
-      recoverButton.disabled = true;
-      discardButton.disabled = true;
+      disarmRecoveryDiscard(recovery.spoolPath);
+      recoveryBusy.add(recovery.spoolPath);
+      paintRecoveryItem(recovery.spoolPath);
       void invoke("discard_recovery", { spoolPath: recovery.spoolPath })
         .then(() => setRecoveryStatus("Recording discarded.", "success"))
         .catch((err) => {
+          recoveryBusy.delete(recovery.spoolPath);
+          paintRecoveryItem(recovery.spoolPath);
           setRecoveryStatus(`Could not discard: ${errorText(err)}`, "error", true);
-          recoverButton.disabled = false;
-          discardButton.disabled = false;
-          discardButton.textContent = "Discard";
-          discardButton.classList.remove("btn-danger-armed");
         });
+      // The item leaves the list via ui-state-changed; busy state
+      // is pruned then, so the buttons stay disabled until it does.
     });
     item.append(details, actions);
     list.append(item);
+    paintRecoveryItem(recovery.spoolPath);
+  }
+
+  if (focusSpool && focusAction) {
+    const target = Array.from(
+      list.querySelectorAll<HTMLButtonElement>("button[data-spool-path]"),
+    ).find(
+      (btn) => btn.dataset.spoolPath === focusSpool && btn.dataset.action === focusAction,
+    );
+    if (target && !target.disabled) target.focus({ preventScroll: true });
+    else el<HTMLElement>("#view-recovery h2").focus({ preventScroll: true });
   }
 }
-
 function renderRecentErrors(): void {
   if (!ui) return;
   const list = el<HTMLUListElement>("#recent-errors");
@@ -871,6 +964,35 @@ function renderRecentErrors(): void {
 // ---------------------------------------------------------------------------
 // Actions
 // ---------------------------------------------------------------------------
+
+/**
+ * Queue a settings save. The backend replaces the whole settings
+ * record, so each route (hotkey form, control-bar quick settings)
+ * submits only the fields it owns as a patch; patches run one at a
+ * time, each built on the settings the previous save had
+ * acknowledged. Overlapping saves therefore cannot overwrite each
+ * other with a stale copy of ui.settings, whichever order the
+ * events arrived in. A failed save leaves the acknowledged base
+ * untouched, so a queued patch behind it still applies cleanly.
+ */
+function queueSettingsSave(patch: SettingsPatch): Promise<void> {
+  const run = async (): Promise<void> => {
+    if (!acknowledgedSettings) throw new Error("Settings have not loaded yet.");
+    const settings: SettingsInfo = { ...acknowledgedSettings, ...patch };
+    await invoke("save_settings", { settings });
+    // Keep any onboardingSeen merged from a snapshot while this
+    // save was in flight; the backend owns that field.
+    acknowledgedSettings = {
+      ...settings,
+      onboardingSeen: acknowledgedSettings.onboardingSeen,
+    };
+  };
+  const result = settingsSaveQueue.then(run, run);
+  // Keep the queue alive after a failure; the caller still sees it
+  // through the returned promise.
+  settingsSaveQueue = result.catch(() => undefined);
+  return result;
+}
 
 function disarmDelete(): void {
   window.clearTimeout(deleteArmTimer);
@@ -937,13 +1059,18 @@ function wireEvents(): void {
     });
   });
   el<HTMLButtonElement>("#welcome-start").addEventListener("click", () => {
+    // Browser preview has no backend to invoke; go straight to
+    // settings instead of trapping the user on the welcome dialog.
+    if (!runningUnderTauri()) {
+      showView("settings");
+      return;
+    }
     void (async () => {
       try {
         await invoke("set_onboarding_seen", { seen: dontShow.checked });
         // Close the window back to the frame; if there is no frame
         // (non-Windows / --settings) the backend keeps us in settings.
         await invoke("dismiss_welcome");
-        if (!runningUnderTauri()) showView("settings");
       } catch (err) {
         setWelcomeStatus(errorText(err), "error", true);
       }
@@ -1036,17 +1163,25 @@ function wireEvents(): void {
     settingsSaving = true;
     el<HTMLButtonElement>("#save-settings").disabled = true;
     setSettingsStatus("Saving…", "info", true);
-    // Hotkeys only: quick settings are owned by the control bar and
-    // carried through unchanged.
-    const settings: SettingsInfo = {
-      ...ui.settings,
-      pauseHotkey: el<HTMLInputElement>("#pause-hotkey").value.trim(),
-      stopHotkey: el<HTMLInputElement>("#stop-hotkey").value.trim(),
-    };
-    void invoke("save_settings", { settings })
+    // Hotkeys only, as a patch on the acknowledged settings: quick
+    // settings are owned by the control bar, and a queued save from
+    // either route must not overwrite the other's fields.
+    const pauseHotkey = el<HTMLInputElement>("#pause-hotkey").value.trim();
+    const stopHotkey = el<HTMLInputElement>("#stop-hotkey").value.trim();
+    void queueSettingsSave({ pauseHotkey, stopHotkey })
       .then(() => {
-        settingsDirty = false;
-        setSettingsStatus("Saved. Applies from the next recording.", "success");
+        // Edits made while this save was queued/in flight are not
+        // saved yet; keep them dirty so a state refresh cannot
+        // clobber them.
+        const stillCurrent =
+          el<HTMLInputElement>("#pause-hotkey").value.trim() === pauseHotkey &&
+          el<HTMLInputElement>("#stop-hotkey").value.trim() === stopHotkey;
+        if (stillCurrent) {
+          settingsDirty = false;
+          setSettingsStatus("Saved. Applies from the next recording.", "success");
+        } else {
+          setSettingsStatus("Unsaved changes.", "info", true);
+        }
       })
       .catch((err) => setSettingsStatus(`Could not save: ${errorText(err)}`, "error", true))
       .finally(() => {
@@ -1098,18 +1233,25 @@ function wireEvents(): void {
       return;
     }
     const saveDir = el<HTMLInputElement>("#save-dir").value.trim();
-    const settings: SettingsInfo = {
-      ...ui.settings,
+    // Quick-setting fields only, as a patch on the acknowledged
+    // settings: the hotkeys are owned by the settings form, and a
+    // queued save from either route must not overwrite the other's
+    // fields with a stale copy.
+    const patch: SettingsPatch = {
       fps: Number(el<HTMLSelectElement>("#fps").value),
       quality: el<HTMLSelectElement>("#quality").value as Quality,
       cursorEnabled: el<HTMLInputElement>("#cursor-enabled").checked,
       askFirst: el<HTMLInputElement>("#ask-first").checked,
       saveDir: saveDir === "" ? null : saveDir,
     };
-    barSaving = true;
-    void invoke("save_settings", { settings })
+    barSaveCount += 1;
+    void queueSettingsSave(patch)
       .then(() => {
-        folderDirty = false;
+        // Folder text typed while this save was queued/in flight
+        // is not saved yet; keep it dirty.
+        if (el<HTMLInputElement>("#save-dir").value.trim() === saveDir) {
+          folderDirty = false;
+        }
         setBarStatus("Saved — applies to the next recording.", "success");
       })
       .catch((err) => {
@@ -1117,7 +1259,7 @@ function wireEvents(): void {
         void refreshState();
       })
       .finally(() => {
-        barSaving = false;
+        barSaveCount -= 1;
         renderBar();
       });
   };
@@ -1152,7 +1294,14 @@ function wireEvents(): void {
       height: Number(match[2]),
     })
       .then(() =>
-        setBarStatus(`Frame resized to ${match[1]}×${match[2]}.`, "success"),
+        // The frame may clamp the region to fit the screen; the
+        // applied size arrives in the next state snapshot and is
+        // what the dropdown then shows, so only claim the request.
+        setBarStatus(
+          `Frame resize to ${match[1]}×${match[2]} requested — it may be ` +
+            "clamped to fit the screen; the size shown updates once applied.",
+          "success",
+        ),
       )
       .catch((err) => {
         setBarStatus(errorText(err), "error", true);
@@ -1163,6 +1312,8 @@ function wireEvents(): void {
   // Window shortcuts (never while typing in a field): R record,
   // P pause/resume, S stop, Esc cancel / dismiss welcome.
   document.addEventListener("keydown", (event) => {
+    // Held keys auto-repeat; transport actions fire once per press.
+    if (event.repeat) return;
     if (event.metaKey || event.ctrlKey || event.altKey) return;
     const target = event.target as HTMLElement | null;
     if (

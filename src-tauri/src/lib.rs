@@ -257,9 +257,12 @@ pub struct UiStateInfo {
     /// recording/paused and frozen at the take duration after
     /// Stop. Drives the control-bar mm:ss clock.
     pub elapsed_ms: u64,
-    /// Current frame region size, for the resolution preset
-    /// dropdown and size warnings. 0×0 when no frame has reported
-    /// yet (e.g. `--settings` with no frame in this process).
+    /// Frame-confirmed region size, for the resolution preset
+    /// dropdown and size warnings. A requested preset size only
+    /// appears here once the frame applies/clamps it and reports
+    /// `RegionChanged`; until then this keeps the previous
+    /// confirmed size. 0×0 when no frame has reported yet (e.g.
+    /// `--settings` with no frame in this process).
     pub region_width: u32,
     pub region_height: u32,
 }
@@ -547,6 +550,31 @@ enum Phase {
     Result,
 }
 
+/// Frame border/toolbar state matching the controller phase.
+/// Encoding/result/idle all show the idle frame; recording and
+/// paused must be preserved (resize lock, pause/stop buttons)
+/// whenever the frame is re-shown, e.g. when the main window is
+/// closed mid-take.
+fn frame_state_for_phase(phase: Phase) -> FrameState {
+    match phase {
+        Phase::Recording => FrameState::Recording,
+        Phase::Paused => FrameState::Paused,
+        Phase::Idle | Phase::Encoding | Phase::Result => FrameState::Idle,
+    }
+}
+
+/// How long a control-bar preset resize may stay unconfirmed
+/// before it is treated as lost. The frame normally answers with
+/// `RegionChanged` within a message-loop turn; the timeout only
+/// covers a request the frame dropped (e.g. resize became locked
+/// before it was processed), so Record is never blocked forever
+/// on a confirmation that will not arrive.
+const PENDING_REGION_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn pending_region_expired(requested_at: Instant, now: Instant) -> bool {
+    now.duration_since(requested_at) >= PENDING_REGION_TIMEOUT
+}
+
 // ---------------------------------------------------------------------------
 // Window helpers. Creation/destruction is marshalled to the main
 // thread; the controller only ever asks.
@@ -756,7 +784,17 @@ struct Controller {
     pending_pump_error: Option<String>,
     /// Last region the frame reported; control-bar Record starts
     /// on it, exactly as the frame's own Record button would.
+    /// Only frame-confirmed regions land here (and in the
+    /// snapshot): a requested preset size is never stored here
+    /// before the frame applies and clamps it.
     last_region: Option<Region>,
+    /// Preset size asked of the frame but not yet confirmed by
+    /// its `RegionChanged`, with when it was asked. Record is
+    /// rejected while this is set (and unexpired) so a take can
+    /// never start on requested-but-unapplied dimensions, which
+    /// may exceed the capture source. Cleared on `RegionChanged`,
+    /// frame close/failure, and a fresh frame's initial region.
+    pending_region_size: Option<((u32, u32), Instant)>,
     /// Throttles elapsed-clock snapshot publishes while recording.
     last_elapsed_publish: Instant,
 }
@@ -912,7 +950,11 @@ impl Controller {
             }
             // Control-bar clock: republish ~4×/s while recording
             // (only when the window exists — no webview, no cost).
-            if matches!(self.phase, Phase::Recording | Phase::Paused)
+            // Paused is excluded: the clock is frozen then and the
+            // pause transition already published it, so republishing
+            // the identical full snapshot would only make the
+            // frontend rebuild unchanged controls.
+            if self.phase == Phase::Recording
                 && self.last_elapsed_publish.elapsed() >= Duration::from_millis(250)
                 && self.snapshot.lock().expect("snapshot lock").window_open
             {
@@ -935,10 +977,14 @@ impl Controller {
                 self.frame_hwnd = hwnd;
                 self.frame_alive = true;
                 self.frame_alive_flag.store(true, Ordering::SeqCst);
+                // A fresh frame's initial region is confirmed;
+                // any preset asked of a previous frame is moot.
+                self.pending_region_size = None;
                 self.note_region(region);
             }
             ControllerCmd::FrameFailed(message) => {
                 eprintln!("croploop: native frame unavailable ({message}); opening settings");
+                self.pending_region_size = None;
                 self.frame_alive = false;
                 self.frame_alive_flag.store(false, Ordering::SeqCst);
                 self.show_view(if self.settings.onboarding_seen {
@@ -948,6 +994,10 @@ impl Controller {
                 });
             }
             ControllerCmd::FrameClosed => {
+                // No frame will confirm a pending preset now;
+                // `last_region` is retained for display only and
+                // Record rejects until a frame is live again.
+                self.pending_region_size = None;
                 self.frame_alive = false;
                 self.frame_alive_flag.store(false, Ordering::SeqCst);
             }
@@ -1014,7 +1064,9 @@ impl Controller {
                     self.show_view(UiView::Recovery);
                 } else if self.frame_alive {
                     destroy_main_window(&self.app, &self.snapshot);
-                    self.frame_show_idle();
+                    // Recording may have started from the frame
+                    // while the welcome was open; keep its state.
+                    self.frame_show_current();
                 } else {
                     self.show_view(UiView::Settings);
                 }
@@ -1035,13 +1087,32 @@ impl Controller {
 
     fn on_transport(&mut self, action: TransportAction) {
         match action {
-            TransportAction::Record => match self.last_region {
-                Some(region) => self.start_recording(region, true),
-                None => {
-                    self.report_error("no frame yet — position the frame, then press Record");
+            TransportAction::Record => {
+                if self.want_frame
+                    && !self.frame_alive
+                    && !self.encoding
+                    && !matches!(self.phase, Phase::Recording | Phase::Paused)
+                {
+                    // The frame was closed (e.g. mid-take) but its
+                    // last region is retained: never start capture
+                    // on it with no visible frame to pause/stop.
+                    // Record again reopens the frame explicitly.
+                    self.report_error(
+                        "the frame is closed — use Record again to reopen it before recording",
+                    );
                     self.show_view(UiView::Result);
+                } else {
+                    match self.last_region {
+                        Some(region) => self.start_recording(region, true),
+                        None => {
+                            self.report_error(
+                                "no frame yet — position the frame, then press Record",
+                            );
+                            self.show_view(UiView::Result);
+                        }
+                    }
                 }
-            },
+            }
             TransportAction::Pause => self.pause(),
             TransportAction::Resume => self.resume(),
             TransportAction::Stop => {
@@ -1062,11 +1133,13 @@ impl Controller {
         match (&self.frame, self.frame_alive) {
             (Some(frame), true) => {
                 frame.set_region_size(width, height);
-                // Optimistic only until RegionChanged lands with
-                // the clamped size actually applied.
-                if let Some(region) = self.last_region {
-                    self.note_region(Region::new(region.x, region.y, width, height));
-                }
+                // Requested size stays pending, separate from the
+                // confirmed `last_region`/snapshot size, until the
+                // frame's RegionChanged reports the clamped size
+                // actually applied. Record rejects meanwhile (see
+                // start_recording), so unconfirmed dimensions that
+                // may exceed the source can never start a take.
+                self.pending_region_size = Some(((width, height), Instant::now()));
                 Ok(())
             }
             _ => Err("the frame is not running in this window".into()),
@@ -1081,6 +1154,19 @@ impl Controller {
 
     fn frame_show_idle(&mut self) {
         self.frame_set_state(FrameState::Idle);
+        if self.frame_alive {
+            if let Some(frame) = &self.frame {
+                frame.show();
+            }
+        }
+    }
+
+    /// Show the frame in the state matching the current phase.
+    /// Used when the main window goes away mid-take: forcing
+    /// Idle there would unlock resize and drop pause/stop from
+    /// the toolbar while capture continues.
+    fn frame_show_current(&mut self) {
+        self.frame_set_state(frame_state_for_phase(self.phase));
         if self.frame_alive {
             if let Some(frame) = &self.frame {
                 frame.show();
@@ -1113,8 +1199,15 @@ impl Controller {
                 }
             }
             FrameIntent::Cancel => self.cancel_recording(),
-            FrameIntent::Close => return self.on_frame_close(),
+            FrameIntent::Close => {
+                self.pending_region_size = None;
+                return self.on_frame_close();
+            }
             FrameIntent::RegionChanged => {
+                // Frame-confirmed region (note_region above has
+                // stored it): any pending preset is now applied
+                // or superseded by this reported region.
+                self.pending_region_size = None;
                 if matches!(self.phase, Phase::Recording | Phase::Paused) {
                     if let Some(session) = &mut self.session {
                         let crop = source_relative_crop(session, event.region);
@@ -1187,7 +1280,11 @@ impl Controller {
             }
             CloseAction::DestroyWindow => {
                 destroy_main_window(&self.app, &self.snapshot);
-                self.frame_show_idle();
+                // The take is retained and may still be recording
+                // or paused: re-show the frame in that state, not
+                // Idle (which would unlock resize and remove
+                // pause/stop while capture continues).
+                self.frame_show_current();
                 true
             }
             CloseAction::Quit => {
@@ -1211,12 +1308,47 @@ impl Controller {
     fn start_recording(&mut self, region: Region, keep_window: bool) {
         if self.encoding || matches!(self.phase, Phase::Recording | Phase::Paused) {
             self.report_error("already recording or encoding; Record ignored");
-            self.frame_set_state(match self.phase {
-                Phase::Paused => FrameState::Paused,
-                Phase::Recording => FrameState::Recording,
-                _ => FrameState::Idle,
-            });
+            self.frame_set_state(frame_state_for_phase(self.phase));
             return;
+        }
+        if self.want_frame && !self.frame_alive {
+            // Never capture a retained region with no visible
+            // frame (closed mid-take, or a Record intent queued
+            // behind its close): there would be no pause/stop
+            // surface. The old take is left untouched; Record
+            // again reopens the frame explicitly.
+            self.report_error(
+                "the frame is closed — use Record again to reopen it before recording",
+            );
+            if keep_window {
+                self.show_view(UiView::Result);
+            }
+            return;
+        }
+        if let Some(((width, height), requested_at)) = self.pending_region_size {
+            if pending_region_expired(requested_at, Instant::now()) {
+                // Confirmation never arrived (frame dropped the
+                // request); the confirmed region is safe to use.
+                self.pending_region_size = None;
+            } else {
+                // A preset resize is unconfirmed: starting now
+                // could use dimensions the frame has not applied
+                // or clamped. Reject (old take untouched) and
+                // re-ask after restoring the frame state, in case
+                // the frame dropped the first request because its
+                // toolbar had already switched to Recording.
+                self.report_error("applying the new region size — press Record again in a moment");
+                self.frame_set_state(frame_state_for_phase(self.phase));
+                if self.frame_alive {
+                    if let Some(frame) = &self.frame {
+                        frame.set_region_size(width, height);
+                    }
+                }
+                if keep_window {
+                    self.show_view(UiView::Result);
+                }
+                return;
+            }
         }
         if self.session.is_some() {
             // Record pressed while a take exists, or after a
@@ -1312,6 +1444,9 @@ impl Controller {
         }
         self.session = Some(session);
         self.phase = Phase::Recording;
+        // A live new take supersedes any earlier frame close:
+        // closing its result must not quit the app.
+        self.quit_after_result_close = false;
         self.frame_set_state(FrameState::Recording);
         self.start_hotkeys();
     }
@@ -1450,6 +1585,14 @@ impl Controller {
         if let Some(session) = &self.session {
             self.last_spool = session.spool_path().map(Path::to_path_buf);
         }
+        // Publish the frozen clock in a non-recording phase
+        // before the ask-first dialog blocks this thread:
+        // otherwise the frontend keeps interpolating the elapsed
+        // clock from the last "recording" snapshot for as long
+        // as the dialog is open. Cancelling below moves to Idle;
+        // choosing a path spawns the encode from Encoding.
+        self.phase = Phase::Encoding;
+        self.sync_snapshot();
         // Ask-first: choose the output path now that the spool is
         // closed. Cancelling keeps the spool; the result view
         // shows the cancelled state with Retry (which asks again).
@@ -1474,7 +1617,7 @@ impl Controller {
                 }
             }
         }
-        self.phase = Phase::Encoding;
+        // Phase already Encoding (published above, pre-dialog).
         self.frame_set_state(FrameState::Idle);
         let session = self.session.take().expect("session checked above");
         self.spawn_session_encode(session, EncodeKind::Fresh);
@@ -2920,8 +3063,10 @@ fn record_cancel(shared: State<'_, Shared>) {
 
 /// Control-bar resolution preset: resize the frame region. The
 /// size actually applied (after work-area clamping) returns in
-/// the snapshot via the frame's `RegionChanged`.
-#[tauri::command]
+/// the snapshot via the frame's `RegionChanged`. `async` so the
+/// up-to-10s controller ack wait runs off the main thread
+/// instead of freezing the window.
+#[tauri::command(async)]
 fn set_region_preset(width: u32, height: u32, shared: State<'_, Shared>) -> Result<(), String> {
     let (ack_tx, ack_rx) = mpsc::channel();
     shared.send(ControllerCmd::SetRegionSize {
@@ -3045,6 +3190,7 @@ pub fn run() {
                 spool_dir,
                 pending_pump_error: None,
                 last_region: None,
+                pending_region_size: None,
                 last_elapsed_publish: Instant::now(),
             };
             // The controller decides whether a startup window is
@@ -3142,6 +3288,35 @@ mod tests {
         assert!(validate_region_size(800, 89).is_err());
         assert!(validate_region_size(0, 0).is_err());
         assert!(validate_region_size(99_999, 450).is_err());
+    }
+
+    #[test]
+    fn frame_state_matches_phase_so_close_mid_take_keeps_controls() {
+        // Closing the main window while recording/paused must
+        // not drop the frame to Idle (resize unlock, no
+        // pause/stop); every non-take phase shows Idle.
+        assert_eq!(
+            frame_state_for_phase(Phase::Recording),
+            FrameState::Recording
+        );
+        assert_eq!(frame_state_for_phase(Phase::Paused), FrameState::Paused);
+        assert_eq!(frame_state_for_phase(Phase::Idle), FrameState::Idle);
+        assert_eq!(frame_state_for_phase(Phase::Encoding), FrameState::Idle);
+        assert_eq!(frame_state_for_phase(Phase::Result), FrameState::Idle);
+    }
+
+    #[test]
+    fn pending_region_preset_expires_instead_of_blocking_record_forever() {
+        let asked = Instant::now();
+        assert!(!pending_region_expired(asked, asked));
+        assert!(!pending_region_expired(
+            asked,
+            asked + PENDING_REGION_TIMEOUT - Duration::from_millis(1)
+        ));
+        assert!(pending_region_expired(
+            asked,
+            asked + PENDING_REGION_TIMEOUT
+        ));
     }
 
     #[test]

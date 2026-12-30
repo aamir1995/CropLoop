@@ -131,11 +131,13 @@ or pick different hotkeys in Settings.
 By default, recordings auto-save to **`Pictures/CropLoop/`** with
 timestamped names like `CropLoop_20261230_171300.gif`. The control
 bar at the bottom of the CropLoop window holds the everyday
-settings, saved as soon as they change and applied from the next
-recording: frame rate (5/10/12/15/20 fps, default 10), quality
-preset (Small / Balanced / Sharp), resolution preset
-(640×360 / 800×450 / 1280×720 / 1920×1080, which resizes the
-frame), cursor visibility, save folder and "ask before saving".
+settings. Frame rate (5/10/12/15/20 fps, default 10), quality
+preset (Small / Balanced / Sharp), cursor visibility, save folder
+and "ask before saving" are saved as soon as they change and
+applied from the next recording. The resolution preset
+(640×360 / 800×450 / 1280×720 / 1920×1080) is the exception: it
+applies immediately by resizing the frame, is not persisted, and
+restarting CropLoop restores the default 800×450.
 Warnings above the bar flag combinations likely to produce a very
 large GIF (large region, high frame rate, Sharp) and the
 downscaling Small quality applies (output scaled to half size,
@@ -287,7 +289,10 @@ version/build and display setup:
       counts mm:ss while recording; resolution dropdown resizes
       the frame (and shows Custom after a manual resize); warnings
       appear for 1920×1080 / Sharp / high frame rate and for Small
-      downscaling; quick settings persist across a restart.
+      downscaling; quick settings other than the resolution preset
+      persist across a restart, while the resolution preset applies
+      immediately, is not persisted, and a restart restores the
+      default 800×450.
 - [ ] **Display change mid-recording:** change resolution/scaling,
       or disconnect a display, while recording; the take should stop
       cleanly and save rather than crash or corrupt.
