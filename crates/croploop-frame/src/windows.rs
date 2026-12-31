@@ -20,9 +20,10 @@
 //!   rectangle is nearly transparent (alpha 1) so it stays
 //!   undimmed yet keeps receiving hover and clicks.
 //!
-//! All three windows ask for `WDA_EXCLUDEFROMCAPTURE` so the
-//! shell does not appear in recordings even where it overlaps
-//! the region (best effort; older Windows ignores it).
+//! All three windows, and the toolbar/selection tooltip
+//! windows, ask for `WDA_EXCLUDEFROMCAPTURE` so the shell does
+//! not appear in recordings even where it overlaps the region
+//! (best effort; older Windows ignores it).
 //!
 //! Drag/resize are manual (mouse capture + `SetWindowPos`) rather
 //! than `WM_NCHITTEST` sizing codes, so border clicks are visible
@@ -346,13 +347,25 @@ struct Inner {
     hover: Option<ToolbarControl>,
     pressed: Option<ToolbarControl>,
     selection_drag: Option<Drag>,
-    /// Toolbar drag: cursor at grab, main-row position at grab.
-    toolbar_drag: Option<(POINT, (i32, i32))>,
+    /// Toolbar drag: cursor at grab, displayed main-row
+    /// position at grab, and whether the cursor has moved
+    /// since the grab (a click without movement must not adopt
+    /// a clamp-displaced row as the intended row).
+    toolbar_drag: Option<(POINT, (i32, i32), bool)>,
     overlay: Option<Overlay>,
-    /// Toolbar *window* top-left, including any strip above the
-    /// row. Events/persistence use the row position instead
+    /// Toolbar *window* top-left as last placed, including any
+    /// strip above the row and clamped into the work area.
+    /// Events/persistence use the intended row position instead
     /// ([`Inner::row_position`]).
     toolbar_pos: (i32, i32),
+    /// Intended main-row top-left, kept separate from the
+    /// clamped window position above: when a strip (toast,
+    /// welcome) grows the window upward past the top of the
+    /// work area, clamping pushes the displayed row down, and
+    /// deriving the row from that clamped position would leave
+    /// it shifted down once the strip expires. Only explicit
+    /// placement (launch, dragging) changes this.
+    toolbar_row: (i32, i32),
     has_region: bool,
     selection_visible: bool,
     dark: bool,
@@ -366,18 +379,25 @@ struct Inner {
     selection_tooltip_text: Vec<u16>,
     selection_surface: Option<LayeredSurface>,
     overlay_surface: Option<LayeredSurface>,
-    toolbar_applied_top: i32,
-    toolbar_sync_started: bool,
     shown: bool,
     destroyed: bool,
 }
 
 impl Inner {
-    /// Stable main-row top-left to report/persist: window
-    /// position excluding the temporary strip above the row, so
-    /// quitting while a toast is showing does not shift the row
-    /// up on the next launch.
+    /// Stable main-row top-left to report/persist: the intended
+    /// row, excluding any temporary strip above it and any
+    /// clamping of the window into the work area, so quitting
+    /// while a toast is showing (even one clamped at the top
+    /// edge) does not shift the row on the next launch.
     fn row_position(&self) -> (i32, i32) {
+        self.toolbar_row
+    }
+
+    /// Main-row top-left as currently displayed, derived from
+    /// the clamped window position. Differs from
+    /// [`Inner::row_position`] only while clamping displaces
+    /// the window from its intended row.
+    fn displayed_row_position(&self) -> (i32, i32) {
         toolbar_row_position(
             self.toolbar_pos,
             self.toolbar_metrics,
@@ -934,18 +954,23 @@ fn sync_toolbar(inner: &mut Inner) {
     let (width, height) = inner.toolbar_size();
     // Strips above the row grow the window upward so the row
     // stays put; the custom strip below grows it downward.
-    let top = toolbar_top_strip_height(inner.toolbar_metrics, inner.toast.is_some(), inner.welcome);
-    if inner.toolbar_sync_started {
-        inner.toolbar_pos.1 -= top - inner.toolbar_applied_top;
-    }
-    inner.toolbar_applied_top = top;
-    inner.toolbar_sync_started = true;
+    // The window position is derived from the intended row on
+    // every sync and only the placed position is clamped into
+    // the work area, so a toast clamped at the top edge pushes
+    // the displayed row down temporarily without moving the
+    // intended row it returns to when the toast expires.
+    let intended = toolbar_window_position(
+        inner.toolbar_row,
+        inner.toolbar_metrics,
+        inner.toast.is_some(),
+        inner.welcome,
+    );
     let centre = POINT {
-        x: inner.toolbar_pos.0 + width / 2,
-        y: inner.toolbar_pos.1 + height / 2,
+        x: intended.0 + width / 2,
+        y: intended.1 + height / 2,
     };
     let work = monitor_areas_at(centre).1;
-    inner.toolbar_pos = clamp_toolbar_position(inner.toolbar_pos, (width, height), work);
+    inner.toolbar_pos = clamp_toolbar_position(intended, (width, height), work);
     unsafe {
         let _ = SetWindowPos(
             inner.hwnd_toolbar,
@@ -1738,6 +1763,13 @@ fn mode_menu(inner: &mut Inner) {
     let Some(chosen) = show_menu(inner, ToolbarControl::Mode, &items) else {
         return;
     };
+    // The menu's modal loop can still process messages (a
+    // hotkey or app command may have started a take while it
+    // was open): mode/region changes are Idle-only, so a
+    // choice made before the state moved on must not apply.
+    if inner.state != FrameState::Idle {
+        return;
+    }
     // Captured before any mode mutation below, so Esc in the
     // overlay restores the mode that was active beforehand.
     let previous_mode = inner.settings.mode;
@@ -1990,6 +2022,14 @@ fn handle_key(inner: &mut Inner, vk: u16, repeat: bool) -> bool {
     const VK_P: u16 = 0x50;
     const VK_S: u16 = 0x53;
     if vk == VK_ESCAPE.0 {
+        // Ignore auto-repeat: holding Esc must perform at most
+        // one step (e.g. cancel the overlay), not cascade into
+        // the next Esc action (closing the shell) once the
+        // first step settles. WM_CLOSE passes repeat=false, so
+        // system close keeps its single-step Esc semantics.
+        if repeat {
+            return true;
+        }
         if inner.custom_entry {
             inner.custom_entry = false;
             sync_toolbar(inner);
@@ -2911,7 +2951,11 @@ extern "system" fn toolbar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
                         inner.emit(FrameIntent::FrameClicked);
                         let mut cursor = POINT::default();
                         let _ = GetCursorPos(&mut cursor);
-                        inner.toolbar_drag = Some((cursor, inner.row_position()));
+                        // Drag from the row as displayed, which
+                        // clamping may have displaced from the
+                        // intended row; the intended row itself
+                        // only moves if the drag actually moves.
+                        inner.toolbar_drag = Some((cursor, inner.displayed_row_position(), false));
                         SetCapture(hwnd);
                     }
                     Some(control) if control.is_clickable() => {
@@ -2925,16 +2969,21 @@ extern "system" fn toolbar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
                         // Display-only area: drag the toolbar.
                         let mut cursor = POINT::default();
                         let _ = GetCursorPos(&mut cursor);
-                        inner.toolbar_drag = Some((cursor, inner.row_position()));
+                        inner.toolbar_drag = Some((cursor, inner.displayed_row_position(), false));
                         SetCapture(hwnd);
                     }
                 }
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
-                if let Some((start_cursor, start_row)) = inner.toolbar_drag {
+                if let Some((start_cursor, start_row, _)) = inner.toolbar_drag {
                     let mut cursor = POINT::default();
                     let _ = GetCursorPos(&mut cursor);
+                    if cursor.x != start_cursor.x || cursor.y != start_cursor.y {
+                        if let Some(drag) = &mut inner.toolbar_drag {
+                            drag.2 = true;
+                        }
+                    }
                     // Drag in row coordinates, converting to the
                     // window top for the strip currently showing,
                     // so a strip appearing/expiring mid-drag does
@@ -2956,6 +3005,15 @@ extern "system" fn toolbar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
                     };
                     let work = monitor_areas_at(centre).1;
                     inner.toolbar_pos = clamp_toolbar_position(window, size, work);
+                    // Dragging is explicit placement: adopt the
+                    // clamped row as the intended row, so a
+                    // strip expiring afterwards keeps the row
+                    // where it was dragged to. A move message
+                    // with no cursor movement yet (a click) does
+                    // not adopt a clamp-displaced row.
+                    if inner.toolbar_drag.is_some_and(|drag| drag.2) {
+                        inner.toolbar_row = inner.displayed_row_position();
+                    }
                     sync_toolbar(inner);
                 } else {
                     let point = point_from_lparam(l);
@@ -2980,13 +3038,24 @@ extern "system" fn toolbar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                if let Some((_, start_row)) = inner.toolbar_drag.take() {
+                if let Some((_, start_row, moved)) = inner.toolbar_drag.take() {
                     let _ = ReleaseCapture();
-                    // Report the row position, excluding any
-                    // strip above it, for persistence.
-                    let (x, y) = inner.row_position();
-                    if (x, y) != start_row {
-                        inner.emit(FrameIntent::ToolbarMoved { x, y });
+                    // Report the intended row position,
+                    // excluding any strip above it, for
+                    // persistence. A click without movement
+                    // while clamping displaces the window does
+                    // not report a move (or adopt the displaced
+                    // row as intended); a drag that ends back
+                    // at the grab row still adopts that row.
+                    if moved {
+                        let intended_before = inner.row_position();
+                        inner.toolbar_row = inner.displayed_row_position();
+                        if inner.row_position() != start_row
+                            || inner.row_position() != intended_before
+                        {
+                            let (x, y) = inner.row_position();
+                            inner.emit(FrameIntent::ToolbarMoved { x, y });
+                        }
                     }
                 }
                 inner.pressed = None;
@@ -3272,6 +3341,11 @@ fn create_tooltip(hinstance: HINSTANCE, parent: HWND) -> HWND {
         )
         .unwrap_or_default();
         if !tooltip.0.is_null() {
+            // Tooltips are topmost popups of their own: without
+            // this they would be captured wherever they overlap
+            // the region, unlike the shell windows they belong
+            // to. Best effort, like the other shell windows.
+            exclude_from_capture(tooltip);
             SendMessageW(tooltip, TTM_SETMAXTIPWIDTH, WPARAM(0), LPARAM(340));
         }
         tooltip
@@ -3336,8 +3410,11 @@ impl FrameWindow {
                 overlay: None,
                 // Remembered row position for now; converted to
                 // the window top below once toolbar metrics (and
-                // thus the current strip height) are known.
+                // thus the current strip height) are known. The
+                // intended row is settled from the placed window
+                // position before the first sync.
                 toolbar_pos: config.toolbar_position.unwrap_or((0, 0)),
+                toolbar_row: config.toolbar_position.unwrap_or((0, 0)),
                 has_region: config.restored_region,
                 selection_visible: true,
                 dark: false,
@@ -3351,8 +3428,6 @@ impl FrameWindow {
                 selection_tooltip_text: Vec::new(),
                 selection_surface: None,
                 overlay_surface: None,
-                toolbar_applied_top: 0,
-                toolbar_sync_started: false,
                 shown: false,
                 destroyed: false,
             }));
@@ -3521,6 +3596,10 @@ impl FrameWindow {
                     inner_ref.welcome,
                 );
             }
+            // Settle the intended row from the launch placement
+            // above; from here syncs clamp only the placed
+            // window position, never this row.
+            inner_ref.toolbar_row = inner_ref.displayed_row_position();
             sync_all(inner_ref);
             Ok(Self {
                 inner,

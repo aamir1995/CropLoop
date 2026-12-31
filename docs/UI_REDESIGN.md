@@ -70,8 +70,10 @@ the record of the single-window snapshot architecture it builds on.
   1920×1080, plus a Custom entry showing the actual size after a
   manual resize. Choosing a preset posts a new
   `FrameHandle::set_region_size` message; the frame applies it like
-  a toolbar preset (clamped to the work area, ignored while resize
-  is locked) and reports the applied size back as `RegionChanged`,
+  a toolbar preset (clamped to the full rect of the monitor the
+  region's centre is on — not the work area, and not across to a
+  neighbouring monitor — and ignored while resize is locked)
+  and reports the applied size back as `RegionChanged`,
   which updates the dropdown and warnings. Sizes are validated in
   the controller, and the command reports an error (shown in the
   bar) when no frame is running in the process.
@@ -88,7 +90,8 @@ the record of the single-window snapshot architecture it builds on.
     text may soften;
   - frame-rate caps that make a selection ineffective (Small above
     10 fps, Balanced above 15 fps), and Sharp at high frame rates.
-- **Kept:** single lazy window destroyed on close, no webview in the
+- **Kept:** single lazy window destroyed on close (kept while
+  encoding, where progress and cancel live), no webview in the
   idle frame path, native frame behaviour (one added message,
   applied through the existing preset path), all previous commands
   and events, settings persistence and file format, snapshot as the
@@ -110,7 +113,7 @@ the record of the single-window snapshot architecture it builds on.
 
 - The whole redesigned window on real Windows: bar transport against
   the live frame, preset dropdown resizing/clamping (including a
-  1920×1080 preset on a smaller work area), clock accuracy against
+  1920×1080 preset on a smaller monitor), clock accuracy against
   the GIF duration across pause/resume, welcome dialog focus, and
   layout at small window sizes / high DPI.
 - Recording started from the frame toolbar with the window closed

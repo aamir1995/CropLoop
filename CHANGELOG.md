@@ -41,18 +41,31 @@ sizes for the same content are unchanged. See
   Record, frame rate, quality, cursor, delay and the gear. The
   toolbar morphs in place for recording, paused and encoding
   states, and preset/quality warnings (large file, degraded
-  quality) are subtitles in the menus themselves.
+  quality) are subtitles in the menus themselves. The toolbar
+  can be dragged across monitors, clamped fully inside the
+  work area of whichever monitor its centre is over, and its
+  single last position is remembered (not one per monitor);
+  the rectangle, by contrast, stays clamped to its own
+  monitor.
 - The result is a small card (preview, facts line, Copy / Open
-  folder / Smaller / Record again / Delete) and rare settings,
-  help, diagnostics and recovery live in a compact gear sheet.
-  Both are lazy webview windows, destroyed on close. Errors are a
-  small toast above the toolbar, never modal, except the save
+  folder / Smaller / Record again / Delete / Done) and rare
+  settings, help, diagnostics and recovery live in a compact
+  gear sheet. Both are views in one lazy webview window,
+  destroyed on close (except that closing while encoding keeps
+  the result card, where progress and Cancel live). Done and
+  Record again keep the saved GIF and discard the temporary
+  recording; Delete removes the GIF; merely closing the card
+  keeps the take. Closing the shell while the card is open
+  leaves CropLoop running behind it — Done or closing the card
+  then quits, Record again/Delete bring the shell back.
+  Errors are a small toast above the toolbar, never modal, except the save
   dialogue when ask-before-saving is enabled.
 - Settings carry over unchanged from beta.2; no action is needed on
   upgrade. Data-integrity behaviour is preserved: an unsaved
-  spool-only take blocks a new recording until Record again or
-  Delete, save dialogues lock the toolbar without deleting the
-  take, and recovery offers keep their busy-state handling.
+  spool-only take blocks a new recording until Retry, Done,
+  Record again or Discard resolves it (merely closing the card
+  does not), save dialogues lock the toolbar without
+  deleting the take, and recovery offers keep their busy-state handling.
 - Encoder explicitly unchanged in this release; file-size work is
   paused for the shell redesign.
 

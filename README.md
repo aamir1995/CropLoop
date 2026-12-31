@@ -47,11 +47,16 @@ are in [docs/BETA.md](docs/BETA.md). Changes are listed in
 - **One small floating toolbar** holds everything during capture:
   capture mode, resolution preset, Record, frame rate, quality,
   cursor toggle, a gear for rare settings, and close. It is
-  draggable, remembers its position, and morphs in place while
-  recording, paused and encoding. Settings, help, diagnostics and
-  recovery live in a compact gear sheet; the result is a small
-  card with preview, facts and actions (Copy, Open folder, Smaller,
-  Record again, Delete).
+  draggable — including across monitors, clamped fully inside
+  the work area of whichever monitor its centre is over — and
+  remembers its single last position (not one per monitor). It
+  morphs in place while recording, paused and encoding.
+  Settings, help, diagnostics and recovery live in a compact gear sheet; the result is a small
+  card with preview, facts and actions (Copy, Open folder,
+  Smaller, Record again, Delete, Done). Done and Record again
+  keep the saved GIF and discard the temporary recording;
+  Delete removes the GIF; merely closing the card keeps the
+  take available from the gear sheet.
 - **Region, Window and Full screen modes.** Region is the
   drag-selected rectangle; Window snaps the rectangle to a chosen
   window (still adjustable; recording follows the region, so the
