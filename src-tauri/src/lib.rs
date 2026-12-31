@@ -202,6 +202,36 @@ fn record_would_discard_unsaved_take(has_spool: bool, has_result: bool) -> bool 
     has_spool && !has_result
 }
 
+/// Whether recovering a spool would throw away a different
+/// unsaved take. Recovery replaces the take currently shown
+/// (discarding its spool), so while another take exists only as
+/// a spool — encode cancelled/failed, or a save dialogue
+/// cancelled — recovering a second spool would delete/orphan
+/// that take's only copy. Reject recovery in that state; the
+/// offer stays listed. Recovering the unsaved take's own spool
+/// is the retry path and stays allowed, as does superseding a
+/// finished GIF.
+fn recovery_would_discard_unsaved_take(
+    has_spool: bool,
+    has_result: bool,
+    target_is_current_spool: bool,
+) -> bool {
+    record_would_discard_unsaved_take(has_spool, has_result) && !target_is_current_spool
+}
+
+/// Path equality tolerant of non-canonical spellings (the
+/// current take's spool may be stored uncanonicalised while a
+/// recovery target is validated/canonicalised).
+fn same_spool_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Which view a startup window (if any) should show, and whether
 /// one is needed at all. Welcome wins on first run; a recovery
 /// offer opens its view; `--settings` / no-frame opens settings;
@@ -1995,7 +2025,14 @@ impl Controller {
         }
         self.last_result = None;
         self.last_spool = None;
-        self.snapshot.lock().expect("snapshot lock").result = None;
+        {
+            let mut snap = self.snapshot.lock().expect("snapshot lock");
+            snap.result = None;
+            // The take is gone; its frozen clock must not linger
+            // in the control bar (discard_result_spool does the
+            // same for Done / Record again).
+            snap.elapsed_ms = 0;
+        }
         self.set_encode_status(EncodeStatus::Idle, None);
         self.phase = Phase::Idle;
         self.quit_after_result_close = false;
@@ -2145,6 +2182,23 @@ impl Controller {
         {
             self.report_error("busy; recovery encode not started");
             return Err("busy; recovery encode not started".into());
+        }
+        if recovery_would_discard_unsaved_take(
+            self.last_spool.as_ref().is_some_and(|p| p.exists()),
+            self.last_result.is_some(),
+            self.last_spool
+                .as_ref()
+                .is_some_and(|p| same_spool_path(p, &spool_path)),
+        ) {
+            // Another take exists only as a spool (cancelled/
+            // failed encode, cancelled save dialogue): recovery
+            // replaces the shown take and would delete/orphan
+            // that spool, its only copy. Reject before the save
+            // dialogue so the offer stays listed and untouched;
+            // Retry / Delete / Record again resolve it first.
+            let message = "unsaved recording kept — Retry to save it, or use Record again / Delete to discard it before recovering another";
+            self.report_error(message);
+            return Err(message.into());
         }
         // Choose the output before consuming the recovery offer,
         // so cancelling the ask-first dialog keeps the offer.
@@ -3357,6 +3411,22 @@ mod tests {
         // Nothing recorded / spool already gone: Record is free.
         assert!(!record_would_discard_unsaved_take(false, false));
         assert!(!record_would_discard_unsaved_take(false, true));
+    }
+
+    #[test]
+    fn recovering_second_spool_cannot_discard_unsaved_take() {
+        // Unsaved take (spool only, no GIF) + a different
+        // recovery target: recovery replaces the shown take and
+        // would delete/orphan the unsaved spool, so reject.
+        assert!(recovery_would_discard_unsaved_take(true, false, false));
+        // Recovering the unsaved take's own spool is its retry
+        // path and stays allowed.
+        assert!(!recovery_would_discard_unsaved_take(true, false, true));
+        // Finished GIF may be superseded (spool only goes).
+        assert!(!recovery_would_discard_unsaved_take(true, true, false));
+        // Nothing unsaved: recovery is free.
+        assert!(!recovery_would_discard_unsaved_take(false, false, false));
+        assert!(!recovery_would_discard_unsaved_take(false, true, false));
     }
 
     #[test]
