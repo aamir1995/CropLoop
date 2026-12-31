@@ -59,12 +59,13 @@ use crate::{
     apply_preset, clamp_region, clamp_toolbar_position, countdown_tick, default_toolbar_position,
     delay_menu_label, drag_region, elapsed_tag_rect, finalise_drag_region, format_elapsed,
     format_size_readout, fullscreen_warning, handle_hit_rects, handle_rects, hit_zone,
-    normalise_delay, nudge_region, pick_window_candidate, preset_menu_label, quality_menu_label,
-    resize_region_clamped, size_readout_rect, toolbar_layout, toolbar_top_strip_height,
-    toolbar_window_height, transition, window_rect, CaptureMode, CountdownTick, Edge,
-    FrameCallback, FrameConfig, FrameError, FrameEvent, FrameIntent, FrameMetrics, FrameState,
-    QualityChoice, ToolbarControl, ToolbarDisplay, ToolbarSettings, ToolbarState, Zone,
-    DELAY_OPTIONS, FPS_OPTIONS, MIN_REGION, PRESETS, WM_APP_SHOW,
+    intersect_region, normalise_delay, nudge_region, pick_window_candidate, preset_menu_label,
+    quality_menu_label, resize_region_clamped, size_readout_rect, toolbar_layout,
+    toolbar_top_strip_height, toolbar_window_height, transition, window_pick_region, window_rect,
+    CaptureMode, CountdownTick, Edge, FrameCallback, FrameConfig, FrameError, FrameEvent,
+    FrameIntent, FrameMetrics, FrameState, QualityChoice, ToolbarControl, ToolbarDisplay,
+    ToolbarSettings, ToolbarState, Zone, DELAY_OPTIONS, FPS_OPTIONS, MIN_REGION, PRESETS,
+    WM_APP_SHOW,
 };
 
 const WM_APP_APPLY_SIZE: u32 = WM_APP + 1;
@@ -1384,23 +1385,24 @@ extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if !bounds_ok {
             return BOOL(1);
         }
-        let region = Region::new(
+        let bounds = Region::new(
             rect.left,
             rect.top,
             (rect.right - rect.left).max(0) as u32,
             (rect.bottom - rect.top).max(0) as u32,
         );
+        // Intersect with the overlay monitor before the size
+        // filter: a partially off-screen window is a candidate
+        // for its visible part only, and a visible sliver too
+        // small to pick is rejected even if the whole window is
+        // large. Fully visible windows are unchanged.
+        let Some(region) = intersect_region(bounds, ctx.monitor) else {
+            return BOOL(1);
+        };
         if region.width < 80 || region.height < 40 {
             return BOOL(1);
         }
-        // Must overlap the overlay monitor.
-        let overlaps = region.x < ctx.monitor.x + ctx.monitor.width as i32
-            && region.x + region.width as i32 > ctx.monitor.x
-            && region.y < ctx.monitor.y + ctx.monitor.height as i32
-            && region.y + region.height as i32 > ctx.monitor.y;
-        if overlaps {
-            ctx.candidates.push(region);
-        }
+        ctx.candidates.push(region);
         BOOL(1)
     }
 }
@@ -1441,24 +1443,38 @@ fn update_window_hover(inner: &mut Inner, point: (i32, i32)) {
 
 fn apply_state(inner: &mut Inner, state: FrameState) {
     inner.state = state;
-    if state == FrameState::Idle {
-        inner.display.elapsed_secs = 0;
-        inner.display.size_estimate = None;
-        inner.display.encoding_progress = None;
+    if state != FrameState::Countdown {
+        // No stale countdown: kill the timer on every transition
+        // out of (or past) Countdown, not just into Idle, so it
+        // cannot fire later and start a take unasked.
         inner.display.countdown_secs = None;
         unsafe {
             let _ = KillTimer(inner.hwnd_toolbar, TIMER_COUNTDOWN);
         }
     }
-    if state != FrameState::Countdown {
-        inner.display.countdown_secs = None;
+    if state == FrameState::Idle {
+        inner.display.elapsed_secs = 0;
+        inner.display.size_estimate = None;
+        inner.display.encoding_progress = None;
     }
     if state == FrameState::Encoding {
         if let Some(surface) = &mut inner.selection_surface {
             surface.dispose();
         }
     }
-    sync_all(inner);
+    if state != FrameState::Idle && inner.overlay.is_some() {
+        // Selection is idle-only: a take started elsewhere (e.g.
+        // hotkey) while the drag-select / window-pick overlay is
+        // up must not leave the dim overlay over the recording.
+        // Close it without cancel semantics (no region/mode
+        // restore, no SelectionCancelled): the app has already
+        // settled the state. Idle keeps the overlay, and the
+        // native Record path still refuses while it is up.
+        // close_overlay syncs the shell itself.
+        close_overlay(inner);
+    } else {
+        sync_all(inner);
+    }
 }
 
 fn show_toast_inner(inner: &mut Inner, message: String) {
@@ -1513,6 +1529,15 @@ fn cancel_countdown(inner: &mut Inner) {
 }
 
 fn countdown_elapsed(inner: &mut Inner) {
+    if inner.state != FrameState::Countdown {
+        // Stale timer tick after the state moved on: disarm and
+        // never start a take from it.
+        unsafe {
+            let _ = KillTimer(inner.hwnd_toolbar, TIMER_COUNTDOWN);
+        }
+        inner.display.countdown_secs = None;
+        return;
+    }
     let remaining = inner.display.countdown_secs.unwrap_or(0);
     match countdown_tick(remaining) {
         CountdownTick::Remaining(next) => {
@@ -2607,6 +2632,16 @@ extern "system" fn selection_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         }
         let inner = &mut *ptr;
         match msg {
+            // Alt+F4 / system close: route through the Esc path
+            // instead of DefWindowProc destroying just this
+            // window (which would leave the other shell windows
+            // and the app state behind). Esc semantics apply:
+            // idle closes, overlay/countdown cancel, recording
+            // is deliberately not interrupted.
+            WM_CLOSE => {
+                handle_key(inner, VK_ESCAPE.0, false);
+                LRESULT(0)
+            }
             WM_PAINT => {
                 render_selection(inner);
                 let _ = ValidateRect(hwnd, None);
@@ -2793,6 +2828,16 @@ extern "system" fn toolbar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
         }
         let inner = &mut *ptr;
         match msg {
+            // Alt+F4 / system close: route through the Esc path
+            // instead of DefWindowProc destroying just this
+            // window (which would leave the other shell windows
+            // and the app state behind). Esc semantics apply:
+            // idle closes, overlay/countdown cancel, recording
+            // is deliberately not interrupted.
+            WM_CLOSE => {
+                handle_key(inner, VK_ESCAPE.0, false);
+                LRESULT(0)
+            }
             WM_PAINT => {
                 paint_toolbar(hwnd, inner);
                 LRESULT(0)
@@ -2974,6 +3019,16 @@ extern "system" fn overlay_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
         }
         let inner = &mut *ptr;
         match msg {
+            // Alt+F4 / system close: route through the Esc path
+            // instead of DefWindowProc destroying just this
+            // window (which would leave the other shell windows
+            // and the app state behind). Esc semantics apply:
+            // idle closes, overlay/countdown cancel, recording
+            // is deliberately not interrupted.
+            WM_CLOSE => {
+                handle_key(inner, VK_ESCAPE.0, false);
+                LRESULT(0)
+            }
             WM_PAINT => {
                 render_overlay(inner);
                 let _ = ValidateRect(hwnd, None);
@@ -2998,12 +3053,18 @@ extern "system" fn overlay_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
                     OverlayPurpose::WindowPick => {
                         update_window_hover(inner, screen);
                         if let Some(hover) = inner.overlay.as_ref().and_then(|o| o.hover) {
-                            // Enforce the minimum region, centred.
-                            let width = hover.width.max(MIN_REGION.0);
-                            let height = hover.height.max(MIN_REGION.1);
-                            let region =
-                                apply_preset(hover, (width, height), region_monitor(inner));
-                            finish_selection(inner, region);
+                            // Intersect with the overlay monitor
+                            // before the minimum-size policy, so a
+                            // partially off-screen window records
+                            // its visible part only.
+                            let monitor = inner
+                                .overlay
+                                .as_ref()
+                                .map(|overlay| overlay.monitor)
+                                .unwrap_or_else(|| region_monitor(inner));
+                            if let Some(region) = window_pick_region(hover, monitor) {
+                                finish_selection(inner, region);
+                            }
                         }
                     }
                 }

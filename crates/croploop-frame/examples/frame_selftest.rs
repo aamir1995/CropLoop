@@ -4,6 +4,14 @@
 //! must all reach the target, border/toolbar clicks must land on
 //! the frame, peak working set ≤60 MB, cold start to frame ≤1 s.
 //! Prints a JSON verdict; exit 0 pass, 1 fail, 2 unsupported.
+//!
+//! The test must never hang CI: a watchdog thread force-exits
+//! the process if the run exceeds its budget (e.g. a synthetic
+//! click lands on a toolbar menu control and `TrackPopupMenu`
+//! waits modally for input that will never come, or a paint /
+//! message flood starves the pump), every pump is bounded by
+//! both time and dispatched-message count, and phase markers go
+//! to stderr so a stuck run shows where it stopped.
 
 #[cfg(not(windows))]
 fn main() {
@@ -66,21 +74,59 @@ mod win {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    /// Hard ceiling for one pump: a handler that keeps posting
+    /// or invalidating (paint flood) must not starve the pump
+    /// deadline, which is also re-checked inside the drain loop.
+    const MAX_PUMP_MESSAGES: u32 = 10_000;
+
     fn pump(ms: u64) {
         let deadline = Instant::now() + Duration::from_millis(ms);
+        let mut dispatched = 0u32;
         loop {
             let mut msg = MSG::default();
-            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            while dispatched < MAX_PUMP_MESSAGES
+                && unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool()
+            {
                 unsafe {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
+                dispatched += 1;
+                if Instant::now() >= deadline {
+                    break;
+                }
             }
-            if Instant::now() >= deadline {
+            if Instant::now() >= deadline || dispatched >= MAX_PUMP_MESSAGES {
                 break;
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Whole-run budget. A healthy run finishes in a few seconds
+    /// (fixed click counts, bounded pumps); 60 s is generous
+    /// headroom for a loaded CI machine while still failing
+    /// fast instead of eating the job timeout. The watchdog runs
+    /// on its own thread, so it fires even when the main thread
+    /// is blocked inside a modal menu loop or a window proc.
+    const WATCHDOG: Duration = Duration::from_secs(60);
+
+    fn start_watchdog() {
+        std::thread::spawn(|| {
+            std::thread::sleep(WATCHDOG);
+            eprintln!(
+                "[frame_selftest] watchdog: exceeded {}s, force-exiting",
+                WATCHDOG.as_secs()
+            );
+            println!(
+                "{{\"test\": \"m2-frame-selftest\", \"platform\": \"windows\", \
+                 \"passed\": false, \"error\": \"watchdog timeout\"}}"
+            );
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            std::process::exit(1);
+        });
     }
 
     fn mouse_input(
@@ -153,6 +199,8 @@ mod win {
     }
 
     pub fn run() -> i32 {
+        start_watchdog();
+        eprintln!("[frame_selftest] start");
         let start = Instant::now();
         unsafe {
             let hinstance = HINSTANCE(
@@ -201,6 +249,7 @@ mod win {
             )
             .expect("product frame");
             frame.show();
+            eprintln!("[frame_selftest] frame shown");
             pump(100);
             let cold_start_ms = start.elapsed().as_millis() as u64;
             let _ = SetForegroundWindow(target);
@@ -245,6 +294,7 @@ mod win {
                 y: toolbar_point.1,
             }) == toolbar_hwnd;
 
+            eprintln!("[frame_selftest] interior clicks");
             // 100 interior clicks: 50 normal, 50 fast-entry.
             // Inset clears the handle hit targets and pills that
             // overlap the interior edge.
@@ -260,6 +310,7 @@ mod win {
             pump(200);
             let interior_received = TARGET_CLICKS.load(Ordering::SeqCst);
 
+            eprintln!("[frame_selftest] border clicks");
             // Border + toolbar clicks must land on the frame.
             let before = FRAME_CLICKS.load(Ordering::SeqCst);
             for _ in 0..10 {
@@ -267,6 +318,7 @@ mod win {
             }
             pump(100);
             let border_received = FRAME_CLICKS.load(Ordering::SeqCst) - before;
+            eprintln!("[frame_selftest] toolbar clicks");
             let before = FRAME_CLICKS.load(Ordering::SeqCst);
             for _ in 0..10 {
                 click(toolbar_point.0, toolbar_point.1, false);
@@ -283,6 +335,7 @@ mod win {
             println!(
                 "{{\n  \"test\": \"m2-frame-selftest\",\n  \"platform\": \"windows\",\n  \"passed\": {passed},\n  \"interior_clicks_sent\": 100,\n  \"interior_clicks_received_by_target\": {interior_received},\n  \"border_clicks_received_by_frame\": {border_received},\n  \"toolbar_clicks_received_by_frame\": {toolbar_received},\n  \"hit_test_interior_is_target\": {hit_interior},\n  \"hit_test_border_is_frame\": {hit_border},\n  \"hit_test_toolbar_is_frame\": {hit_toolbar},\n  \"peak_working_set_mb\": {memory_mb:.2},\n  \"memory_budget_mb\": 60,\n  \"cold_start_ms\": {cold_start_ms},\n  \"cold_start_budget_ms\": 1000\n}}"
             );
+            eprintln!("[frame_selftest] done, passed={passed}");
             frame.close();
             let _ = DestroyWindow(target);
             if passed {

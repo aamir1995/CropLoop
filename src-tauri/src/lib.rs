@@ -610,6 +610,39 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
+/// The gear sheet's view of a settings patch: only the fields
+/// that surface owns (save folder, ask-first, hotkeys). The
+/// toolbar's fps/quality/cursor are not deserialisable here at
+/// all (`deny_unknown_fields`), so a gear-sheet save built on a
+/// stale snapshot cannot carry — let alone revert — a newer
+/// toolbar choice. The native toolbar writer builds a
+/// `SettingsPatch` directly in the controller instead.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GearSettingsPatch {
+    /// As on `SettingsPatch`: absent keeps, explicit null clears.
+    #[serde(default, deserialize_with = "deserialize_present")]
+    pub save_dir: Option<Option<String>>,
+    #[serde(default)]
+    pub pause_hotkey: Option<String>,
+    #[serde(default)]
+    pub stop_hotkey: Option<String>,
+    #[serde(default)]
+    pub ask_first: Option<bool>,
+}
+
+impl From<GearSettingsPatch> for SettingsPatch {
+    fn from(patch: GearSettingsPatch) -> Self {
+        Self {
+            save_dir: patch.save_dir,
+            pause_hotkey: patch.pause_hotkey,
+            stop_hotkey: patch.stop_hotkey,
+            ask_first: patch.ask_first,
+            ..Self::default()
+        }
+    }
+}
+
 impl SettingsPatch {
     /// Apply only the fields this patch carries onto `info`
     /// (the controller's current settings); every other field
@@ -3876,11 +3909,12 @@ fn get_settings(shared: State<'_, Shared>) -> SettingsInfo {
     shared.snapshot().settings
 }
 
-/// Persist a field-scoped settings patch; it applies from the
-/// next recording. The controller merges the patch into its
-/// current settings, so fields the patch does not carry (the
-/// toolbar's fps/quality/cursor, say) keep their current values
-/// however stale the caller's snapshot was. Resolves only with
+/// Persist a gear-sheet settings patch; it applies from the
+/// next recording. Only gear-owned fields are accepted (see
+/// `GearSettingsPatch`), and the controller merges the patch
+/// into its current settings, so the toolbar's fps/quality/
+/// cursor keep their current values however stale the gear
+/// sheet's snapshot was. Resolves only with
 /// the actual outcome, like `recover_take`: `async` + no ack
 /// timeout, so a slow controller (busy behind a save dialogue,
 /// say) can never commit after the frontend has already
@@ -3888,9 +3922,9 @@ fn get_settings(shared: State<'_, Shared>) -> SettingsInfo {
 /// is dropped with the command and this rejects instead of
 /// hanging.
 #[tauri::command(async)]
-fn save_settings(patch: SettingsPatch, shared: State<'_, Shared>) -> Result<(), String> {
+fn save_settings(patch: GearSettingsPatch, shared: State<'_, Shared>) -> Result<(), String> {
     let (ack_tx, ack_rx) = mpsc::channel();
-    shared.send(ControllerCmd::SaveSettings(patch, ack_tx));
+    shared.send(ControllerCmd::SaveSettings(patch.into(), ack_tx));
     ack_rx
         .recv()
         .map_err(|_| "controller did not answer save_settings".to_string())?
@@ -4478,10 +4512,50 @@ mod tests {
         patch.apply_to(&mut info);
         assert_eq!(info.save_dir, None);
         // And a toolbar patch likewise leaves gear fields alone.
-        let patch: SettingsPatch = serde_json::from_str(r#"{"fps":10}"#).unwrap();
+        let patch: SettingsPatch =
+            serde_json::from_str(r#"{"fps":10,"quality":"Small","cursorEnabled":true}"#).unwrap();
         patch.apply_to(&mut info);
         assert_eq!(info.fps, 10);
+        assert_eq!(info.quality, "Small");
+        assert!(info.cursor_enabled);
         assert!(info.ask_first);
+        assert_eq!(info.save_dir, None);
+    }
+
+    #[test]
+    fn gear_settings_patch_cannot_carry_toolbar_fields() {
+        // The gear sheet's patch type owns only save folder,
+        // ask-first and hotkeys: a hotkey save merged into
+        // current settings keeps newer toolbar choices, and a
+        // patch trying to carry fps/quality/cursor (a stale
+        // whole-record save) does not deserialise at all.
+        let current = Settings {
+            fps: 20,
+            quality: Quality::Sharp,
+            cursor_enabled: false,
+            ..Settings::default()
+        };
+        let mut info = SettingsInfo::from(&current);
+        let patch: GearSettingsPatch =
+            serde_json::from_str(r#"{"pauseHotkey":"Ctrl+Shift+P","stopHotkey":"Ctrl+Shift+S"}"#)
+                .unwrap();
+        SettingsPatch::from(patch).apply_to(&mut info);
+        assert_eq!(info.pause_hotkey, "Ctrl+Shift+P");
+        assert_eq!(info.stop_hotkey, "Ctrl+Shift+S");
+        assert_eq!(info.fps, 20);
+        assert_eq!(info.quality, "Sharp");
+        assert!(!info.cursor_enabled);
+        for stale in [
+            r#"{"fps":10}"#,
+            r#"{"quality":"Balanced"}"#,
+            r#"{"cursorEnabled":true}"#,
+            r#"{"askFirst":true,"fps":10}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<GearSettingsPatch>(stale).is_err(),
+                "gear patch must reject {stale}"
+            );
+        }
     }
 
     #[test]

@@ -111,9 +111,10 @@ control, and a drag handle at the left end. Idle layout:
   the platform supports it.
 - Quick settings apply immediately, persist, and take effect on
   the next recording; they lock while recording.
-- The toolbar remembers its position per monitor and avoids
-  covering the rectangle's handles where it can; it can be dragged
-  anywhere and stays always on top.
+- The toolbar remembers its last position (a single position,
+  not one per monitor) and avoids covering the rectangle's
+  handles where it can; it can be dragged anywhere and stays
+  always on top.
 
 ## Recording states
 
@@ -159,7 +160,9 @@ dialogue releases the controls and keeps the offer.
 
 - Native surfaces (toolbar, rectangle, selection overlay): R
   record, P pause/resume, S stop, and Esc cancels the selection or
-  countdown or exits at startup. Repeated keydown events are
+  countdown; when idle (toolbar or rectangle focused, with no
+  selection or countdown running) Esc closes the shell and quits
+  CropLoop. Repeated keydown events are
   ignored for transport keys. Arrow keys nudge the rectangle by
   1 px (Shift: 10 px) when it has focus; numeric size entry
   remains the precise path.

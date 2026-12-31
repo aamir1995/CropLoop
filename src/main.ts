@@ -1227,9 +1227,9 @@ function wireEvents(): void {
         // sheet can be open while a recording runs (started from
         // the toolbar), and closing it must preserve the take,
         // exactly as the ✕ button does; discarding a recording
-        // is the toolbar's explicit Cancel, not a side effect of
-        // dismissing a sheet. closeSurface also routes to the
-        // result card instead while encoding.
+        // is Stop, then Delete/Discard on the result card — not
+        // a side effect of dismissing a sheet. closeSurface also
+        // routes to the result card instead while encoding.
         void closeSurface();
       }
       return;

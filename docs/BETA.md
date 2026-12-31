@@ -146,7 +146,7 @@ never overwritten by accident.
 | Ctrl+Alt+Shift+P | Pause / resume | While recording only |
 | Ctrl+Alt+Shift+S | Stop | While recording only |
 | R / P / S | Record / pause-resume / stop | Toolbar or rectangle focused |
-| Esc | Cancel selection or countdown, or exit at startup | Native toolbar / rectangle / selection overlay |
+| Esc | Cancel selection or countdown; when idle, close the shell and quit CropLoop | Native toolbar / rectangle / selection overlay |
 | Esc | Close the gear sheet or result card only (see note below) | Webview surface focused |
 | Arrow keys | Nudge rectangle 1 px (Shift: 10 px) | Rectangle focused |
 
@@ -155,7 +155,9 @@ progress and released when it stops, so they do not clash with your
 other apps the rest of the time. Both are configurable in the gear
 sheet. Esc behaves differently by surface: on the native toolbar,
 rectangle or selection overlay it cancels the selection or
-countdown (or exits at startup), while in a webview surface (the
+countdown, and when idle (toolbar or rectangle focused, with no
+selection or countdown running) it closes the shell and quits
+CropLoop, while in a webview surface (the
 gear sheet or result card) it only closes that surface. In
 particular, Esc in the gear sheet while recording or paused closes
 the sheet and preserves the recording — it does not cancel or
@@ -317,8 +319,9 @@ version/build and display setup:
       interior click-through into the app underneath, dotted border
       readable on light and dark content, rectangle clamped to one
       monitor.
-- [ ] **Floating toolbar:** drag it anywhere, position remembered
-      per monitor, tooltips on every control, preset dropdown
+- [ ] **Floating toolbar:** drag it anywhere, its last position
+      remembered (a single position, not one per monitor),
+      tooltips on every control, preset dropdown
       applies exact sizes (readout shows the applied size) with
       large-file warnings in the menu, quality menu shows the Small
       downscale warning, quick settings persist across a restart

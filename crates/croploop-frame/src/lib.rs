@@ -830,6 +830,40 @@ pub fn pick_window_candidate(point: (i32, i32), candidates: &[Region]) -> Option
     candidates.iter().position(|rect| contains(*rect, point))
 }
 
+/// Overlap of `region` with `bounds`, or `None` when they do not
+/// overlap. Unlike [`clamp_region`] this never moves or grows the
+/// region: the part outside `bounds` is simply dropped.
+pub fn intersect_region(region: Region, bounds: Region) -> Option<Region> {
+    let x0 = region.x.max(bounds.x);
+    let y0 = region.y.max(bounds.y);
+    let x1 = (region.x + region.width as i32).min(bounds.x + bounds.width as i32);
+    let y1 = (region.y + region.height as i32).min(bounds.y + bounds.height as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some(Region::new(x0, y0, (x1 - x0) as u32, (y1 - y0) as u32))
+}
+
+/// Recording region for a picked window. The window bounds are
+/// intersected with the monitor first, so a partially off-screen
+/// window records only its visible part instead of being shifted
+/// back on-screen whole; the minimum-size policy is applied to
+/// that visible part afterwards (expanded centred, clamped to the
+/// monitor). A fully visible window at or above the minimum is
+/// returned unchanged. `None` when the window does not overlap
+/// the monitor at all.
+pub fn window_pick_region(window: Region, monitor: Region) -> Option<Region> {
+    let visible = intersect_region(window, monitor)?;
+    Some(apply_preset(
+        visible,
+        (
+            visible.width.max(MIN_REGION.0),
+            visible.height.max(MIN_REGION.1),
+        ),
+        monitor,
+    ))
+}
+
 /// Default toolbar position: bottom-centre of the monitor work
 /// area, clear of the taskbar edge.
 pub fn default_toolbar_position(work: Region, size: (i32, i32), m: FrameMetrics) -> (i32, i32) {
@@ -1505,6 +1539,45 @@ mod tests {
         assert_eq!(pick_window_candidate((900, 900), &candidates), None);
         // Right/bottom edges are exclusive.
         assert_eq!(pick_window_candidate((400, 150), &candidates), Some(1));
+    }
+
+    #[test]
+    fn window_pick_intersects_offscreen_bounds_before_min_size() {
+        let monitor = Region::new(0, 0, 1920, 1080);
+        // Fully visible and above the minimum: unchanged, odd
+        // sizes included.
+        assert_eq!(
+            window_pick_region(Region::new(100, 100, 801, 601), monitor),
+            Some(Region::new(100, 100, 801, 601))
+        );
+        // Fully visible but below the minimum: expanded centred
+        // to the minimum, as before.
+        assert_eq!(
+            window_pick_region(Region::new(100, 100, 80, 40), monitor),
+            Some(Region::new(60, 75, 160, 90))
+        );
+        // Partially off-screen top-left: only the visible part
+        // is picked, not the whole window shifted back on-screen.
+        assert_eq!(
+            window_pick_region(Region::new(-200, -100, 800, 600), monitor),
+            Some(Region::new(0, 0, 600, 500))
+        );
+        // Partially off-screen bottom-right with a visible sliver
+        // below the minimum: the minimum is applied to the
+        // visible part, then clamped inside the monitor.
+        assert_eq!(
+            window_pick_region(Region::new(1900, 1050, 800, 600), monitor),
+            Some(Region::new(1760, 990, 160, 90))
+        );
+        // No overlap with the monitor at all.
+        assert_eq!(
+            window_pick_region(Region::new(-900, 100, 800, 600), monitor),
+            None
+        );
+        assert_eq!(
+            intersect_region(Region::new(100, 100, 800, 600), monitor),
+            Some(Region::new(100, 100, 800, 600))
+        );
     }
 
     #[test]
