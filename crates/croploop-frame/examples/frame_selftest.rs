@@ -1,4 +1,4 @@
-//! M2 frame self-test: Spike 1 click test against the *product*
+//! Frame self-test: Spike 1 click test against the *product*
 //! frame. A click-counting target window sits under the frame;
 //! 100 interior clicks (50 normal + 50 fast-entry teleport+click)
 //! must all reach the target, border/toolbar clicks must land on
@@ -24,7 +24,7 @@ mod win {
     use croploop_core::Region;
     use croploop_frame::{
         toolbar_layout, window_rect, FrameConfig, FrameIntent, FrameMetrics, FrameState,
-        FrameWindow, Zone,
+        FrameWindow, ToolbarControl, ToolbarDisplay, ToolbarSettings,
     };
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -43,12 +43,13 @@ mod win {
     static TARGET_CLICKS: AtomicU32 = AtomicU32::new(0);
     static FRAME_CLICKS: AtomicU32 = AtomicU32::new(0);
 
-    // Same geometry as Spike 1: target 800x600 at (100,100), frame
-    // outer 500x440 at (200,180) => region 484x384 at (208,228).
+    // Target 800x600 at (100,100); selection region 484x384 at
+    // (214,214), so the selection window (region plus border
+    // ring) sits at (200,200) at 96 DPI.
     const TARGET: (i32, i32, i32, i32) = (100, 100, 800, 600);
     const REGION: Region = Region {
-        x: 208,
-        y: 228,
+        x: 214,
+        y: 214,
         width: 484,
         height: 384,
     };
@@ -190,6 +191,7 @@ mod win {
                 FrameConfig {
                     region: REGION,
                     state: FrameState::Idle,
+                    ..FrameConfig::default()
                 },
                 Box::new(|event| {
                     if event.intent == FrameIntent::FrameClicked {
@@ -204,9 +206,10 @@ mod win {
             let _ = SetForegroundWindow(target);
             pump(200);
 
-            let metrics = FrameMetrics::default();
-            let window = window_rect(REGION, metrics);
             let frame_hwnd = HWND(frame.raw_handle() as *mut std::ffi::c_void);
+            let metrics =
+                FrameMetrics::for_dpi(windows::Win32::UI::HiDpi::GetDpiForWindow(frame_hwnd));
+            let window = window_rect(REGION, metrics);
 
             // Hit-test diagnostics.
             let center = POINT {
@@ -214,45 +217,42 @@ mod win {
                 y: REGION.y + REGION.height as i32 / 2,
             };
             let hit_interior = WindowFromPoint(center) == target;
-            let border_point = (
-                window.x + metrics.border / 2,
-                window.y + window.height as i32 / 2,
-            );
+            // Border ring, clear of the handles and corner tag.
+            let border_point = (window.x + 4, window.y + 80);
             let hit_border = WindowFromPoint(POINT {
                 x: border_point.0,
                 y: border_point.1,
             }) == frame_hwnd;
-            // Toolbar point: centre of a plain Toolbar gap zone.
-            let layout = toolbar_layout(window.width as i32, metrics, FrameState::Idle);
-            let mut toolbar_point = (
-                window.x + window.width as i32 / 2,
-                window.y + metrics.toolbar / 2,
+            // Toolbar point: centre of the drag handle in the
+            // separate floating toolbar window.
+            let toolbar_hwnd = HWND(frame.toolbar_raw_handle() as *mut std::ffi::c_void);
+            let mut toolbar_rect = windows::Win32::Foundation::RECT::default();
+            let _ = GetWindowRect(toolbar_hwnd, &mut toolbar_rect);
+            let layout = toolbar_layout(
+                croploop_frame::ToolbarState::Idle,
+                &ToolbarSettings::default(),
+                REGION,
+                &ToolbarDisplay::default(),
+                FrameMetrics::for_dpi(windows::Win32::UI::HiDpi::GetDpiForWindow(toolbar_hwnd)),
             );
-            // Find a gap: scan x for Zone::Toolbar.
-            for x in 0..window.width as i32 {
-                if croploop_frame::hit_zone(
-                    (x, metrics.toolbar / 2),
-                    window,
-                    metrics,
-                    FrameState::Idle,
-                ) == Zone::Toolbar
-                {
-                    toolbar_point = (window.x + x, window.y + metrics.toolbar / 2);
-                    break;
-                }
-            }
-            let _ = layout;
+            let drag = layout.item(ToolbarControl::Drag).expect("drag handle").rect;
+            let toolbar_point = (
+                toolbar_rect.left + drag.x + drag.width as i32 / 2,
+                toolbar_rect.top + drag.y + drag.height as i32 / 2,
+            );
             let hit_toolbar = WindowFromPoint(POINT {
                 x: toolbar_point.0,
                 y: toolbar_point.1,
-            }) == frame_hwnd;
+            }) == toolbar_hwnd;
 
             // 100 interior clicks: 50 normal, 50 fast-entry.
+            // Inset clears the handle hit targets and pills that
+            // overlap the interior edge.
             let mut sent = 0u32;
             for row in 0..10 {
                 for col in 0..10 {
-                    let x = REGION.x + 4 + (REGION.width as i32 - 8) * col / 9;
-                    let y = REGION.y + 4 + (REGION.height as i32 - 8) * row / 9;
+                    let x = REGION.x + 20 + (REGION.width as i32 - 40) * col / 9;
+                    let y = REGION.y + 20 + (REGION.height as i32 - 40) * row / 9;
                     click(x, y, sent >= 50);
                     sent += 1;
                 }

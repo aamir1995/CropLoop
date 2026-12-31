@@ -1,16 +1,61 @@
-//! CropLoop native capture frame (M2, Windows first).
+//! CropLoop native capture shell: selection rectangle, floating
+//! toolbar and drag-select overlay (beta.3 shell redesign).
 //!
-//! The frame is a native window shaped so the recorded interior is
-//! *not part of the window at all* (Windows: `SetWindowRgn` with a
-//! hollow interior, proven in Spike 1). Clicks inside therefore go
-//! to the app underneath by construction — no hit-test forwarding
-//! tricks, no webview, idle RAM budget ≤60 MB (plan §4).
+//! Three native windows, no webview in the capture path:
 //!
-//! This crate owns frame geometry, state and user *intents* only.
-//! Recording itself is M3/M4: the app receives [`FrameEvent`]s and
-//! decides what Record/Pause/Stop mean. The frame validates state
-//! transitions and locks resize while recording/paused (plan §3:
-//! frame movable while recording, resize locked, UI explains why).
+//! * **Selection rectangle** — always-on-top, dotted dual-contrast
+//!   border with corner/edge handles and a live size readout. The
+//!   recorded interior is *not part of the window at all* (Windows:
+//!   `SetWindowRgn` with a hollow interior, proven in Spike 1), so
+//!   clicks inside go to the app underneath by construction. Only
+//!   the border ring, the handle hit targets and the corner tag /
+//!   size readout pill overlap the interior edge. While recording
+//!   the border turns red and an elapsed-seconds tag sits on the
+//!   top-left corner (amber while paused); resize is locked while
+//!   recording/paused, moving is not.
+//! * **Floating toolbar** — single-row native window, draggable,
+//!   independent of the rectangle. Idle layout is
+//!   `[drag] [mode] [preset] [Record] [fps] [quality] [cursor]
+//!   [delay] [gear] [close]`; it morphs in place for countdown,
+//!   recording (`[Stop] [Pause] [elapsed] [~size]`), paused
+//!   (`[Resume] [Stop] [elapsed]`) and encoding (progress +
+//!   Cancel). Dropdowns are native menus whose item text carries
+//!   the file-size / quality warnings. A welcome prompt and toasts
+//!   appear as strips above the row; custom size entry appears as
+//!   a strip below it.
+//! * **Drag-select overlay** — full-monitor translucent dim with a
+//!   crosshair for startup / re-select, and a hover-highlight
+//!   variant for window mode. Esc cancels (restoring any previous
+//!   region); Esc with no previous region asks the app to close.
+//!
+//! This crate owns geometry, state and user *intents* only. The
+//! app receives [`FrameEvent`]s and decides what Record/Pause/Stop
+//! mean; it drives the display back through [`FrameHandle`]
+//! setters (`set_toolbar_state`, `set_elapsed`,
+//! `set_size_estimate`, `set_encoding_progress`, `show_toast`,
+//! `set_welcome_prompt`, …). Two behaviours are owned here:
+//!
+//! * **Delayed start**: pressing Record on the toolbar with a
+//!   delay set runs the countdown on the rectangle and toolbar
+//!   here, then emits `Record`. The app must not delay again.
+//!   (A record started elsewhere, e.g. by hotkey, is not delayed
+//!   by this crate; `event.settings.delay_secs` is available if
+//!   the app wants to apply it there.)
+//! * **Stop / encoding Cancel are not optimistic**: Stop leaves
+//!   the toolbar in Recording/Paused until the app answers with
+//!   `set_toolbar_state(Encoding)` (or `Idle`), and Cancel during
+//!   encoding leaves it in Encoding until the app settles. Record,
+//!   Pause and Resume are optimistic, as before; if the app
+//!   rejects one it corrects the display with a setter.
+//!
+//! Quick settings (mode/preset/fps/quality/cursor/delay) apply
+//! immediately in the toolbar and are reported as intents for the
+//! app to persist; they lock while a take is in progress. The app
+//! seeds persisted values through [`FrameConfig::settings`] or
+//! [`FrameHandle::set_toolbar_settings`] (which emits nothing).
+//! Preset choices emit `PresetChanged` (requested size) followed
+//! by `RegionChanged` (size actually applied after clamping);
+//! only the latter is a confirmed recording region.
 
 use croploop_core::Region;
 
@@ -19,50 +64,200 @@ mod windows;
 #[cfg(windows)]
 pub use windows::{FrameHandle, FrameWindow};
 
-/// `WM_APP + 7`: posted to the frame window to show it and bring it
-/// topmost. Used by [`FrameHandle::show`] and by a second CropLoop
-/// process relaunching while the first is already running
-/// (single-instance handoff, M4): the second process finds the
-/// `CropLoopFrame` window class and posts this message, then exits.
-/// The numeric value is part of the cross-process contract; do not
-/// renumber. (`WM_APP` is `0x8000`.) `wParam == 1` additionally
-/// asks the app to open its settings/help window (relaunch with
-/// `--settings`); any other wParam is a plain show.
+/// `WM_APP + 7`: posted to the selection window to show it and
+/// bring it topmost. Used by [`FrameHandle::show`] and by a second
+/// CropLoop process relaunching while the first is already running
+/// (single-instance handoff): the second process finds the
+/// `CropLoopFrame` window class and posts this message, then
+/// exits. The numeric value is part of the cross-process contract;
+/// do not renumber. (`WM_APP` is `0x8000`.) `wParam == 1`
+/// additionally asks the app to open its settings/help surface
+/// (relaunch with `--settings`); any other wParam is a plain show.
 pub const WM_APP_SHOW: u32 = 0x8000 + 7;
 
-/// Recording state shown by the frame border/toolbar.
+/// Capture state shown by the rectangle border and toolbar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FrameState {
     #[default]
     Idle,
+    /// Delayed start counting down; region already fixed.
+    Countdown,
     Recording,
     Paused,
+    /// Encoding after Stop; the rectangle is hidden.
+    Encoding,
 }
 
 impl FrameState {
-    /// Resize is locked while a take is in progress; moving is not.
+    /// Resize (and quick settings) are locked while a take is in
+    /// progress; moving the rectangle is not.
     pub fn resize_locked(self) -> bool {
-        matches!(self, FrameState::Recording | FrameState::Paused)
+        self != FrameState::Idle
     }
 }
 
-/// What the user asked for. Intents only — no recording happens here.
+/// Toolbar morph state. Mirrors [`FrameState`]; kept as its own
+/// type because the toolbar is the surface the app drives with
+/// [`FrameHandle::set_toolbar_state`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolbarState {
+    #[default]
+    Idle,
+    Countdown,
+    Recording,
+    Paused,
+    Encoding,
+}
+
+impl From<FrameState> for ToolbarState {
+    fn from(state: FrameState) -> Self {
+        match state {
+            FrameState::Idle => ToolbarState::Idle,
+            FrameState::Countdown => ToolbarState::Countdown,
+            FrameState::Recording => ToolbarState::Recording,
+            FrameState::Paused => ToolbarState::Paused,
+            FrameState::Encoding => ToolbarState::Encoding,
+        }
+    }
+}
+
+impl From<ToolbarState> for FrameState {
+    fn from(state: ToolbarState) -> Self {
+        match state {
+            ToolbarState::Idle => FrameState::Idle,
+            ToolbarState::Countdown => FrameState::Countdown,
+            ToolbarState::Recording => FrameState::Recording,
+            ToolbarState::Paused => FrameState::Paused,
+            ToolbarState::Encoding => FrameState::Encoding,
+        }
+    }
+}
+
+/// How the recording region is chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CaptureMode {
+    #[default]
+    Region,
+    Window,
+    FullScreen,
+}
+
+impl CaptureMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            CaptureMode::Region => "Region",
+            CaptureMode::Window => "Window",
+            CaptureMode::FullScreen => "Full screen",
+        }
+    }
+}
+
+/// Encoder quality choice shown in the toolbar. The app maps this
+/// to its encoder settings; the frame only carries the choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QualityChoice {
+    Small,
+    #[default]
+    Balanced,
+    Sharp,
+}
+
+impl QualityChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            QualityChoice::Small => "Small",
+            QualityChoice::Balanced => "Balanced",
+            QualityChoice::Sharp => "Sharp",
+        }
+    }
+}
+
+/// Quick settings shown in the toolbar. Seeded by the app,
+/// changed by the user through the toolbar, reported back on
+/// every [`FrameEvent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolbarSettings {
+    pub mode: CaptureMode,
+    /// One of [`FPS_OPTIONS`]; other values are normalised to 10.
+    pub fps: u32,
+    pub quality: QualityChoice,
+    /// Show the cursor in the recording.
+    pub cursor: bool,
+    /// Delayed start in seconds; one of [`DELAY_OPTIONS`].
+    pub delay_secs: u32,
+}
+
+impl Default for ToolbarSettings {
+    fn default() -> Self {
+        Self {
+            mode: CaptureMode::Region,
+            fps: 10,
+            quality: QualityChoice::Balanced,
+            cursor: true,
+            delay_secs: 0,
+        }
+    }
+}
+
+impl ToolbarSettings {
+    /// Clamp fps/delay to the offered options.
+    pub fn normalised(self) -> Self {
+        Self {
+            fps: normalise_fps(self.fps),
+            delay_secs: normalise_delay(self.delay_secs),
+            ..self
+        }
+    }
+}
+
+/// What the user asked for. Intents only — no recording happens
+/// here. Payload intents carry the new value; the event also
+/// carries the full [`ToolbarSettings`] snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameIntent {
     Record,
     Pause,
     Resume,
     Stop,
-    /// Stop and discard the take.
+    /// Stop and discard the take; also cancels a countdown, and
+    /// cancels encoding (the app keeps the spool and offers
+    /// retry/discard). Interpret by phase.
     Cancel,
     Close,
-    /// Region moved/resized/preset/numeric entry; see event region.
+    /// Region moved/resized/preset/numeric entry/selection; the
+    /// event region is the size actually applied.
     RegionChanged,
-    /// Border or empty toolbar clicked (also used by the self-test
-    /// to prove border/toolbar clicks land on the frame).
+    /// Border, tag or empty toolbar clicked (also used by the
+    /// self-test to prove those clicks land on the frame).
     FrameClicked,
-    /// Open the app's settings/help window (relaunch handoff).
+    /// Open the app's settings/help surface (relaunch handoff).
     OpenSettings,
+    /// Toolbar gear: open the gear sheet.
+    Gear,
+    ModeChanged(CaptureMode),
+    /// Preset or custom size requested; a `RegionChanged` with
+    /// the applied size follows immediately.
+    PresetChanged {
+        width: u32,
+        height: u32,
+    },
+    FpsChanged(u32),
+    QualityChanged(QualityChoice),
+    CursorChanged(bool),
+    DelayChanged(u32),
+    /// Welcome prompt dismissed.
+    WelcomeDismissed {
+        dont_show_again: bool,
+    },
+    /// Drag-select / window pick cancelled with Esc; the previous
+    /// region (and mode) has been restored.
+    SelectionCancelled,
+    /// Toolbar dragged to a new position (top-left, physical px);
+    /// persist per monitor if desired.
+    ToolbarMoved {
+        x: i32,
+        y: i32,
+    },
 }
 
 /// Event delivered to the app callback.
@@ -71,10 +266,17 @@ pub struct FrameEvent {
     pub intent: FrameIntent,
     pub region: Region,
     pub state: FrameState,
+    pub settings: ToolbarSettings,
+    /// Toolbar top-left in physical px at event time.
+    pub toolbar_position: (i32, i32),
 }
 
-/// Valid state transition for an intent, or `None` if the intent is
-/// not available in `state` (button drawn disabled, click ignored).
+/// Valid state transition for an intent, or `None` if the intent
+/// is not available in `state` (control drawn disabled, click
+/// ignored). Quick settings and mode changes are idle-only.
+/// `Stop` and encoding `Cancel` return the state the app is
+/// expected to settle into, but the toolbar does not morph until
+/// the app confirms with a setter (see crate docs).
 pub fn transition(state: FrameState, intent: FrameIntent) -> Option<FrameState> {
     use FrameIntent as I;
     use FrameState as S;
@@ -83,20 +285,181 @@ pub fn transition(state: FrameState, intent: FrameIntent) -> Option<FrameState> 
         (S::Recording, I::Pause) => Some(S::Paused),
         (S::Paused, I::Resume) => Some(S::Recording),
         (S::Recording | S::Paused, I::Stop | I::Cancel) => Some(S::Idle),
-        (_, I::Close | I::RegionChanged | I::FrameClicked | I::OpenSettings) => Some(state),
+        (S::Countdown | S::Encoding, I::Cancel) => Some(S::Idle),
+        (
+            S::Idle,
+            I::ModeChanged(_)
+            | I::PresetChanged { .. }
+            | I::FpsChanged(_)
+            | I::QualityChanged(_)
+            | I::CursorChanged(_)
+            | I::DelayChanged(_),
+        ) => Some(S::Idle),
+        (
+            _,
+            I::Close
+            | I::RegionChanged
+            | I::FrameClicked
+            | I::OpenSettings
+            | I::Gear
+            | I::WelcomeDismissed { .. }
+            | I::SelectionCancelled
+            | I::ToolbarMoved { .. },
+        ) => Some(state),
         _ => None,
     }
 }
 
-/// Size presets offered in the toolbar (plan §3).
-pub const PRESETS: [(u32, u32); 3] = [(800, 450), (1280, 720), (640, 360)];
+/// Size presets offered in the toolbar preset dropdown, plus a
+/// Custom numeric entry in the menu itself.
+pub const PRESETS: [(u32, u32); 4] = [(640, 360), (800, 450), (1280, 720), (1920, 1080)];
+
+/// Frame rates offered in the toolbar.
+pub const FPS_OPTIONS: [u32; 5] = [5, 10, 12, 15, 20];
+
+/// Delayed-start options in seconds (0 = off).
+pub const DELAY_OPTIONS: [u32; 3] = [0, 3, 5];
 
 /// Smallest recorded region; below this the toolbar stops fitting
-/// and GIFs stop being useful.
+/// and GIFs stop being useful. Drag selections smaller than this
+/// are discarded with a hint.
 pub const MIN_REGION: (u32, u32) = (160, 90);
 
-/// Border/toolbar thickness in physical px at the current DPI.
-/// Base values at 96 DPI match Spike 1 (8 px border, 40 px toolbar).
+pub fn normalise_fps(fps: u32) -> u32 {
+    if FPS_OPTIONS.contains(&fps) {
+        fps
+    } else {
+        10
+    }
+}
+
+pub fn normalise_delay(delay_secs: u32) -> u32 {
+    if DELAY_OPTIONS.contains(&delay_secs) {
+        delay_secs
+    } else {
+        0
+    }
+}
+
+/// One countdown second elapsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CountdownTick {
+    Remaining(u32),
+    Start,
+}
+
+pub fn countdown_tick(remaining: u32) -> CountdownTick {
+    match remaining.checked_sub(1) {
+        Some(0) | None => CountdownTick::Start,
+        Some(next) => CountdownTick::Remaining(next),
+    }
+}
+
+/// `00:07`, or `1:02:03` past an hour.
+pub fn format_elapsed(total_secs: u64) -> String {
+    let (h, m, s) = (total_secs / 3600, (total_secs % 3600) / 60, total_secs % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+/// Approximate size for the recording toolbar, e.g. `~1.8 MB`.
+pub fn format_size_estimate(bytes: u64) -> String {
+    const KB: f64 = 1_000.0;
+    const MB: f64 = 1_000_000.0;
+    let b = bytes as f64;
+    if b >= MB {
+        format!("~{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("~{:.0} KB", b / KB)
+    } else {
+        format!("~{bytes} B")
+    }
+}
+
+/// Live size readout on the rectangle, e.g. `1280 × 720`.
+pub fn format_size_readout(region: Region) -> String {
+    format!("{} × {}", region.width, region.height)
+}
+
+fn area_at_least(region: Region, width: u32, height: u32) -> bool {
+    region.width >= width && region.height >= height
+}
+
+/// File-size warning for a preset, shown in the menu item text.
+pub fn preset_warning(preset: (u32, u32)) -> Option<&'static str> {
+    let region = Region::new(0, 0, preset.0, preset.1);
+    if area_at_least(region, 1920, 1080) {
+        Some("very large files")
+    } else if area_at_least(region, 1280, 720) {
+        Some("large files")
+    } else {
+        None
+    }
+}
+
+/// Preset dropdown item text, warning included.
+pub fn preset_menu_label(preset: (u32, u32)) -> String {
+    match preset_warning(preset) {
+        Some(warning) => format!("{} × {} — {warning}", preset.0, preset.1),
+        None => format!("{} × {}", preset.0, preset.1),
+    }
+}
+
+/// Quality warning for the current region, shown in the menu.
+pub fn quality_warning(quality: QualityChoice, region: Region) -> Option<&'static str> {
+    match quality {
+        // Small encodes at half size: softer detail.
+        QualityChoice::Small => Some("half size, softer detail"),
+        QualityChoice::Balanced => None,
+        QualityChoice::Sharp => {
+            if area_at_least(region, 1280, 720) {
+                Some("very large files at this size")
+            } else {
+                Some("larger files")
+            }
+        }
+    }
+}
+
+/// Quality dropdown item text, warning included.
+pub fn quality_menu_label(quality: QualityChoice, region: Region) -> String {
+    match quality_warning(quality, region) {
+        Some(warning) => format!("{} — {warning}", quality.label()),
+        None => quality.label().to_string(),
+    }
+}
+
+/// Full-screen warning for a monitor-sized region, or `None` for
+/// small monitors. Shown as a toast when the mode is chosen and
+/// in the preset tooltip while the mode is active.
+pub fn fullscreen_warning(region: Region) -> Option<&'static str> {
+    if area_at_least(region, 3840, 2160) {
+        Some(
+            "Full screen at this size makes very large files — consider Small quality or fewer fps",
+        )
+    } else if area_at_least(region, 1920, 1080) {
+        Some("Full screen makes large files — consider Small quality or fewer fps")
+    } else {
+        None
+    }
+}
+
+/// Delay dropdown item text.
+pub fn delay_menu_label(delay_secs: u32) -> String {
+    match delay_secs {
+        0 => "Off".to_string(),
+        secs => format!("{secs} s"),
+    }
+}
+
+/// Selection padding and toolbar height in physical px at the
+/// current DPI. `border` is the ring around the recorded region
+/// that belongs to the selection window (dotted border, handle
+/// hit targets, move drag); the interior hole is exactly the
+/// region. Base values at 96 DPI: 14 px ring, 44 px toolbar row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameMetrics {
     pub border: i32,
@@ -107,9 +470,24 @@ impl FrameMetrics {
     pub fn for_dpi(dpi: u32) -> Self {
         let scale = f64::from(dpi.max(48)) / 96.0;
         Self {
-            border: ((8.0 * scale).round() as i32).max(4),
-            toolbar: ((40.0 * scale).round() as i32).max(24),
+            border: ((14.0 * scale).round() as i32).max(7),
+            toolbar: ((44.0 * scale).round() as i32).max(26),
         }
+    }
+
+    /// Drawn handle square size (centred on corners/edge mids).
+    pub fn handle_drawn(self) -> i32 {
+        ((10.0 * f64::from(self.toolbar) / 44.0).round() as i32).max(6)
+    }
+
+    /// Handle hit target size: deliberately larger than drawn.
+    pub fn handle_hit(self) -> i32 {
+        ((26.0 * f64::from(self.toolbar) / 44.0).round() as i32).max(14)
+    }
+
+    /// Scale a 96-DPI design value by the toolbar height.
+    pub fn scaled(self, value: f64) -> i32 {
+        (value * f64::from(self.toolbar) / 44.0).round() as i32
     }
 }
 
@@ -119,30 +497,30 @@ impl Default for FrameMetrics {
     }
 }
 
-/// Outer window rect for a recorded `region`: border on the sides
-/// and bottom, toolbar strip above the border at the top. The
-/// toolbar and border are outside the recorded area.
+/// Outer selection-window rect for a recorded `region`: the
+/// region plus the border ring on every side. The toolbar is a
+/// separate window and is not included.
 pub fn window_rect(region: Region, m: FrameMetrics) -> Region {
     Region::new(
         region.x - m.border,
-        region.y - m.border - m.toolbar,
+        region.y - m.border,
         (region.width as i32 + 2 * m.border) as u32,
-        (region.height as i32 + 2 * m.border + m.toolbar) as u32,
+        (region.height as i32 + 2 * m.border) as u32,
     )
 }
 
-/// Recorded region for an outer window rect (inverse of
+/// Recorded region for an outer selection-window rect (inverse of
 /// [`window_rect`]).
 pub fn region_from_window(window: Region, m: FrameMetrics) -> Region {
     Region::new(
         window.x + m.border,
-        window.y + m.border + m.toolbar,
+        window.y + m.border,
         (window.width as i32 - 2 * m.border).max(0) as u32,
-        (window.height as i32 - 2 * m.border - m.toolbar).max(0) as u32,
+        (window.height as i32 - 2 * m.border).max(0) as u32,
     )
 }
 
-/// Which border edge/corner a point is on (resize handles).
+/// Which corner/edge a resize handle sits on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Edge {
     Left,
@@ -155,127 +533,145 @@ pub enum Edge {
     BottomRight,
 }
 
-/// Toolbar buttons, left to right.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolbarButton {
-    Record,
-    Pause,
-    Stop,
-    Cancel,
-    Close,
+impl Edge {
+    pub const ALL: [Edge; 8] = [
+        Edge::TopLeft,
+        Edge::Top,
+        Edge::TopRight,
+        Edge::Right,
+        Edge::BottomRight,
+        Edge::Bottom,
+        Edge::BottomLeft,
+        Edge::Left,
+    ];
 }
 
-/// Hit-test zones in window-client coordinates.
+/// Handle centres in selection-window client coordinates, in
+/// [`Edge::ALL`] order. The region's client origin is
+/// `(border, border)`.
+pub fn handle_centres(region: Region, m: FrameMetrics) -> [(Edge, (i32, i32)); 8] {
+    let (x0, y0) = (m.border, m.border);
+    let (x1, y1) = (x0 + region.width as i32, y0 + region.height as i32);
+    let (cx, cy) = ((x0 + x1) / 2, (y0 + y1) / 2);
+    [
+        (Edge::TopLeft, (x0, y0)),
+        (Edge::Top, (cx, y0)),
+        (Edge::TopRight, (x1, y0)),
+        (Edge::Right, (x1, cy)),
+        (Edge::BottomRight, (x1, y1)),
+        (Edge::Bottom, (cx, y1)),
+        (Edge::BottomLeft, (x0, y1)),
+        (Edge::Left, (x0, cy)),
+    ]
+}
+
+fn centred_rect(centre: (i32, i32), size: i32) -> Region {
+    Region::new(
+        centre.0 - size / 2,
+        centre.1 - size / 2,
+        size as u32,
+        size as u32,
+    )
+}
+
+/// Drawn handle squares, client coordinates.
+pub fn handle_rects(region: Region, m: FrameMetrics) -> [(Edge, Region); 8] {
+    handle_centres(region, m).map(|(edge, centre)| (edge, centred_rect(centre, m.handle_drawn())))
+}
+
+/// Handle hit targets, client coordinates. Larger than the drawn
+/// squares and straddling the border, so they are easy to grab;
+/// the parts overlapping the interior are included in the window
+/// shape, the rest of the interior stays click-through.
+pub fn handle_hit_rects(region: Region, m: FrameMetrics) -> [(Edge, Region); 8] {
+    handle_centres(region, m).map(|(edge, centre)| (edge, centred_rect(centre, m.handle_hit())))
+}
+
+/// Elapsed/countdown tag pill on the top-left corner, client
+/// coordinates. Wide enough for `● 00:07` at the current DPI.
+pub fn elapsed_tag_rect(region: Region, m: FrameMetrics) -> Region {
+    let _ = region;
+    let (w, h) = (m.scaled(92.0), m.scaled(24.0));
+    Region::new(
+        m.border - m.scaled(10.0),
+        m.border - h / 2,
+        w as u32,
+        h as u32,
+    )
+}
+
+/// Live size readout pill centred on the bottom edge, client
+/// coordinates. Wide enough for `3840 × 2160`.
+pub fn size_readout_rect(region: Region, m: FrameMetrics) -> Region {
+    let (w, h) = (m.scaled(112.0), m.scaled(24.0));
+    let cx = m.border + region.width as i32 / 2;
+    let cy = m.border + region.height as i32;
+    Region::new(cx - w / 2, cy - h / 2, w as u32, h as u32)
+}
+
+fn contains(rect: Region, point: (i32, i32)) -> bool {
+    point.0 >= rect.x
+        && point.0 < rect.x + rect.width as i32
+        && point.1 >= rect.y
+        && point.1 < rect.y + rect.height as i32
+}
+
+/// Hit-test zones in selection-window client coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Zone {
     /// Recorded interior. On Windows this area is not part of the
-    /// window, so the frame never actually receives these clicks;
-    /// the zone exists for geometry completeness/tests.
+    /// window (except handle/tag overlaps), so the frame never
+    /// actually receives these clicks; the zone exists for
+    /// geometry completeness/tests.
     Interior,
-    Border(Edge),
-    Toolbar,
-    Button(ToolbarButton),
-    Preset(usize),
-    /// Numeric width/height edit boxes (native child controls).
-    SizeEdit,
+    /// Resize handle (idle only; locked states report `Border`).
+    Handle(Edge),
+    /// Border ring / locked handle: drag to move.
+    Border,
+    /// Elapsed/countdown tag: drag to move.
+    Tag,
+    /// Size readout pill: drag to move.
+    SizeReadout,
 }
 
-/// One toolbar element rectangle in client coordinates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ToolbarItem {
-    pub zone: Zone,
-    pub rect: Region,
-}
-
-fn scaled(v: f64, m: FrameMetrics) -> i32 {
-    // Toolbar layout is designed at 40 px height; scale by toolbar.
-    (v * f64::from(m.toolbar) / 40.0).round() as i32
-}
-
-/// Toolbar layout for a window `window_width` px wide. Buttons on
-/// the left, presets in the middle, numeric size edits and Close on
-/// the right. Gaps between groups are plain [`Zone::Toolbar`]
-/// (drag handle). When resize is locked the presets are replaced by
-/// the "resize locked" hint, so they are omitted from the layout.
-pub fn toolbar_layout(window_width: i32, m: FrameMetrics, state: FrameState) -> Vec<ToolbarItem> {
-    let t = m.toolbar;
-    let btn = scaled(34.0, m);
-    let mut items = Vec::new();
-    let mut x = m.border;
-    for button in [
-        ToolbarButton::Record,
-        ToolbarButton::Pause,
-        ToolbarButton::Stop,
-        ToolbarButton::Cancel,
-    ] {
-        items.push(ToolbarItem {
-            zone: Zone::Button(button),
-            rect: Region::new(x, 0, btn as u32, t as u32),
-        });
-        x += btn;
+/// Hit-test a client-coordinate point against the selection
+/// geometry. `window` is the outer window rect (only its size is
+/// used). Handles win over the border ring; while resize is
+/// locked handle areas fall back to move.
+pub fn hit_zone(point: (i32, i32), window: Region, m: FrameMetrics, state: FrameState) -> Zone {
+    let region = region_from_window(window, m);
+    if matches!(
+        state,
+        FrameState::Recording | FrameState::Paused | FrameState::Countdown
+    ) && contains(elapsed_tag_rect(region, m), point)
+    {
+        return Zone::Tag;
+    }
+    if state == FrameState::Idle && contains(size_readout_rect(region, m), point) {
+        return Zone::SizeReadout;
     }
     if !state.resize_locked() {
-        x += scaled(10.0, m);
-        let preset_w = scaled(66.0, m);
-        for i in 0..PRESETS.len() {
-            items.push(ToolbarItem {
-                zone: Zone::Preset(i),
-                rect: Region::new(x, 0, preset_w as u32, t as u32),
-            });
-            x += preset_w;
-        }
-    }
-    // Right-aligned: Close, then height edit, "×", width edit.
-    let close_w = scaled(30.0, m);
-    items.push(ToolbarItem {
-        zone: Zone::Button(ToolbarButton::Close),
-        rect: Region::new(window_width - close_w, 0, close_w as u32, t as u32),
-    });
-    let edit_w = scaled(48.0, m);
-    let edit_h = scaled(22.0, m);
-    let edit_y = (t - edit_h) / 2;
-    let h_x = window_width - close_w - scaled(6.0, m) - edit_w;
-    let w_x = h_x - scaled(14.0, m) - edit_w;
-    items.push(ToolbarItem {
-        zone: Zone::SizeEdit,
-        rect: Region::new(w_x, edit_y, edit_w as u32, edit_h as u32),
-    });
-    items.push(ToolbarItem {
-        zone: Zone::SizeEdit,
-        rect: Region::new(h_x, edit_y, edit_w as u32, edit_h as u32),
-    });
-    items
-}
-
-/// Hit-test a client-coordinate point against the frame geometry.
-pub fn hit_zone(point: (i32, i32), window: Region, m: FrameMetrics, state: FrameState) -> Zone {
-    let (px, py) = point;
-    let (w, h) = (window.width as i32, window.height as i32);
-    if py < m.toolbar {
-        for item in toolbar_layout(w, m, state) {
-            let r = item.rect;
-            if px >= r.x && px < r.x + r.width as i32 && py >= r.y && py < r.y + r.height as i32 {
-                return item.zone;
+        for (edge, rect) in handle_hit_rects(region, m) {
+            if contains(rect, point) {
+                return Zone::Handle(edge);
             }
         }
-        return Zone::Toolbar;
     }
-    let b = m.border;
-    let left = px < b;
-    let right = px >= w - b;
-    let top = py < m.toolbar + b;
-    let bottom = py >= h - b;
-    match (left, right, top, bottom) {
-        (true, _, true, _) => Zone::Border(Edge::TopLeft),
-        (_, true, true, _) => Zone::Border(Edge::TopRight),
-        (true, _, _, true) => Zone::Border(Edge::BottomLeft),
-        (_, true, _, true) => Zone::Border(Edge::BottomRight),
-        (true, ..) => Zone::Border(Edge::Left),
-        (_, true, ..) => Zone::Border(Edge::Right),
-        (_, _, true, _) => Zone::Border(Edge::Top),
-        (_, _, _, true) => Zone::Border(Edge::Bottom),
-        _ => Zone::Interior,
+    let (x0, y0) = (m.border, m.border);
+    let (x1, y1) = (x0 + region.width as i32, y0 + region.height as i32);
+    if point.0 >= x0 && point.0 < x1 && point.1 >= y0 && point.1 < y1 {
+        // Inside the region: only reachable via the handle/tag
+        // overlaps handled above, or locked handle areas.
+        if state.resize_locked() {
+            for (_, rect) in handle_hit_rects(region, m) {
+                if contains(rect, point) {
+                    return Zone::Border;
+                }
+            }
+        }
+        return Zone::Interior;
     }
+    Zone::Border
 }
 
 /// Resize `region` by dragging `edge` by (`dx`, `dy`), honouring
@@ -310,39 +706,474 @@ pub fn resize_region(region: Region, edge: Edge, dx: i32, dy: i32) -> Region {
     Region::new(x, y, w as u32, h as u32)
 }
 
-/// Clamp a region into a monitor work area: shrink to fit if larger
-/// than the work area, then move to fit. The region always ends up
-/// within one monitor (plan §6).
-pub fn clamp_region(region: Region, work: Region) -> Region {
-    let w = region.width.min(work.width).max(1);
-    let h = region.height.min(work.height).max(1);
+/// [`resize_region`] with the moving edges clamped to `bounds`
+/// (the monitor), keeping the anchored edge put.
+pub fn resize_region_clamped(
+    region: Region,
+    edge: Edge,
+    dx: i32,
+    dy: i32,
+    bounds: Region,
+) -> Region {
+    let resized = resize_region(region, edge, dx, dy);
+    let (mut x, mut y) = (resized.x, resized.y);
+    let (mut w, mut h) = (resized.width as i32, resized.height as i32);
+    let (bx1, by1) = (
+        bounds.x + bounds.width as i32,
+        bounds.y + bounds.height as i32,
+    );
+    if x < bounds.x {
+        w -= bounds.x - x;
+        x = bounds.x;
+    }
+    if y < bounds.y {
+        h -= bounds.y - y;
+        y = bounds.y;
+    }
+    if x + w > bx1 {
+        w = bx1 - x;
+    }
+    if y + h > by1 {
+        h = by1 - y;
+    }
+    Region::new(
+        x,
+        y,
+        w.max(MIN_REGION.0 as i32) as u32,
+        h.max(MIN_REGION.1 as i32) as u32,
+    )
+}
+
+/// Clamp a region into a monitor area: shrink to fit if larger
+/// than the area, then move to fit. The region always ends up
+/// within one monitor.
+pub fn clamp_region(region: Region, bounds: Region) -> Region {
+    let w = region.width.min(bounds.width).max(1);
+    let h = region.height.min(bounds.height).max(1);
     let x = region
         .x
-        .clamp(work.x, work.x + work.width as i32 - w as i32);
+        .clamp(bounds.x, bounds.x + bounds.width as i32 - w as i32);
     let y = region
         .y
-        .clamp(work.y, work.y + work.height as i32 - h as i32);
+        .clamp(bounds.y, bounds.y + bounds.height as i32 - h as i32);
     Region::new(x, y, w, h)
 }
 
-/// Apply a size preset at the region's current origin, clamped to
-/// the work area.
-pub fn apply_preset(region: Region, preset: (u32, u32), work: Region) -> Region {
-    clamp_region(Region::new(region.x, region.y, preset.0, preset.1), work)
+/// Apply a size preset centred on the region's current centre,
+/// clamped to the monitor. The returned size is the applied
+/// size (smaller than requested only if the monitor is).
+pub fn apply_preset(region: Region, preset: (u32, u32), bounds: Region) -> Region {
+    let cx = region.x + region.width as i32 / 2;
+    let cy = region.y + region.height as i32 / 2;
+    clamp_region(
+        Region::new(
+            cx - preset.0 as i32 / 2,
+            cy - preset.1 as i32 / 2,
+            preset.0,
+            preset.1,
+        ),
+        bounds,
+    )
 }
 
-/// Frame creation options.
+/// Arrow-key nudge, clamped to the monitor.
+pub fn nudge_region(region: Region, dx: i32, dy: i32, bounds: Region) -> Region {
+    clamp_region(
+        Region::new(region.x + dx, region.y + dy, region.width, region.height),
+        bounds,
+    )
+}
+
+/// Region spanned by a drag from `start` to `current` (screen
+/// coordinates, any direction), clamped to the monitor. Always
+/// at least 1×1 so it can be drawn live during the drag.
+pub fn drag_region(start: (i32, i32), current: (i32, i32), bounds: Region) -> Region {
+    // Intersect with the monitor rather than clamp-moving, so
+    // dragging past an edge pins the selection to that edge.
+    let x0 = start
+        .0
+        .min(current.0)
+        .clamp(bounds.x, bounds.x + bounds.width as i32 - 1);
+    let y0 = start
+        .1
+        .min(current.1)
+        .clamp(bounds.y, bounds.y + bounds.height as i32 - 1);
+    let x1 = start
+        .0
+        .max(current.0)
+        .clamp(x0 + 1, bounds.x + bounds.width as i32);
+    let y1 = start
+        .1
+        .max(current.1)
+        .clamp(y0 + 1, bounds.y + bounds.height as i32);
+    Region::new(x0, y0, (x1 - x0) as u32, (y1 - y0) as u32)
+}
+
+/// Finished drag selection, or `None` if it is below
+/// [`MIN_REGION`] and should be discarded with a hint.
+pub fn finalise_drag_region(
+    start: (i32, i32),
+    current: (i32, i32),
+    bounds: Region,
+) -> Option<Region> {
+    let region = drag_region(start, current, bounds);
+    if region.width >= MIN_REGION.0 && region.height >= MIN_REGION.1 {
+        Some(region)
+    } else {
+        None
+    }
+}
+
+/// First candidate (topmost first, as enumerated) containing
+/// `point`: the window a hover/click would pick.
+pub fn pick_window_candidate(point: (i32, i32), candidates: &[Region]) -> Option<usize> {
+    candidates.iter().position(|rect| contains(*rect, point))
+}
+
+/// Default toolbar position: bottom-centre of the monitor work
+/// area, clear of the taskbar edge.
+pub fn default_toolbar_position(work: Region, size: (i32, i32), m: FrameMetrics) -> (i32, i32) {
+    let margin = m.scaled(24.0);
+    clamp_toolbar_position(
+        (
+            work.x + (work.width as i32 - size.0) / 2,
+            work.y + work.height as i32 - size.1 - margin,
+        ),
+        size,
+        work,
+    )
+}
+
+/// Keep the toolbar fully inside the work area where it fits.
+pub fn clamp_toolbar_position(pos: (i32, i32), size: (i32, i32), work: Region) -> (i32, i32) {
+    let max_x = work.x + (work.width as i32 - size.0).max(0);
+    let max_y = work.y + (work.height as i32 - size.1).max(0);
+    (pos.0.clamp(work.x, max_x), pos.1.clamp(work.y, max_y))
+}
+
+/// Toolbar window height including the optional strips: toast
+/// and welcome above the row, custom size entry below it.
+pub fn toolbar_window_height(m: FrameMetrics, toast: bool, welcome: bool, custom: bool) -> i32 {
+    let mut height = m.toolbar;
+    if toast {
+        height += m.scaled(38.0);
+    }
+    if welcome {
+        height += m.scaled(66.0);
+    }
+    if custom {
+        height += m.scaled(46.0);
+    }
+    height
+}
+
+/// Height of the strip above the main row (toast + welcome).
+pub fn toolbar_top_strip_height(m: FrameMetrics, toast: bool, welcome: bool) -> i32 {
+    toolbar_window_height(m, toast, welcome, false) - m.toolbar
+}
+
+/// Toolbar controls, left to right per state. Display-only
+/// controls (`Elapsed`, `SizeEstimate`, `Progress`, `Countdown`)
+/// are not clickable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolbarControl {
+    Drag,
+    Mode,
+    Preset,
+    Record,
+    Fps,
+    Quality,
+    Cursor,
+    Delay,
+    Gear,
+    Close,
+    Stop,
+    Pause,
+    Resume,
+    Cancel,
+    Elapsed,
+    SizeEstimate,
+    Progress,
+    Countdown,
+}
+
+impl ToolbarControl {
+    pub fn is_clickable(self) -> bool {
+        !matches!(
+            self,
+            ToolbarControl::Elapsed
+                | ToolbarControl::SizeEstimate
+                | ToolbarControl::Progress
+                | ToolbarControl::Countdown
+        )
+    }
+
+    /// Accessible name / tooltip base text.
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            ToolbarControl::Drag => "Drag to move the toolbar",
+            ToolbarControl::Mode => "Capture mode: region, window or full screen",
+            ToolbarControl::Preset => "Recording size preset",
+            ToolbarControl::Record => "Record (R)",
+            ToolbarControl::Fps => "Frames per second",
+            ToolbarControl::Quality => "Quality",
+            ToolbarControl::Cursor => "Show the cursor in the recording",
+            ToolbarControl::Delay => "Delayed start",
+            ToolbarControl::Gear => "Settings and help",
+            ToolbarControl::Close => "Close CropLoop",
+            ToolbarControl::Stop => "Stop and save (S)",
+            ToolbarControl::Pause => "Pause (P)",
+            ToolbarControl::Resume => "Resume (P)",
+            ToolbarControl::Cancel => "Cancel",
+            ToolbarControl::Elapsed => "Elapsed recording time",
+            ToolbarControl::SizeEstimate => "Approximate file size so far",
+            ToolbarControl::Progress => "Encoding progress",
+            ToolbarControl::Countdown => "Recording starts after the countdown; Esc cancels",
+        }
+    }
+}
+
+/// Display values the app pushes into the toolbar/rectangle.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ToolbarDisplay {
+    pub elapsed_secs: u64,
+    pub size_estimate: Option<u64>,
+    pub countdown_secs: Option<u32>,
+    /// 0.0–1.0, or `None` for indeterminate encoding progress.
+    pub encoding_progress: Option<f32>,
+}
+
+/// One toolbar element in toolbar-row client coordinates
+/// (origin at the main row's top-left).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolbarItem {
+    pub control: ToolbarControl,
+    pub rect: Region,
+    pub label: String,
+    pub tooltip: String,
+    pub enabled: bool,
+}
+
+/// Computed single-row toolbar layout.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolbarLayout {
+    pub width: i32,
+    pub height: i32,
+    pub items: Vec<ToolbarItem>,
+    /// X positions of group separators between items.
+    pub separators: Vec<i32>,
+}
+
+impl ToolbarLayout {
+    pub fn item(&self, control: ToolbarControl) -> Option<&ToolbarItem> {
+        self.items.iter().find(|item| item.control == control)
+    }
+
+    /// Control at a row client-coordinate point, if any.
+    pub fn control_at(&self, point: (i32, i32)) -> Option<ToolbarControl> {
+        self.items
+            .iter()
+            .find(|item| contains(item.rect, point))
+            .map(|item| item.control)
+    }
+}
+
+/// Toolbar layout for a state. Idle is the full quick-settings
+/// row; recording/paused/countdown/encoding morph to transport
+/// only. Widths are fixed per control at the current DPI (labels
+/// are drawn centred and ellipsised if a translation outgrows
+/// them); the drag handle is present in every state so the
+/// toolbar can always be moved out of the way.
+pub fn toolbar_layout(
+    state: ToolbarState,
+    settings: &ToolbarSettings,
+    region: Region,
+    display: &ToolbarDisplay,
+    m: FrameMetrics,
+) -> ToolbarLayout {
+    use ToolbarControl as C;
+    let settings = settings.normalised();
+    let pad = m.scaled(6.0);
+    let gap = m.scaled(2.0);
+    let group_gap = m.scaled(10.0);
+    let item_y = m.scaled(5.0);
+    let item_h = m.toolbar - 2 * item_y;
+
+    // (control, design width, label, tooltip override, group break before)
+    let mut spec: Vec<(ToolbarControl, f64, String, Option<String>, bool)> = Vec::new();
+    let mut push = |control, width, label: String, tooltip: Option<String>, group: bool| {
+        spec.push((control, width, label, tooltip, group));
+    };
+    push(C::Drag, 22.0, String::new(), None, false);
+    match state {
+        ToolbarState::Idle => {
+            push(
+                C::Mode,
+                104.0,
+                format!("{} ▾", settings.mode.label()),
+                None,
+                true,
+            );
+            let preset_tooltip = match settings.mode {
+                CaptureMode::FullScreen => fullscreen_warning(region)
+                    .map(str::to_string)
+                    .or_else(|| Some(C::Preset.tooltip().to_string())),
+                _ => None,
+            };
+            push(
+                C::Preset,
+                112.0,
+                format!("{}×{} ▾", region.width, region.height),
+                preset_tooltip,
+                false,
+            );
+            push(C::Record, 96.0, "● Record".to_string(), None, true);
+            push(C::Fps, 76.0, format!("{} fps ▾", settings.fps), None, true);
+            push(
+                C::Quality,
+                104.0,
+                format!("{} ▾", settings.quality.label()),
+                quality_warning(settings.quality, region).map(str::to_string),
+                false,
+            );
+            push(
+                C::Cursor,
+                42.0,
+                String::new(),
+                Some(format!(
+                    "Show the cursor in the recording: {}",
+                    if settings.cursor { "on" } else { "off" }
+                )),
+                false,
+            );
+            push(
+                C::Delay,
+                76.0,
+                format!("◷ {} ▾", delay_menu_label(settings.delay_secs)),
+                None,
+                false,
+            );
+            push(C::Gear, 42.0, "⚙".to_string(), None, true);
+            push(C::Close, 42.0, "✕".to_string(), None, false);
+        }
+        ToolbarState::Countdown => {
+            let secs = display.countdown_secs.unwrap_or(settings.delay_secs);
+            push(C::Cancel, 96.0, "✕ Cancel".to_string(), None, true);
+            push(
+                C::Countdown,
+                168.0,
+                format!("Recording in {secs}…"),
+                None,
+                false,
+            );
+        }
+        ToolbarState::Recording => {
+            push(C::Stop, 92.0, "■ Stop".to_string(), None, true);
+            push(C::Pause, 96.0, "❚❚ Pause".to_string(), None, false);
+            push(
+                C::Elapsed,
+                84.0,
+                format_elapsed(display.elapsed_secs),
+                None,
+                true,
+            );
+            push(
+                C::SizeEstimate,
+                88.0,
+                display
+                    .size_estimate
+                    .map(format_size_estimate)
+                    .unwrap_or_else(|| "~—".to_string()),
+                None,
+                false,
+            );
+        }
+        ToolbarState::Paused => {
+            push(C::Resume, 104.0, "▶ Resume".to_string(), None, true);
+            push(C::Stop, 92.0, "■ Stop".to_string(), None, false);
+            push(
+                C::Elapsed,
+                84.0,
+                format_elapsed(display.elapsed_secs),
+                None,
+                true,
+            );
+        }
+        ToolbarState::Encoding => {
+            let label = match display.encoding_progress {
+                Some(progress) => {
+                    format!(
+                        "Encoding… {}%",
+                        (progress.clamp(0.0, 1.0) * 100.0).round() as u32
+                    )
+                }
+                None => "Encoding…".to_string(),
+            };
+            push(C::Progress, 240.0, label, None, true);
+            push(C::Cancel, 96.0, "✕ Cancel".to_string(), None, false);
+        }
+    }
+
+    let mut items = Vec::new();
+    let mut separators = Vec::new();
+    let mut x = pad;
+    for (control, width, label, tooltip, group) in spec {
+        if group && !items.is_empty() {
+            separators.push(x + group_gap / 2 - gap);
+            x += group_gap;
+        } else if !items.is_empty() {
+            x += gap;
+        }
+        let w = m.scaled(width);
+        items.push(ToolbarItem {
+            control,
+            rect: Region::new(x, item_y, w as u32, item_h as u32),
+            label,
+            tooltip: tooltip.unwrap_or_else(|| control.tooltip().to_string()),
+            enabled: control.is_clickable(),
+        });
+        x += w;
+    }
+    ToolbarLayout {
+        width: x + pad,
+        height: m.toolbar,
+        items,
+        separators,
+    }
+}
+
+/// Frame creation options. `FrameConfig::default()` preserves
+/// the pre-beta.3 behaviour (restored 800×450 region, no welcome
+/// prompt); the app opts into startup drag-select and the welcome
+/// prompt from its persisted settings.
 #[derive(Debug, Clone, Copy)]
 pub struct FrameConfig {
+    /// Initial / restored recording region. Clamped to its
+    /// monitor on creation.
     pub region: Region,
     pub state: FrameState,
+    /// Persisted quick settings to seed the toolbar with.
+    pub settings: ToolbarSettings,
+    /// `true` when `region` is a restored previous selection:
+    /// show the rectangle straight away. `false` starts in the
+    /// dimmed drag-select overlay (Esc then emits `Close`).
+    pub restored_region: bool,
+    /// Show the one-time welcome prompt above the toolbar.
+    pub show_welcome: bool,
+    /// Remembered toolbar top-left (physical px), or `None` for
+    /// bottom-centre of the region's monitor.
+    pub toolbar_position: Option<(i32, i32)>,
 }
 
 impl Default for FrameConfig {
     fn default() -> Self {
         Self {
-            region: Region::new(200, 200, PRESETS[0].0, PRESETS[0].1),
+            region: Region::new(200, 200, 800, 450),
             state: FrameState::Idle,
+            settings: ToolbarSettings::default(),
+            restored_region: true,
+            show_welcome: false,
+            toolbar_position: None,
         }
     }
 }
@@ -367,7 +1198,9 @@ impl std::fmt::Display for FrameError {
 
 impl std::error::Error for FrameError {}
 
-/// Callback receiving frame intents.
+/// Callback receiving frame intents. Called on the frame thread;
+/// it may use a [`FrameHandle`] (posting is thread-safe) but must
+/// not block the frame thread for long.
 pub type FrameCallback = Box<dyn FnMut(FrameEvent)>;
 
 #[cfg(not(windows))]
@@ -382,15 +1215,27 @@ mod stub {
     impl FrameHandle {
         pub fn show(&self) {}
         pub fn set_state(&self, _state: FrameState) {}
+        pub fn set_toolbar_state(&self, _state: ToolbarState) {}
+        pub fn set_region(&self, _region: Region) {}
         pub fn set_region_size(&self, _width: u32, _height: u32) {}
+        pub fn set_toolbar_settings(&self, _settings: ToolbarSettings) {}
+        pub fn set_elapsed(&self, _elapsed_secs: u64) {}
+        pub fn set_size_estimate(&self, _bytes: Option<u64>) {}
+        pub fn set_encoding_progress(&self, _progress: Option<f32>) {}
+        pub fn show_toast(&self, _message: &str) {}
+        pub fn set_welcome_prompt(&self, _show: bool) {}
+        pub fn set_selection_visible(&self, _visible: bool) {}
+        pub fn start_drag_select(&self) {}
         pub fn close(&self) {}
     }
 
-    /// Non-Windows stub: same API, always [`FrameError::Unsupported`]
-    /// until the macOS/Wayland/X11 milestones.
+    /// Non-Windows stub: same API, always
+    /// [`FrameError::Unsupported`] until the macOS/Wayland/X11
+    /// milestones.
     pub struct FrameWindow {
         region: Region,
         state: FrameState,
+        settings: ToolbarSettings,
     }
 
     impl FrameWindow {
@@ -398,6 +1243,7 @@ mod stub {
             Err(FrameError::Unsupported).map(|()| Self {
                 region: config.region,
                 state: config.state,
+                settings: config.settings.normalised(),
             })
         }
         pub fn show(&self) {}
@@ -411,15 +1257,36 @@ mod stub {
         pub fn state(&self) -> FrameState {
             self.state
         }
+        pub fn toolbar_state(&self) -> ToolbarState {
+            self.state.into()
+        }
+        pub fn settings(&self) -> ToolbarSettings {
+            self.settings
+        }
         pub fn set_region(&mut self, region: Region) {
             self.region = region;
         }
         pub fn set_state(&mut self, state: FrameState) {
             self.state = state;
         }
+        pub fn set_toolbar_state(&mut self, state: ToolbarState) {
+            self.state = state.into();
+        }
+        pub fn set_toolbar_settings(&mut self, settings: ToolbarSettings) {
+            self.settings = settings.normalised();
+        }
+        pub fn show_toast(&mut self, _message: &str) {}
+        pub fn set_welcome_prompt(&mut self, _show: bool) {}
+        pub fn start_drag_select(&mut self) {}
         pub fn close(&mut self) {}
         /// Raw OS window handle (HWND as isize on Windows), 0 here.
         pub fn raw_handle(&self) -> isize {
+            0
+        }
+        pub fn toolbar_raw_handle(&self) -> isize {
+            0
+        }
+        pub fn overlay_raw_handle(&self) -> isize {
             0
         }
         pub fn run_message_loop(&mut self) {}
@@ -436,9 +1303,9 @@ mod tests {
     #[test]
     fn window_rect_round_trips() {
         let m = FrameMetrics::default();
-        let region = Region::new(208, 228, 484, 384);
+        let region = Region::new(214, 214, 484, 384);
         let window = window_rect(region, m);
-        assert_eq!(window, Region::new(200, 180, 500, 440));
+        assert_eq!(window, Region::new(200, 200, 512, 412));
         assert_eq!(region_from_window(window, m), region);
     }
 
@@ -447,72 +1314,101 @@ mod tests {
         assert_eq!(
             FrameMetrics::for_dpi(96),
             FrameMetrics {
-                border: 8,
-                toolbar: 40
+                border: 14,
+                toolbar: 44
             }
         );
         assert_eq!(
             FrameMetrics::for_dpi(192),
             FrameMetrics {
-                border: 16,
-                toolbar: 80
+                border: 28,
+                toolbar: 88
             }
         );
-        assert_eq!(FrameMetrics::for_dpi(120).toolbar, 50);
+        // Hit targets are larger than drawn handles at any DPI.
+        for dpi in [96, 120, 144, 192] {
+            let m = FrameMetrics::for_dpi(dpi);
+            assert!(m.handle_hit() > m.handle_drawn(), "dpi {dpi}");
+        }
     }
 
     #[test]
-    fn hit_zones() {
+    fn hit_zones_handles_border_interior() {
         let m = FrameMetrics::default();
-        let window = Region::new(200, 180, 500, 440);
-        // Interior (hole) centre, client coords.
+        let region = Region::new(214, 214, 800, 450);
+        let window = window_rect(region, m);
+        // Interior centre (client coords) is click-through.
         assert_eq!(
-            hit_zone((250, 240), window, m, FrameState::Idle),
+            hit_zone((414, 239), window, m, FrameState::Idle),
             Zone::Interior
         );
-        // Left border, bottom border, corner.
+        // Corners and edge midpoints are handles.
         assert_eq!(
-            hit_zone((4, 240), window, m, FrameState::Idle),
-            Zone::Border(Edge::Left)
+            hit_zone((14, 14), window, m, FrameState::Idle),
+            Zone::Handle(Edge::TopLeft)
         );
         assert_eq!(
-            hit_zone((250, 436), window, m, FrameState::Idle),
-            Zone::Border(Edge::Bottom)
+            hit_zone((414, 14), window, m, FrameState::Idle),
+            Zone::Handle(Edge::Top)
         );
         assert_eq!(
-            hit_zone((496, 436), window, m, FrameState::Idle),
-            Zone::Border(Edge::BottomRight)
+            hit_zone((814, 464), window, m, FrameState::Idle),
+            Zone::Handle(Edge::BottomRight)
         );
-        // Record button and a preset.
+        // Hit target extends beyond the drawn square.
+        let drawn = handle_rects(region, m)[0].1;
         assert_eq!(
-            hit_zone((20, 20), window, m, FrameState::Idle),
-            Zone::Button(ToolbarButton::Record)
+            hit_zone((drawn.x - 4, drawn.y - 4), window, m, FrameState::Idle),
+            Zone::Handle(Edge::TopLeft)
         );
-        let layout = toolbar_layout(500, m, FrameState::Idle);
-        let preset = layout.iter().find(|i| i.zone == Zone::Preset(0)).unwrap();
+        // Border ring between handles moves.
         assert_eq!(
-            hit_zone((preset.rect.x + 2, 20), window, m, FrameState::Idle),
-            Zone::Preset(0)
+            hit_zone((200, 7), window, m, FrameState::Idle),
+            Zone::Border
         );
-        // Presets disappear (hint instead) while recording.
-        assert!(toolbar_layout(500, m, FrameState::Recording)
-            .iter()
-            .all(|i| !matches!(i.zone, Zone::Preset(_))));
+        assert_eq!(
+            hit_zone((7, 200), window, m, FrameState::Idle),
+            Zone::Border
+        );
+        // Size readout pill on the bottom edge while idle.
+        let readout = size_readout_rect(region, m);
+        assert_eq!(
+            hit_zone((readout.x + 4, readout.y + 4), window, m, FrameState::Idle),
+            Zone::SizeReadout
+        );
+        // Recording: handles locked to move, tag appears (the tag
+        // covers the top-left corner and also drags to move).
+        assert_eq!(
+            hit_zone((814, 464), window, m, FrameState::Recording),
+            Zone::Border
+        );
+        let tag = elapsed_tag_rect(region, m);
+        assert_eq!(
+            hit_zone((tag.x + 4, tag.y + 4), window, m, FrameState::Recording),
+            Zone::Tag
+        );
+        assert_eq!(
+            hit_zone((tag.x + 4, tag.y + 4), window, m, FrameState::Paused),
+            Zone::Tag
+        );
+        // Interior stays click-through while recording.
+        assert_eq!(
+            hit_zone((414, 239), window, m, FrameState::Recording),
+            Zone::Interior
+        );
     }
 
     #[test]
-    fn resize_honours_min_and_anchor() {
+    fn resize_honours_min_anchor_and_clamp() {
         let r = Region::new(100, 100, 800, 450);
         assert_eq!(
             resize_region(r, Edge::Right, 50, 0),
             Region::new(100, 100, 850, 450)
         );
-        // Left edge drag keeps the right edge anchored.
         assert_eq!(
             resize_region(r, Edge::Left, 50, 0),
             Region::new(150, 100, 750, 450)
         );
-        // Cannot shrink below minimum.
         assert_eq!(
             resize_region(r, Edge::Right, -10_000, 0).width,
             MIN_REGION.0
@@ -525,10 +1421,21 @@ mod tests {
             resize_region(r, Edge::BottomRight, 10, 20),
             Region::new(100, 100, 810, 470)
         );
+        // Clamped resize keeps the anchored edge and stays on the
+        // monitor.
+        let monitor = Region::new(0, 0, 1000, 800);
+        assert_eq!(
+            resize_region_clamped(r, Edge::Right, 10_000, 0, monitor),
+            Region::new(100, 100, 900, 450)
+        );
+        assert_eq!(
+            resize_region_clamped(r, Edge::Left, -10_000, 0, monitor),
+            Region::new(0, 100, 900, 450)
+        );
     }
 
     #[test]
-    fn clamp_and_preset_stay_in_work_area() {
+    fn clamp_preset_centred_and_nudge() {
         let work = Region::new(0, 0, 1920, 1040);
         assert_eq!(
             clamp_region(Region::new(1800, 900, 800, 450), work),
@@ -538,10 +1445,66 @@ mod tests {
             clamp_region(Region::new(-50, -50, 4000, 2000), work),
             Region::new(0, 0, 1920, 1040)
         );
+        // Preset centres on the current region.
         assert_eq!(
-            apply_preset(Region::new(100, 100, 10, 10), PRESETS[1], work),
-            Region::new(100, 100, 1280, 720)
+            apply_preset(Region::new(100, 100, 800, 450), (640, 360), work),
+            Region::new(180, 145, 640, 360)
         );
+        // …and clamps at the monitor edge, reporting applied size.
+        assert_eq!(
+            apply_preset(Region::new(1700, 900, 200, 100), (1280, 720), work),
+            Region::new(640, 320, 1280, 720)
+        );
+        assert_eq!(
+            nudge_region(Region::new(0, 0, 800, 450), -10, 5, work),
+            Region::new(0, 5, 800, 450)
+        );
+        assert_eq!(
+            nudge_region(Region::new(100, 100, 800, 450), 1, -1, work),
+            Region::new(101, 99, 800, 450)
+        );
+    }
+
+    #[test]
+    fn drag_select_geometry() {
+        let monitor = Region::new(0, 0, 1920, 1080);
+        // Any drag direction normalises.
+        assert_eq!(
+            drag_region((900, 600), (100, 100), monitor),
+            Region::new(100, 100, 800, 500)
+        );
+        assert_eq!(
+            finalise_drag_region((100, 100), (900, 600), monitor),
+            Some(Region::new(100, 100, 800, 500))
+        );
+        // Below minimum is discarded.
+        assert_eq!(finalise_drag_region((100, 100), (200, 150), monitor), None);
+        // Dragging past the monitor edge clamps to it.
+        assert_eq!(
+            drag_region((1800, 900), (3000, 2000), monitor),
+            Region::new(1800, 900, 120, 180)
+        );
+        // Secondary monitor with negative origin.
+        let left = Region::new(-1920, 0, 1920, 1080);
+        assert_eq!(
+            finalise_drag_region((-1000, 100), (-200, 550), left),
+            Some(Region::new(-1000, 100, 800, 450))
+        );
+    }
+
+    #[test]
+    fn window_candidate_picking_is_topmost_first() {
+        let candidates = [
+            Region::new(0, 0, 400, 300),
+            Region::new(100, 100, 800, 600),
+            Region::new(1000, 100, 400, 300),
+        ];
+        assert_eq!(pick_window_candidate((150, 150), &candidates), Some(0));
+        assert_eq!(pick_window_candidate((500, 400), &candidates), Some(1));
+        assert_eq!(pick_window_candidate((1200, 200), &candidates), Some(2));
+        assert_eq!(pick_window_candidate((900, 900), &candidates), None);
+        // Right/bottom edges are exclusive.
+        assert_eq!(pick_window_candidate((400, 150), &candidates), Some(1));
     }
 
     #[test]
@@ -553,12 +1516,223 @@ mod tests {
         assert_eq!(transition(S::Paused, I::Resume), Some(S::Recording));
         assert_eq!(transition(S::Paused, I::Stop), Some(S::Idle));
         assert_eq!(transition(S::Recording, I::Cancel), Some(S::Idle));
+        assert_eq!(transition(S::Countdown, I::Cancel), Some(S::Idle));
+        assert_eq!(transition(S::Encoding, I::Cancel), Some(S::Idle));
         assert_eq!(transition(S::Idle, I::Pause), None);
         assert_eq!(transition(S::Idle, I::Stop), None);
         assert_eq!(transition(S::Recording, I::Record), None);
+        assert_eq!(transition(S::Encoding, I::Record), None);
+        // Quick settings lock while a take is in progress.
+        assert_eq!(transition(S::Idle, I::FpsChanged(20)), Some(S::Idle));
+        assert_eq!(transition(S::Recording, I::FpsChanged(20)), None);
+        assert_eq!(
+            transition(S::Paused, I::ModeChanged(CaptureMode::Window)),
+            None
+        );
+        assert_eq!(
+            transition(
+                S::Idle,
+                I::PresetChanged {
+                    width: 640,
+                    height: 360
+                }
+            ),
+            Some(S::Idle)
+        );
+        // Moving (RegionChanged) stays available while recording.
+        assert_eq!(
+            transition(S::Recording, I::RegionChanged),
+            Some(S::Recording)
+        );
         assert!(!S::Idle.resize_locked());
-        assert!(S::Recording.resize_locked());
-        assert!(S::Paused.resize_locked());
+        for state in [S::Countdown, S::Recording, S::Paused, S::Encoding] {
+            assert!(state.resize_locked(), "{state:?}");
+        }
+        // Toolbar/frame state conversions round-trip.
+        for state in [S::Idle, S::Countdown, S::Recording, S::Paused, S::Encoding] {
+            assert_eq!(FrameState::from(ToolbarState::from(state)), state);
+        }
+    }
+
+    #[test]
+    fn toolbar_layout_morphs() {
+        use ToolbarControl as C;
+        let m = FrameMetrics::default();
+        let settings = ToolbarSettings::default();
+        let region = Region::new(0, 0, 1280, 720);
+        let display = ToolbarDisplay {
+            elapsed_secs: 7,
+            size_estimate: Some(1_800_000),
+            countdown_secs: Some(3),
+            encoding_progress: Some(0.42),
+        };
+        let controls = |state| {
+            toolbar_layout(state, &settings, region, &display, m)
+                .items
+                .iter()
+                .map(|item| item.control)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            controls(ToolbarState::Idle),
+            [
+                C::Drag,
+                C::Mode,
+                C::Preset,
+                C::Record,
+                C::Fps,
+                C::Quality,
+                C::Cursor,
+                C::Delay,
+                C::Gear,
+                C::Close
+            ]
+        );
+        assert_eq!(
+            controls(ToolbarState::Recording),
+            [C::Drag, C::Stop, C::Pause, C::Elapsed, C::SizeEstimate]
+        );
+        assert_eq!(
+            controls(ToolbarState::Paused),
+            [C::Drag, C::Resume, C::Stop, C::Elapsed]
+        );
+        assert_eq!(
+            controls(ToolbarState::Countdown),
+            [C::Drag, C::Cancel, C::Countdown]
+        );
+        assert_eq!(
+            controls(ToolbarState::Encoding),
+            [C::Drag, C::Progress, C::Cancel]
+        );
+
+        // Labels reflect settings/display; items never overlap and
+        // stay inside the layout width.
+        let idle = toolbar_layout(ToolbarState::Idle, &settings, region, &display, m);
+        assert_eq!(idle.item(C::Preset).unwrap().label, "1280×720 ▾");
+        assert_eq!(idle.item(C::Fps).unwrap().label, "10 fps ▾");
+        assert_eq!(idle.item(C::Mode).unwrap().label, "Region ▾");
+        for state in [
+            ToolbarState::Idle,
+            ToolbarState::Countdown,
+            ToolbarState::Recording,
+            ToolbarState::Paused,
+            ToolbarState::Encoding,
+        ] {
+            let layout = toolbar_layout(state, &settings, region, &display, m);
+            let mut previous_end = 0;
+            for item in &layout.items {
+                assert!(item.rect.x >= previous_end, "{state:?} overlap");
+                assert!(item.rect.x + item.rect.width as i32 <= layout.width);
+                assert!(!item.tooltip.is_empty());
+                previous_end = item.rect.x + item.rect.width as i32;
+            }
+            assert_eq!(layout.height, m.toolbar);
+        }
+        let recording = toolbar_layout(ToolbarState::Recording, &settings, region, &display, m);
+        assert_eq!(recording.item(C::Elapsed).unwrap().label, "00:07");
+        assert_eq!(recording.item(C::SizeEstimate).unwrap().label, "~1.8 MB");
+        assert!(!recording.item(C::Elapsed).unwrap().enabled);
+        let encoding = toolbar_layout(ToolbarState::Encoding, &settings, region, &display, m);
+        assert_eq!(encoding.item(C::Progress).unwrap().label, "Encoding… 42%");
+        // Every control has a tooltip/accessible name.
+        for control in [
+            C::Drag,
+            C::Mode,
+            C::Preset,
+            C::Record,
+            C::Fps,
+            C::Quality,
+            C::Cursor,
+            C::Delay,
+            C::Gear,
+            C::Close,
+            C::Stop,
+            C::Pause,
+            C::Resume,
+            C::Cancel,
+            C::Elapsed,
+            C::SizeEstimate,
+            C::Progress,
+            C::Countdown,
+        ] {
+            assert!(!control.tooltip().is_empty(), "{control:?}");
+        }
+    }
+
+    #[test]
+    fn menu_warnings_and_labels() {
+        assert_eq!(preset_menu_label((640, 360)), "640 × 360");
+        assert_eq!(preset_menu_label((1280, 720)), "1280 × 720 — large files");
+        assert_eq!(
+            preset_menu_label((1920, 1080)),
+            "1920 × 1080 — very large files"
+        );
+        let big = Region::new(0, 0, 1920, 1080);
+        let small = Region::new(0, 0, 640, 360);
+        assert_eq!(
+            quality_menu_label(QualityChoice::Small, big),
+            "Small — half size, softer detail"
+        );
+        assert_eq!(quality_menu_label(QualityChoice::Balanced, big), "Balanced");
+        assert_eq!(
+            quality_menu_label(QualityChoice::Sharp, big),
+            "Sharp — very large files at this size"
+        );
+        assert_eq!(
+            quality_menu_label(QualityChoice::Sharp, small),
+            "Sharp — larger files"
+        );
+        assert!(fullscreen_warning(big).is_some());
+        assert!(fullscreen_warning(Region::new(0, 0, 3840, 2160)).is_some());
+        assert_eq!(fullscreen_warning(small), None);
+        assert_eq!(delay_menu_label(0), "Off");
+        assert_eq!(delay_menu_label(3), "3 s");
+    }
+
+    #[test]
+    fn formatting_and_normalisation() {
+        assert_eq!(format_elapsed(0), "00:00");
+        assert_eq!(format_elapsed(7), "00:07");
+        assert_eq!(format_elapsed(65), "01:05");
+        assert_eq!(format_elapsed(3723), "1:02:03");
+        assert_eq!(format_size_estimate(500), "~500 B");
+        assert_eq!(format_size_estimate(12_400), "~12 KB");
+        assert_eq!(format_size_estimate(1_800_000), "~1.8 MB");
+        assert_eq!(
+            format_size_readout(Region::new(0, 0, 1280, 720)),
+            "1280 × 720"
+        );
+        assert_eq!(normalise_fps(12), 12);
+        assert_eq!(normalise_fps(24), 10);
+        assert_eq!(normalise_delay(5), 5);
+        assert_eq!(normalise_delay(4), 0);
+        assert_eq!(countdown_tick(3), CountdownTick::Remaining(2));
+        assert_eq!(countdown_tick(1), CountdownTick::Start);
+        assert_eq!(countdown_tick(0), CountdownTick::Start);
+        let settings = ToolbarSettings {
+            fps: 99,
+            delay_secs: 99,
+            ..ToolbarSettings::default()
+        }
+        .normalised();
+        assert_eq!((settings.fps, settings.delay_secs), (10, 0));
+    }
+
+    #[test]
+    fn toolbar_placement_and_strips() {
+        let m = FrameMetrics::default();
+        let work = Region::new(0, 0, 1920, 1040);
+        let size = (720, m.toolbar);
+        let (x, y) = default_toolbar_position(work, size, m);
+        assert_eq!(x, (1920 - 720) / 2);
+        assert_eq!(y, 1040 - m.toolbar - 24);
+        assert_eq!(
+            clamp_toolbar_position((-50, 5000), size, work),
+            (0, 1040 - m.toolbar)
+        );
+        assert_eq!(toolbar_window_height(m, false, false, false), m.toolbar);
+        assert!(toolbar_window_height(m, true, true, true) > m.toolbar);
+        assert_eq!(toolbar_top_strip_height(m, true, false), m.scaled(38.0));
     }
 
     #[cfg(not(windows))]
@@ -568,6 +1742,15 @@ mod tests {
             FrameWindow::new(FrameConfig::default(), Box::new(|_| {})),
             Err(FrameError::Unsupported)
         ));
+        // Stub handle accepts the full setter surface.
+        let handle = FrameHandle;
+        handle.set_toolbar_state(ToolbarState::Encoding);
+        handle.set_elapsed(7);
+        handle.set_size_estimate(Some(1_000));
+        handle.set_encoding_progress(Some(0.5));
+        handle.show_toast("hello");
+        handle.set_welcome_prompt(true);
+        handle.start_drag_select();
     }
 
     #[test]
@@ -576,5 +1759,9 @@ mod tests {
         assert_clone_send::<FrameHandle>();
         // The relaunch message value is a cross-process contract.
         assert_eq!(WM_APP_SHOW, 0x8000 + 7);
+        // Default config preserves the restored-region startup.
+        let config = FrameConfig::default();
+        assert!(config.restored_region);
+        assert_eq!(config.region, Region::new(200, 200, 800, 450));
     }
 }

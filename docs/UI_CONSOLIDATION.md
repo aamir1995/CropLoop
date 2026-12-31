@@ -1,5 +1,10 @@
 # UI consolidation — single main window (post-beta.1 feedback)
 
+> **Historical record (beta.1/beta.2).** This shell was replaced in
+> 0.2.0-beta.3 by the dotted selection rectangle and floating
+> toolbar; see [UI_BETA3.md](UI_BETA3.md). Kept for the design
+> history and the data-integrity reasoning it records.
+
 Real-hardware feedback on 0.2.0-beta.1: after saving, another window
 showed only "loading…" and Record again; startup should be one welcome
 prompt with "don't show again" instead of a separate help window; all

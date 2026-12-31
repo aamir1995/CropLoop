@@ -2,7 +2,8 @@
 
 **Tiny, frame-first, direct-to-GIF screen recorder for Windows, macOS and Linux.**
 
-Place the frame, press record, get a small, sharp GIF. No account, no
+Drag a dotted rectangle over what you want to show, press record on
+the small floating toolbar, get a small, sharp GIF. No account, no
 watermark, no upload, no video formats — GIF only, done well.
 
 CropLoop is a free and open-source (AGPL-3.0-or-later) tool for everyone: developers and technical writers making GIFs
@@ -13,10 +14,13 @@ too: agent mode (CLI/MCP, on the user's machine or headless) is
 planned on the same recording core, with consent and audit
 controls — see Platform support below.
 
-> **Status: first Windows beta, 0.2.0-beta.2.** Windows only for now
+> **Status: Windows beta, 0.2.0-beta.3.** Windows only for now
 > (Windows 10 version 2004+ / 11); macOS and Linux are later stages,
-> and agent mode (CLI/MCP, headless) is planned after this beta.
-> Spikes 1–4 are done (see
+> and agent mode (CLI/MCP, headless) is planned for a later stage.
+> Beta.3 is a shell redesign — a resizable dotted selection
+> rectangle and a compact floating toolbar, with no main window
+> during capture (see [docs/UI_BETA3.md](docs/UI_BETA3.md)). The
+> encoder is unchanged from beta.2. Spikes 1–4 are done (see
 > [docs/SPIKE_RESULTS.md](docs/SPIKE_RESULTS.md)) and the Windows beta
 > was built milestone by milestone (see
 > [docs/WINDOWS_BETA_PLAN.md](docs/WINDOWS_BETA_PLAN.md)).
@@ -24,7 +28,7 @@ controls — see Platform support below.
 ## Download
 
 The beta installer will be published on the project's **GitHub
-Releases** page — check there for `0.2.0-beta.2`, and download only
+Releases** page — check there for `0.2.0-beta.3`, and download only
 from that page. The beta installer is **unsigned**, so Windows
 SmartScreen will warn on first run; verify the download against the
 release's `SHA256SUMS` file first. Install instructions, the
@@ -34,35 +38,57 @@ are in [docs/BETA.md](docs/BETA.md). Changes are listed in
 
 ## Highlights
 
-- Transparent, always-on-top capture frame with a click-through
-  interior (Windows in this beta; macOS and Linux X11 planned, with
-  region selection on a still frame on Linux Wayland, where floating
-  frames are not possible).
-- Record / pause / resume / stop, frame movable while recording,
-  adjustable frame rate (5/10/12/15/20 fps, default 10), and
-  recording-only hotkeys (Ctrl+Alt+Shift+P pause/resume,
-  Ctrl+Alt+Shift+S stop).
-- Small / Balanced / Sharp quality presets — no need to classify your
-  content; the encoder choice is automatic.
+- **Dotted selection rectangle, no main window.** Launch goes
+  straight to capture setup: drag to select an area on the dimmed
+  desktop, or adjust the restored previous region with its corner
+  and edge handles. The rectangle is always on top with a
+  click-through interior, so the recorded app stays usable, and it
+  shows a live size readout (for example `1280 × 720`).
+- **One small floating toolbar** holds everything during capture:
+  capture mode, resolution preset, Record, frame rate, quality,
+  cursor toggle, a gear for rare settings, and close. It is
+  draggable, remembers its position, and morphs in place while
+  recording, paused and encoding. Settings, help, diagnostics and
+  recovery live in a compact gear sheet; the result is a small
+  card with preview, facts and actions (Copy, Open folder, Smaller,
+  Record again, Delete).
+- **Region, Window and Full screen modes.** Region is the
+  drag-selected rectangle; Window snaps the rectangle to a chosen
+  window (still adjustable; recording follows the region, so the
+  rectangle stays put if the window moves); Full screen covers the
+  whole monitor, with a large-file warning in the toolbar before
+  Record. A delayed start (Off / 3 s / 5 s) counts down on the
+  rectangle and toolbar, and Esc cancels it.
+- **Live seconds, always visible.** While recording, an
+  elapsed-seconds tag sits on the rectangle corner and the same
+  clock runs in the toolbar, updating every second, with an
+  approximate size estimate alongside. Paused time is excluded and
+  shown frozen. Record / pause / resume / stop, the rectangle
+  movable while recording, adjustable frame rate
+  (5/10/12/15/20 fps, default 10), and recording-only hotkeys
+  (Ctrl+Alt+Shift+P pause/resume, Ctrl+Alt+Shift+S stop).
+- Resolution presets (640×360 to 1920×1080 plus custom numeric
+  entry) and Small / Balanced / Sharp quality presets carry their
+  warnings in the menu itself: large regions warn about file size,
+  and downscale options warn about degraded quality. No need to
+  classify your content; the encoder choice is automatic, and the
+  beta.3 encoder is unchanged from beta.2.
 - Cursor shown or hidden. (Click highlights are planned where the OS
   legitimately allows passive click detection; not in this beta.)
-- Auto-save to `Pictures/CropLoop/` by default, and one main window
-  in a media-player layout: preview above a bottom control bar with
-  record/pause/stop/cancel, an elapsed clock, frame rate, quality,
-  resolution preset (with large-file and downscale warnings), cursor
-  and save options, plus settings, help, diagnostics and recovery.
-  Welcome is a simple first-run dialog. Re-export smaller without
-  re-recording, from a capped local spool with crash recovery.
+- Auto-save to `Pictures/CropLoop/` by default. Re-export smaller
+  without re-recording, from a capped local spool with crash
+  recovery. First run shows a one-time prompt above the toolbar,
+  with a don't-show-again option and no settings in it.
 - Local-only: no telemetry, no account, no network use.
 
 ## Platform support
 
 | Platform | Minimum | Status |
 | --- | --- | --- |
-| Windows | 10 version 2004 / 11 | **Beta 0.2.0-beta.2** — Windows Graphics Capture, primary monitor |
-| macOS | 13+ (Apple Silicon) | Planned — ScreenCaptureKit; Screen Recording permission required |
-| Linux Wayland | GNOME / KDE | Planned — xdg-desktop-portal + PipeWire; global shortcuts need GNOME 48+ / portal 1.20+, with fallbacks on older desktops |
-| Linux X11 | Cinnamon-class desktops | Planned — floating frame, after Wayland |
+| Windows | 10 version 2004 / 11 | **Beta 0.2.0-beta.3** — dotted rectangle + floating toolbar (Region / Window / Full screen), Windows Graphics Capture, primary monitor |
+| macOS | 13+ (Apple Silicon) | Planned — same rectangle and toolbar in the platform's design language, ScreenCaptureKit; Screen Recording permission required |
+| Linux Wayland | GNOME / KDE | Planned — xdg-desktop-portal + PipeWire, region selected on a still frame (floating rectangles are not possible there), then the same toolbar; global shortcuts need GNOME 48+ / portal 1.20+, with fallbacks on older desktops |
+| Linux X11 | Cinnamon-class desktops | Planned — floating dotted rectangle and toolbar, after Wayland |
 | AI agents (CLI/MCP) | Same OS support as above | Planned next stage — CLI + MCP server over the shared core, headless or on the user's machine, with consent, recording indicator and audit log |
 
 Delivery is staged: Windows beta → agent mode (CLI/MCP, headless,
@@ -93,10 +119,11 @@ followed is [docs/WINDOWS_BETA_PLAN.md](docs/WINDOWS_BETA_PLAN.md).
 
 ## Tech stack
 
-Rust core, native-drawn capture frame per OS, Tauri 2 + vanilla
-TypeScript only for one lazy main window, native
-capture backends (Windows Graphics Capture, ScreenCaptureKit,
-portal + PipeWire). Releases via GitHub Actions.
+Rust core, native-drawn selection rectangle and floating toolbar
+per OS (never a webview), Tauri 2 + vanilla TypeScript only for the
+lazy result card and gear sheet, created on demand and destroyed on
+close, and native capture backends (Windows Graphics Capture,
+ScreenCaptureKit, portal + PipeWire). Releases via GitHub Actions.
 
 ## Contributing
 

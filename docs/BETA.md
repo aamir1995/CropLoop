@@ -1,15 +1,20 @@
 # CropLoop Windows beta — tester guide
 
 CropLoop is a tiny, frame-first, direct-to-GIF screen recorder:
-place the frame over what you want to show, press record, get a
-small, sharp GIF. No account, no watermark, no upload, and no video
-formats — GIF only, done well.
+drag a dotted rectangle over what you want to show, press record on
+the small floating toolbar, get a small, sharp GIF. No account, no
+watermark, no upload, and no video formats — GIF only, done well.
 
-This guide covers the first public beta, **0.2.0-beta.2**, which is
-**Windows only**. macOS and Linux builds are planned for later
-stages (see the staged delivery in [PLAN.md](PLAN.md)); agent mode
+This guide covers the Windows beta, **0.2.0-beta.3**, which is
+**Windows only**. Beta.3 is a shell redesign: a resizable dotted
+selection rectangle and one compact floating toolbar, with no main
+window during capture, plus Region / Window / Full screen modes
+and a delayed start (see [UI_BETA3.md](UI_BETA3.md)). The encoder
+is unchanged from beta.2, so file sizes for the same content are
+unchanged. macOS and Linux builds are planned for later stages
+(see the staged delivery in [PLAN.md](PLAN.md)); agent mode
 (a CLI/MCP front-end for AI agents, sharing the same recording core)
-is planned after this beta. Neither is in this build.
+is planned for a later stage. Neither is in this build.
 
 This is a beta. It has been tested in CI on virtual displays, not on
 a wide range of real hardware — that is exactly what beta testers are
@@ -27,7 +32,7 @@ the things we most need verified on real machines.
 ## Installing
 
 1. Go to the project's **GitHub Releases** page and find the
-   `0.2.0-beta.2` release. (If you are reading this before that
+   `0.2.0-beta.3` release. (If you are reading this before that
    release is published, the installer will appear there once it is;
    check the Releases page rather than downloading CropLoop from
    anywhere else.)
@@ -52,7 +57,7 @@ will very likely show a blue "Windows protected your PC" dialog
 saying the publisher is unknown. This is expected for this beta.
 
 Why unsigned? Code signing costs money and requires an established
-publisher identity; for a first free, open-source beta we are
+publisher identity; for a free, open-source beta we are
 deferring that until there are users, and being upfront about it
 instead. The source code is public (AGPL-3.0-or-later) and the
 release is built by CI from that source.
@@ -71,45 +76,68 @@ checksum you have not verified.
 
 ## Your first recording
 
-1. Launch CropLoop. On first run a short welcome dialog appears
-   (tick "Don't show this again" to skip it next time). A
-   transparent frame with a toolbar above it appears. The inside
-   of the frame is click-through: you can use the app underneath
-   normally.
-2. Position the frame: drag its border to move it, drag the border
-   edges/corners to resize, use a size preset (800×450, 1280×720,
-   640×360), or type a width × height in the toolbar and press
-   Enter. The size readout shows the region that will be recorded.
-   Keep the frame on your **primary monitor** in this beta.
-3. Press **Record** in the frame toolbar, or in the control bar at
-   the bottom of the CropLoop window. The border turns red while
-   recording (amber while paused, blue when idle), and the control
-   bar clock shows the recorded time as mm:ss. You can keep
-   working in the app underneath, and you can move the frame while
-   recording — resizing is locked until you stop, and the toolbar
-   says so.
-4. **Pause / resume** from the control bar or toolbar, or with
-   **Ctrl+Alt+Shift+P**. Paused time is excluded from the GIF and
-   from the clock.
-5. **Stop** from the control bar or toolbar, or with
-   **Ctrl+Alt+Shift+S**. **Cancel** in the control bar (or
-   **Esc**) discards the take instead. In the CropLoop window,
-   **R** / **P** / **S** / **Esc** also record / pause / stop /
-   cancel.
-6. CropLoop encodes the GIF (with a progress bar you can cancel;
-   cancelling keeps the recording so you can retry) and shows the
-   preview above the control bar: duration, file size, dimensions
-   and dropped-frame count. From there you can
-   **Re-export smaller**
-   (steps the quality down, or halves the frame rate if already at
-   the smallest setting, without re-recording), **Copy file**,
-   **Copy path**, **Open folder**, **Delete**, or **Record again**.
+There is no main window. Launching CropLoop goes straight to
+capture setup: a dotted selection rectangle and a small floating
+toolbar are the whole product during capture.
+
+1. Launch CropLoop. The desktop dims and a crosshair invites you to
+   drag to select an area; the floating toolbar is present from the
+   start. If a previous region exists, it is restored instead, and
+   you can drag outside it (or use the toolbar's re-select control)
+   to select afresh. On first run a one-time prompt above the
+   toolbar says "Drag to select an area, then press Record", with a
+   don't-show-again option; it contains no settings and never
+   blocks capture. Esc at startup exits cleanly, and relaunching
+   while CropLoop is running raises the toolbar and rectangle.
+2. Position the rectangle: drag its border to move it, drag the
+   corner/edge handles to resize, or pick a size preset
+   (640×360 / 800×450 / 1280×720 / 1920×1080, or Custom numeric
+   entry) from the toolbar dropdown. The size readout on the
+   rectangle shows the applied size that will be recorded. The
+   inside of the rectangle is click-through: you can use the app
+   underneath normally. Keep the rectangle on your **primary
+   monitor** in this beta.
+3. Pick a capture mode on the toolbar if needed: **Region** (the
+   rectangle as placed), **Window** (hover highlights a window,
+   click snaps the rectangle to it; still adjustable afterwards),
+   or **Full screen** (the whole monitor — heed the large-file
+   warning in the toolbar before recording, especially at 4K).
+   Note that Window mode records the region: if the window moves
+   during recording, the rectangle stays where it was.
+4. Optionally set a **delayed start** (Off / 3 s / 5 s). The
+   countdown shows on the rectangle and the toolbar, and Esc
+   cancels it.
+5. Press **Record** on the toolbar. The border turns red and an
+   elapsed-seconds tag (`● 00:07`) appears on the rectangle corner,
+   updating every second; the same clock and an approximate size
+   estimate show in the toolbar, which morphs in place to
+   Stop / Pause. You can keep working in the app underneath and
+   move the rectangle while recording — resizing is locked until
+   you stop, and the cursor/tooltip says so.
+6. **Pause / resume** from the toolbar, or with
+   **Ctrl+Alt+Shift+P**. The tag freezes in amber; paused time is
+   excluded from the GIF and from the clock.
+7. **Stop** from the toolbar, or with **Ctrl+Alt+Shift+S**.
+   CropLoop encodes the GIF with a progress bar in the toolbar
+   that you can cancel; cancelling keeps the recording so you can
+   Retry or Discard. Errors appear as a small toast above the
+   toolbar, never as a blocking dialogue (except the save dialogue
+   if ask-before-saving is on).
+8. A small **result card** shows the preview and one facts line
+   (file size, duration, dimensions, plus dropped-frame count when
+   non-zero and any soft size warnings). From there: **Copy**,
+   **Open folder**, **Smaller** (re-export at lower quality
+   without re-recording), **Record again** (back to rectangle +
+   toolbar with the previous region restored), or **Delete**.
+   Done/close keeps the saved file.
 
 Recordings stop automatically at a safety limit (2 minutes by
 default) and are saved rather than discarded. If CropLoop closes
 unexpectedly mid-recording, the unfinished recording is offered for
 recovery or discard on the next launch — it is never silently
-deleted.
+deleted. While an unsaved take exists, starting a new recording is
+refused until you choose Record again or Delete, so a take is
+never overwritten by accident.
 
 ### Hotkeys
 
@@ -117,50 +145,52 @@ deleted.
 | --- | --- | --- |
 | Ctrl+Alt+Shift+P | Pause / resume | While recording only |
 | Ctrl+Alt+Shift+S | Stop | While recording only |
-| Esc | Cancel take (or close when idle) | Frame focused |
+| R / P / S | Record / pause-resume / stop | Toolbar or rectangle focused |
+| Esc | Cancel selection or countdown, close topmost surface, or exit at startup | — |
+| Arrow keys | Nudge rectangle 1 px (Shift: 10 px) | Rectangle focused |
 
 The pause/stop hotkeys are registered only while a recording is in
 progress and released when it stops, so they do not clash with your
-other apps the rest of the time. Both are configurable in Settings.
-If another app already owns one of them, CropLoop reports the
+other apps the rest of the time. Both are configurable in the gear
+sheet. If another app already owns one of them, CropLoop reports the
 conflict and recording continues — use the toolbar buttons instead,
-or pick different hotkeys in Settings.
+or pick different hotkeys in the gear sheet (the ⚙ button on the
+toolbar).
 
 ### Where GIFs are saved
 
 By default, recordings auto-save to **`Pictures/CropLoop/`** with
-timestamped names like `CropLoop_20261230_171300.gif`. The control
-bar at the bottom of the CropLoop window holds the everyday
-settings. Frame rate (5/10/12/15/20 fps, default 10), quality
-preset (Small / Balanced / Sharp), cursor visibility, save folder
-and "ask before saving" are saved as soon as they change and
-applied from the next recording. The resolution preset
-(640×360 / 800×450 / 1280×720 / 1920×1080) is the exception: it
-applies immediately by resizing the frame, is not persisted, and
-restarting CropLoop restores the default 800×450.
-Warnings above the bar flag combinations likely to produce a very
-large GIF (large region, high frame rate, Sharp) and the
-downscaling Small quality applies (output scaled to half size,
-frame rate capped at 10 fps, 8 fps on busy screens), so check them before recording a
-large region. Hotkeys and the welcome-dialog option live in
-Settings.
+timestamped names like `CropLoop_20261230_171300.gif`.
 
-Tick **"Ask before saving"** in the control bar if you would rather
+Everyday controls live on the floating toolbar: capture mode,
+resolution preset, frame rate (5/10/12/15/20 fps, default 10),
+quality preset (Small / Balanced / Sharp), delayed start and
+cursor visibility. Quick settings apply immediately, persist
+across restarts, and take effect from the next recording; they
+lock while recording. The resolution preset resizes the rectangle
+in place, and the previous region is restored on the next launch.
+Warnings are subtitles in the menus themselves: large presets and
+Full screen warn about file size (large region, high frame rate
+and Sharp together produce very large GIFs), and Small warns that
+it downscales the output to half size with a degraded-quality
+trade-off. Check them before recording a large region.
+
+Rare settings live behind the gear (⚙) on the toolbar: save
+folder, ask-before-saving, hotkeys, the welcome-prompt toggle,
+help, copy diagnostics, and recovery offers for unfinished takes.
+The gear sheet closes back to the toolbar.
+
+Tick **"Ask before saving"** in the gear sheet if you would rather
 choose the file each time: after Stop, a standard Windows save
-dialog picks the GIF path before encoding. Cancelling the dialog
-keeps the recording — use Retry encode in the Recording view to
+dialogue picks the GIF path before encoding. Cancelling the
+dialogue keeps the recording and releases the toolbar — Retry to
 choose again, or Delete to discard it.
 
-Everything lives in the single CropLoop window: preview above the
-control bar, with Recording / Settings / Help / Diagnostics /
-Recovery access in the bar itself. Afterwards, reopen the window
-from the frame toolbar's settings button, or by launching CropLoop
-again with `--settings` while it is running. Closing the window
-just closes the window — close the frame to quit.
-**Copy diagnostics** in the Diagnostics view puts plain-text diagnostics
-(version, Windows build, capture backend/border status, settings,
-recent errors) on the clipboard for bug reports; review it before
-sharing.
+Closing the result card keeps the saved file; the toolbar's close
+button quits when idle. **Copy diagnostics** in the gear sheet
+puts plain-text diagnostics (version, Windows build, capture
+backend/border status, settings, recent errors) on the clipboard
+for bug reports; review it before sharing.
 
 ## Privacy
 
@@ -172,8 +202,9 @@ CropLoop is local-only:
 - The temporary recording spool lives in CropLoop's local cache
   folder, is used for re-export and crash recovery, and is deleted
   when you choose Done, Record again or Delete for the take.
-  Merely closing the CropLoop window keeps the take available when
-  you reopen it.
+  Merely closing the result card keeps the saved GIF, and an
+  unsaved take is never silently deleted — it blocks a new
+  recording until you explicitly keep or discard it.
 
 Because recordings can contain anything on your screen, take the
 same care sharing GIFs (and bug reports) as you would with
@@ -181,18 +212,21 @@ screenshots.
 
 ## Known limitations
 
-Honest list for 0.2.0-beta.2:
+Honest list for 0.2.0-beta.3:
 
 - **Windows only.** No macOS or Linux build yet; they are later
-  stages. Agent mode (CLI/MCP/headless) is also planned after this
-  beta and is not in this build.
+  stages. Agent mode (CLI/MCP/headless) is also planned for a later
+  stage and is not in this build.
 - **Unsigned installer.** SmartScreen will warn; see the walkthrough
   above. There is no auto-update in this beta — check GitHub
   Releases for newer builds.
 - **Primary monitor only.** The capture source is the primary
   monitor. Place the frame there; recording regions on other
   monitors is not supported yet, and multi-monitor / mixed-DPI
-  behaviour is unproven on real hardware.
+  behaviour is unproven on real hardware. Window mode records the
+  snapped region, so the rectangle does not follow a window that
+  moves during recording, and Full screen at 4K produces very
+  large GIFs unless quality/frame rate are lowered.
 - **GIF only.** No MP4/WebM or other video formats, no audio, no
   webcam. A GIF editor may come later; there is none in this beta.
 - **Click highlights are not in yet**, and cursor/click overlay
@@ -207,8 +241,8 @@ Honest list for 0.2.0-beta.2:
   HDR colour accuracy may be off, and protected (DRM) video may
   record as black frames.
 - **Performance on real hardware is unmeasured**: recording CPU,
-  result-window memory use, and encode time after Stop on mid-range
-  laptops still need beta measurements. The design budgets are in
+  toolbar/result-card memory use, and encode time after Stop on
+  mid-range laptops still need beta measurements. The design budgets are in
   [PLAN.md](PLAN.md) §4; treat them as targets, not guarantees, for
   this beta.
 - Hotkey conflicts, clipboard paste into various apps, relaunching
@@ -221,16 +255,17 @@ Honest list for 0.2.0-beta.2:
 Please report bugs as **GitHub issues** on the project repository
 (use the bug report template). A useful report includes:
 
-- CropLoop version (e.g. 0.2.0-beta.2) and where you downloaded it.
+- CropLoop version (e.g. 0.2.0-beta.3) and where you downloaded it.
 - Windows version and build (Settings → System → About, or run
   `winver`).
-- The output of **Copy diagnostics** in Settings (review it first —
+- The output of **Copy diagnostics** in the gear sheet (review it
+  first —
   it includes your save-folder path and recent error messages).
 - Steps to reproduce, what you expected, and what actually happened.
-- Region size, frame rate and quality preset; whether the cursor
-  was shown.
+- Capture mode, region size, frame rate and quality preset;
+  whether the cursor was shown and a delayed start was used.
 - Display setup: number of monitors, resolution and scaling (DPI)
-  per monitor, HDR on or off, and whether the frame was on the
+  per monitor, HDR on or off, and whether the rectangle was on the
   primary monitor.
 
 **Privacy reminder:** do not attach recordings or screenshots that
@@ -250,10 +285,63 @@ what happened (pass or fail) in a GitHub issue with your Windows
 version/build and display setup:
 
 - [ ] **Install / SmartScreen:** installer runs after More info →
-      Run anyway; checksum matched `SHA256SUMS`; app launches.
-- [ ] **Multi-monitor / DPI:** frame drag and resize across monitors
-      with different scaling; no tearing; region stays where you put
-      it. (Recording itself is primary-monitor only in this beta.)
+      Run anyway; checksum matched `SHA256SUMS`; app launches
+      straight to capture setup with no main window.
+- [ ] **Startup and drag-select:** desktop dims, crosshair drag
+      creates the dotted rectangle with a live size readout,
+      releasing leaves handles for adjustment, dragging elsewhere
+      starts a new selection, Esc at startup exits cleanly, and the
+      first-run prompt appears once (and not again after
+      don't-show-again).
+- [ ] **Restored region:** quit and relaunch; the previous region
+      is restored rather than forcing a fresh drag, and re-select
+      still works. Relaunching while running raises the toolbar and
+      rectangle instead of opening a second recorder.
+- [ ] **Rectangle handling:** move by the border, resize by corner
+      and edge handles, arrow-key nudge (1 px, Shift 10 px),
+      interior click-through into the app underneath, dotted border
+      readable on light and dark content, rectangle clamped to one
+      monitor.
+- [ ] **Floating toolbar:** drag it anywhere, position remembered
+      per monitor, tooltips on every control, preset dropdown
+      applies exact sizes (readout shows the applied size) with
+      large-file warnings in the menu, quality menu shows the Small
+      downscale warning, quick settings persist across a restart
+      and lock while recording, dark/light follows Windows.
+- [ ] **Capture modes:** Region as placed; Window hover highlight
+      and click snap (rectangle still adjustable, and stays put if
+      the window moves mid-recording); Full screen covers the
+      monitor with the large-file warning shown before Record.
+- [ ] **Delayed start:** 3 s and 5 s countdowns visible on the
+      rectangle and toolbar, recording starts after the delay, Esc
+      cancels the countdown without recording.
+- [ ] **Live seconds:** elapsed tag on the rectangle corner and
+      toolbar clock update every second throughout recording and
+      stay visible regardless of toolbar position/focus; border red
+      while recording; approximate size estimate is sane against the
+      final file size.
+- [ ] **Pause/resume timing:** pause for a known interval (say
+      10 seconds) mid-recording; the tag and clock freeze in amber,
+      and the GIF's duration and motion exclude the paused time
+      with no jump or freeze.
+- [ ] **Result card and gear sheet:** preview and facts line
+      correct; Copy, Open folder, Smaller, Record again (previous
+      region restored) and Delete all behave; Done/close keeps the
+      saved file. Gear sheet settings (save folder,
+      ask-before-saving, hotkeys, welcome toggle), help and copy
+      diagnostics work and close back to the toolbar.
+- [ ] **Unsaved-take guard:** with an unsaved take present, Record
+      (toolbar, hotkey and relaunch) is refused until Record again
+      or Delete; cancelling a save dialogue keeps the take and
+      unlocks the toolbar.
+- [ ] **File size unchanged:** a 1920×1080 recording of similar
+      content is about the same size as beta.2 at the same quality
+      and frame rate (encoder unchanged); text stays crisp at
+      Balanced.
+- [ ] **Multi-monitor / DPI:** rectangle drag and resize across
+      monitors with different scaling; no tearing; region stays
+      where you put it; toolbar and handles usable at high DPI.
+      (Recording itself is primary-monitor only in this beta.)
 - [ ] **HDR display:** record with HDR on; check colours in the GIF
       against the screen.
 - [ ] **Protected content:** record a region showing protected
@@ -262,43 +350,29 @@ version/build and display setup:
 - [ ] **Capture border:** is a yellow border shown while recording?
       Any consent prompt? Does the border appear inside the saved
       GIF?
-- [ ] **Screen-edge regions:** frame flush against each screen edge
-      and corner; toolbar reachable; GIF contains exactly the framed
-      region.
+- [ ] **Screen-edge regions:** rectangle flush against each screen
+      edge and corner; toolbar reachable; GIF contains exactly the
+      framed region.
 - [ ] **Recording CPU/RAM:** Task Manager figures while recording
-      roughly 800×450 at 10 fps, and with the CropLoop window open;
-      note your CPU model.
+      roughly 800×450 at 10 fps, idle with rectangle + toolbar
+      shown, and with the result card open; note your CPU model.
 - [ ] **Hotkey conflicts:** Ctrl+Alt+Shift+P/S while your usual apps
-      are running; any conflict message; custom hotkeys from
-      Settings.
-- [ ] **Clipboard:** Copy file, then paste into Explorer and into a
-      browser (e.g. a web upload/comment box); Copy path pasted as
-      text.
+      are running; any conflict message; custom hotkeys from the
+      gear sheet; R/P/S and Esc with the toolbar/rectangle focused.
+- [ ] **Clipboard:** Copy from the result card, then paste into
+      Explorer and into a browser (e.g. a web upload/comment box).
 - [ ] **Relaunch while recording:** launch CropLoop again
       mid-recording; you should get back to the recording's stop UI,
       not a second recorder.
 - [ ] **Long recording:** record for the full 2-minute safety limit;
       check the auto-stop, encode time, file size and playback
-      duration.
-- [ ] **Pause/resume timing:** pause for a known interval (say
-      10 seconds) mid-recording; the GIF's duration and motion
-      should exclude the paused time with no jump or freeze, and
-      the control-bar clock should pause too.
-- [ ] **Control bar:** record / pause / resume / stop / cancel
-      from the bar (and R/P/S/Esc in the window); elapsed clock
-      counts mm:ss while recording; resolution dropdown resizes
-      the frame (and shows Custom after a manual resize); warnings
-      appear for 1920×1080 / Sharp / high frame rate and for Small
-      downscaling; quick settings other than the resolution preset
-      persist across a restart, while the resolution preset applies
-      immediately, is not persisted, and a restart restores the
-      default 800×450.
+      duration. Also cancel encoding and check Retry/Discard.
 - [ ] **Display change mid-recording:** change resolution/scaling,
       or disconnect a display, while recording; the take should stop
       cleanly and save rather than crash or corrupt.
 - [ ] **Recovery:** kill CropLoop mid-recording (Task Manager → End
-      task), relaunch, and check the recovery offer produces a
-      usable GIF.
+      task), relaunch, and check the recovery offer in the gear
+      sheet produces a usable GIF.
 
 Thank you for testing — reports from real hardware are what turn
 this beta into a release.

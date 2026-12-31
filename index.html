@@ -8,26 +8,45 @@
   </head>
   <body>
     <!--
-      Single main window, media-player layout: a stage (recording
-      preview / settings / help / diagnostics / recovery views) above
-      a bottom control bar holding transport, the elapsed clock, all
-      quick settings and access to the other views. Welcome is a
-      simple dialog over the stage. The capture frame itself is
-      native-drawn and never a webview. The backend requests a view
-      via get_ui_state / ui-state-changed; navigation is local. Every
-      state renders real content or an error with a retry — there is
-      no bare "loading…" dead-end.
+      Beta.3 webview surfaces only: the result card (after Stop) and
+      the gear sheet (settings / help / diagnostics / recovery).
+      Capture itself — the selection rectangle and floating toolbar —
+      is native and never a webview, so there is no main window, no
+      capture view and no bottom control bar here. Welcome is a
+      minimal prompt kept only so a backend that still requests that
+      view cannot strand the user; the first-run prompt normally
+      lives above the native toolbar.
+
+      The backend requests a view via the ui-state snapshot
+      (get_ui_state / ui-state-changed, view + viewSeq); navigation
+      between gear-sheet sections is local and reported back with
+      report_view. Every state renders real content or an error with
+      a retry — there is no bare "loading…" dead-end.
     -->
     <div class="shell" id="shell">
       <header class="app-header">
-        <div class="app-title">
-          <h1>CropLoop</h1>
-          <p class="version">Version <span id="version">…</span></p>
-        </div>
-        <p class="header-hint">
-          Frame-first GIF recorder — position the frame, then record from
-          the frame toolbar or the control bar below.
+        <p class="app-title">
+          CropLoop
+          <span class="version">Version <span id="version">…</span></span>
         </p>
+        <button
+          type="button"
+          id="close-window"
+          class="icon-btn"
+          aria-label="Close"
+          aria-keyshortcuts="Escape"
+          title="Close (Esc)"
+        >
+          <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+            <path
+              d="M3.5 3.5l9 9m0-9l-9 9"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+            />
+          </svg>
+        </button>
       </header>
 
       <p id="global-status" class="status global-status" role="status" aria-live="polite"></p>
@@ -40,16 +59,38 @@
         </button>
       </section>
 
-      <div class="stage" id="stage">
-        <!-- Recording / result -->
-        <main id="view-result" class="view" hidden>
-          <div class="view-head">
-            <h2 id="result-heading" tabindex="-1">Recording</h2>
-            <p id="result-duration" class="duration-chip" hidden></p>
-          </div>
+      <!-- Gear-sheet section navigation: only within the sheet, never
+           competing with capture. Hidden on the result card and the
+           welcome prompt. -->
+      <nav id="sheet-nav" class="sheet-nav" aria-label="Settings sections" hidden>
+        <button type="button" class="nav-btn" data-view="settings">Settings</button>
+        <button type="button" class="nav-btn" data-view="help">Help</button>
+        <button type="button" class="nav-btn" data-view="diagnostics">Diagnostics</button>
+        <button type="button" class="nav-btn" data-view="recovery">
+          Recovery <span id="recovery-count" class="nav-badge" hidden></span>
+        </button>
+      </nav>
 
+      <div class="stage" id="stage">
+        <!-- Result card -->
+        <main id="view-result" class="view" hidden>
+          <h2 id="result-heading" tabindex="-1">Recording</h2>
+
+          <!-- Minimal recording notice: capture controls live on the
+               native toolbar, so this only reports state if the card
+               happens to be open while recording. -->
           <section id="result-recording" class="notice" hidden>
-            <p id="result-recording-text"></p>
+            <p class="recording-line">
+              <span id="phase-dot" class="phase-dot" aria-hidden="true"></span>
+              <span
+                id="elapsed"
+                class="elapsed"
+                role="timer"
+                aria-label="Elapsed recording time 0 minutes 0 seconds"
+                >00:00</span
+              >
+              <span id="result-recording-text"></span>
+            </p>
           </section>
 
           <div id="preview-wrap" class="preview-wrap" hidden>
@@ -68,9 +109,9 @@
             </div>
           </div>
 
-          <p id="result-meta" class="meta" hidden></p>
-          <p id="result-path" class="path" hidden></p>
+          <p id="result-facts" class="facts" hidden></p>
           <p id="size-badge" class="badge" hidden></p>
+          <p id="result-path" class="path" hidden></p>
 
           <section id="encode-section" hidden>
             <div
@@ -85,7 +126,7 @@
             </div>
             <div class="encode-row">
               <p id="progress-label" class="progress-label">Encoding…</p>
-              <button type="button" id="cancel-encode" class="btn">Cancel encode</button>
+              <button type="button" id="cancel-encode" class="btn">Cancel</button>
             </div>
             <p class="hint">
               Cancelling keeps the recording, so you can retry without
@@ -96,7 +137,7 @@
           <section id="cancelled-section" class="notice" hidden>
             <p>
               Encoding cancelled — the recording is kept. Retry when you are
-              ready, or delete it.
+              ready, or discard it.
             </p>
             <button type="button" id="retry-encode" class="btn btn-primary">
               Retry encode
@@ -111,34 +152,80 @@
           </section>
 
           <div class="actions result-actions">
-            <button type="button" id="reexport" class="btn btn-primary" hidden>
-              Re-export smaller
-            </button>
-            <button type="button" id="copy-file" class="btn" hidden>Copy file</button>
+            <button type="button" id="copy-file" class="btn" hidden>Copy</button>
             <button type="button" id="open-folder" class="btn" hidden>Open folder</button>
-            <button type="button" id="copy-path" class="btn" hidden>Copy path</button>
-            <button type="button" id="record-again" class="btn" hidden>Record again</button>
-            <button type="button" id="close-result" class="btn" hidden>Done</button>
-            <button type="button" id="delete-take" class="btn btn-danger" hidden>Delete</button>
+            <button type="button" id="reexport" class="btn" hidden>Smaller</button>
+            <button
+              type="button"
+              id="record-again"
+              class="btn"
+              aria-keyshortcuts="r"
+              title="Record again (R)"
+              hidden
+            >
+              Record again
+            </button>
+            <button type="button" id="delete-take" class="btn btn-danger-outline" hidden>
+              Delete
+            </button>
+            <button type="button" id="close-result" class="btn btn-primary" hidden>
+              Done
+            </button>
           </div>
           <p id="result-hint" class="hint" hidden>
             Done and Record again discard the temporary recording file, so
-            Re-export smaller is no longer possible afterwards. Simply closing
-            this window keeps the take available when you reopen it. The GIF
-            itself stays in the save folder either way.
+            Smaller is no longer possible afterwards. Simply closing this card
+            keeps the take available when you reopen it. The GIF itself stays
+            in the save folder either way.
           </p>
           <p id="result-status" class="status" role="status" aria-live="polite"></p>
         </main>
 
-        <!-- Settings (hotkeys / startup / guidance; quick settings live
-             in the control bar) -->
+        <!-- Gear sheet: rare settings only. Frame rate, quality,
+             resolution preset, cursor, mode and delay live on the
+             floating toolbar and are not repeated here. -->
         <main id="view-settings" class="view" hidden>
           <h2 tabindex="-1">Settings</h2>
           <p class="hint">
-            Frame rate, quality, resolution, cursor and saving options are
-            in the control bar below and save as soon as they change.
-            Changes apply from the next recording.
+            Frame rate, quality, size preset, cursor, capture mode and delay
+            are on the floating toolbar and apply from the next recording.
           </p>
+          <p id="settings-lock-note" class="notice" hidden>
+            Saving options and hotkeys are locked while a recording or encode
+            is in progress, so they cannot change underneath it.
+          </p>
+
+          <fieldset class="panel">
+            <legend>Saving</legend>
+            <div class="field">
+              <label for="save-dir">Save folder</label>
+              <input
+                type="text"
+                id="save-dir"
+                name="save-dir"
+                placeholder="Default (Pictures/CropLoop)"
+                autocomplete="off"
+                spellcheck="false"
+                aria-label="Save folder, empty for the default Pictures/CropLoop folder"
+              />
+              <p class="hint">
+                Leave empty for the default <code>Pictures/CropLoop</code>
+                folder. The folder is saved when you leave the field or press
+                Enter.
+              </p>
+            </div>
+            <div class="field field-check">
+              <label>
+                <input type="checkbox" id="ask-first" />
+                Ask before saving
+              </label>
+              <p class="hint">
+                Choose the GIF file after Stop instead of saving automatically
+                with a timestamped name. Cancelling that dialogue keeps the
+                recording for a retry.
+              </p>
+            </div>
+          </fieldset>
 
           <form id="settings-form" novalidate>
             <fieldset class="panel">
@@ -171,18 +258,16 @@
                 Format: modifiers plus one letter or digit, e.g.
                 <code>Ctrl+Alt+Shift+P</code>. Hotkeys are registered only
                 during a recording, so they never clash with other apps the
-                rest of the time. In this window, <kbd>R</kbd> records,
-                <kbd>P</kbd> pauses/resumes, <kbd>S</kbd> stops and
-                <kbd>Esc</kbd> cancels a recording.
+                rest of the time. With the toolbar or rectangle focused,
+                <kbd>R</kbd> records, <kbd>P</kbd> pauses/resumes,
+                <kbd>S</kbd> stops and <kbd>Esc</kbd> cancels or closes.
               </p>
+              <div class="form-actions">
+                <button type="submit" id="save-settings" class="btn btn-primary">
+                  Save hotkeys
+                </button>
+              </div>
             </fieldset>
-
-            <div class="form-actions">
-              <button type="submit" id="save-settings" class="btn btn-primary">
-                Save hotkeys
-              </button>
-              <p id="settings-status" class="status" role="status" aria-live="polite"></p>
-            </div>
           </form>
 
           <fieldset class="panel">
@@ -190,26 +275,17 @@
             <div class="field field-check">
               <label>
                 <input type="checkbox" id="show-welcome" />
-                Show the welcome dialog when CropLoop starts
+                Show the welcome prompt when CropLoop starts
               </label>
             </div>
             <p class="hint">
-              Otherwise CropLoop starts with just the frame — no window — and
-              this window opens when you stop a recording or ask for settings.
+              Otherwise CropLoop starts with just the selection rectangle and
+              floating toolbar — no window. This sheet opens from the gear on
+              the toolbar; the result card opens after Stop.
             </p>
           </fieldset>
 
-          <section class="panel prose">
-            <h3>Quality and file size</h3>
-            <p id="quality-desc" class="hint"></p>
-            <p>
-              File size grows with region area, frame rate, duration and how
-              much of the picture changes. The control bar warns before you
-              record when a combination is likely to produce a very large
-              GIF, and when Small will downscale the output. 800×450 at
-              10&nbsp;fps with Balanced is a good sharing starting point.
-            </p>
-          </section>
+          <p id="settings-status" class="status" role="status" aria-live="polite"></p>
         </main>
 
         <!-- Help -->
@@ -218,65 +294,66 @@
           <section class="panel prose">
             <h3>Recording</h3>
             <p>
-              Drag the frame over what you want to show, resize it with the
-              border, the size boxes or the resolution dropdown in the
-              control bar, then press <strong>Record</strong> on the frame
-              toolbar or in the control bar. Clicks pass through the middle
-              of the frame, so you can use the app underneath while
-              recording. The frame can move while recording; resizing is
-              locked until you stop. The control-bar clock shows the
-              recorded time (paused time excluded).
+              Drag on the dimmed desktop to select an area, adjust the dotted
+              rectangle with its handles, then press <strong>Record</strong>
+              on the floating toolbar. A previous region is restored on
+              launch; drag elsewhere, or use the toolbar re-select control,
+              for a new one. Clicks pass through the middle of the rectangle,
+              so you can use the app underneath while recording. The
+              rectangle can move while recording; resizing is locked until
+              you stop. The red border and the elapsed-seconds tag on the
+              rectangle corner — mirrored on the toolbar — show the recorded
+              time, with paused time excluded.
             </p>
             <ul>
               <li>
-                <strong>Pause / resume:</strong> control bar, frame toolbar,
-                <kbd>P</kbd> in this window, or the pause hotkey
+                <strong>Modes:</strong> Region (drag-select), Window (hover to
+                highlight, click to select; the rectangle then stays put if
+                the window moves) and Full screen (whole monitor — expect a
+                very large file, especially at 4K).
+              </li>
+              <li>
+                <strong>Delayed start:</strong> Off, 3&nbsp;s or 5&nbsp;s from
+                the toolbar, with a countdown on the rectangle and toolbar;
+                <kbd>Esc</kbd> cancels the countdown.
+              </li>
+              <li>
+                <strong>Pause / resume:</strong> toolbar, <kbd>P</kbd>, or the
+                pause hotkey
                 (<kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd>
                 by default) while recording.
               </li>
               <li>
-                <strong>Stop:</strong> control bar, frame toolbar,
-                <kbd>S</kbd> in this window, or the stop hotkey
+                <strong>Stop:</strong> toolbar, <kbd>S</kbd>, or the stop
+                hotkey
                 (<kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>
                 by default). Hotkeys are only registered during a recording
-                and can be changed in Settings.
+                and can be changed under Settings.
               </li>
               <li>
-                <strong>Cancel:</strong> control-bar or toolbar Cancel, or
-                <kbd>Esc</kbd> while recording — the take is discarded.
+                <strong>Cancel:</strong> <kbd>Esc</kbd> while recording
+                discards the take; <kbd>Esc</kbd> otherwise closes the
+                topmost surface. Arrow keys nudge the rectangle by 1&nbsp;px
+                (Shift: 10&nbsp;px) when it has focus.
               </li>
               <li>
-                <strong>Settings:</strong> the frame toolbar button, the
-                control bar, or relaunching CropLoop with
-                <code>--settings</code>, opens this window. Closing this
-                window just closes the window; close the frame to quit
-                CropLoop.
+                <strong>Quick settings:</strong> size preset (with file-size
+                warnings in the menu), frame rate, quality and cursor are on
+                the toolbar, save as soon as they change, apply from the next
+                recording, and lock while recording.
               </li>
             </ul>
 
-            <h3>Control bar</h3>
-            <p>
-              The bar at the bottom holds everything for the next
-              recording: transport (record / pause / stop / cancel), the
-              elapsed clock, frame rate, quality, resolution preset,
-              cursor, save folder and “ask before saving”, plus Settings,
-              Help, Diagnostics and Recovery. Quick settings save as soon
-              as they change and apply from the next recording; they are
-              locked while a recording or encode is in progress. Warnings
-              above the bar flag combinations likely to make a very large
-              GIF, and the downscaling Small quality applies.
-            </p>
-
             <h3>After Stop</h3>
             <p>
-              The GIF encodes (you can cancel; the recording is kept for a
-              retry), then the preview appears above the control bar with
-              its duration, size and Copy file / Open folder / Copy path /
-              Re-export smaller / Record again / Delete actions. Re-export
-              smaller steps the quality down without re-recording. By
-              default GIFs save to <code>Pictures/CropLoop</code> with a
-              timestamped name; change the folder in the control bar, or
-              tick “Ask before saving” to pick the file each time.
+              The GIF encodes — progress and Cancel are on the toolbar and
+              the result card, and cancelling keeps the recording for a
+              retry — then the result card shows the preview with Copy, Open
+              folder, Smaller, Record again, Delete and Done. Smaller steps
+              the quality down without re-recording. By default GIFs save to
+              <code>Pictures/CropLoop</code> with a timestamped name; change
+              the folder under Settings, or tick “Ask before saving” to pick
+              the file each time.
             </p>
 
             <h3>Keeping GIFs small</h3>
@@ -288,9 +365,9 @@
               tens of megabytes in size, which many apps and sites reject.
               For sharing, prefer the smallest region that shows the point,
               10&nbsp;fps, and Balanced quality; use Small (which downscales
-              the output and caps the frame rate) or Re-export smaller if
-              the result is still large. Sharp is for detail that must stay
-              crisp, at the cost of size.
+              the output and caps the frame rate) or Smaller on the result
+              card if the result is still large. Sharp is for detail that
+              must stay crisp, at the cost of size.
             </p>
 
             <h3>Privacy and temporary files</h3>
@@ -299,8 +376,8 @@
               use. Recordings never leave this machine unless you share the
               GIF yourself. While recording, frames go to a temporary
               recording file (spool) in the app cache folder. It is kept
-              while the take is shown here — so Re-export smaller and retry
-              work — and deleted when you choose Done, Record again or
+              while the take is shown on the result card — so Smaller and
+              retry work — and deleted when you choose Done, Record again or
               Delete. If CropLoop closes unexpectedly, leftover recordings
               are offered under Recovery on the next launch instead of being
               silently deleted.
@@ -313,9 +390,9 @@
               appear in the GIF. Removing it needs a Windows consent prompt
               and a packaged-app capability this beta does not have yet, so
               expect to see it. Recording uses the primary monitor in this
-              beta — keep the frame there. If a hotkey does nothing, another
-              app may already use that combination; the control bar and
-              toolbar buttons always work, and the conflict is noted under
+              beta — keep the rectangle there. If a hotkey does nothing,
+              another app may already use that combination; the toolbar
+              buttons always work, and the conflict is noted under
               Diagnostics.
             </p>
           </section>
@@ -352,7 +429,8 @@
           <p class="hint">
             Recordings that were not finished — for example because CropLoop
             closed unexpectedly. Recover one to encode it into a GIF, or
-            discard it. Nothing here is deleted without you choosing Discard.
+            discard it. Nothing here is deleted without you choosing Discard,
+            and cancelling a save dialogue keeps the offer.
           </p>
           <div id="recovery-empty" class="empty-state" hidden>
             <p>No recovered recordings. Unfinished takes will appear here.</p>
@@ -360,163 +438,35 @@
           <ul id="recovery-list" class="recovery-list"></ul>
           <p id="recovery-status" class="status" role="status" aria-live="polite"></p>
         </main>
-      </div>
 
-      <!-- Contextual warnings, directly above the control bar -->
-      <div id="bar-warnings" class="bar-warnings" role="note" aria-live="polite" hidden></div>
-
-      <!-- Bottom control bar: transport + clock + quick settings + views -->
-      <footer id="control-bar" class="control-bar" aria-label="Recording controls">
-        <div class="bar-row bar-transport">
-          <div class="transport" role="group" aria-label="Transport">
-            <button
-              type="button"
-              id="transport-record"
-              class="btn transport-btn transport-record"
-              aria-label="Record"
-              aria-keyshortcuts="r"
-              title="Record (R)"
-              disabled
-            >
-              <span class="record-dot" aria-hidden="true"></span>Record
-            </button>
-            <button
-              type="button"
-              id="transport-pause"
-              class="btn transport-btn"
-              aria-label="Pause recording"
-              aria-keyshortcuts="p"
-              title="Pause / resume (P)"
-              disabled
-            >
-              Pause
-            </button>
-            <button
-              type="button"
-              id="transport-stop"
-              class="btn transport-btn"
-              aria-label="Stop recording and encode the GIF"
-              aria-keyshortcuts="s"
-              title="Stop and encode (S)"
-              disabled
-            >
-              <span class="stop-square" aria-hidden="true"></span>Stop
-            </button>
-            <button
-              type="button"
-              id="transport-cancel"
-              class="btn transport-btn"
-              aria-label="Cancel recording and discard the take"
-              aria-keyshortcuts="Escape"
-              title="Cancel and discard (Esc)"
-              disabled
-            >
-              Cancel
-            </button>
-          </div>
-
-          <p class="clock" role="timer" aria-label="Elapsed recording time 0 minutes 0 seconds">
-            <span id="phase-dot" class="phase-dot" aria-hidden="true"></span>
-            <span id="elapsed" class="elapsed">00:00</span>
-            <span id="phase-label" class="phase-label">Ready</span>
-          </p>
-
-          <nav class="main-nav bar-nav" aria-label="CropLoop sections">
-            <button type="button" class="nav-btn" data-view="result">Recording</button>
-            <button type="button" class="nav-btn" data-view="settings">Settings</button>
-            <button type="button" class="nav-btn" data-view="help">Help</button>
-            <button type="button" class="nav-btn" data-view="diagnostics">Diagnostics</button>
-            <button type="button" class="nav-btn" data-view="recovery">
-              Recovery <span id="recovery-count" class="nav-badge" hidden></span>
-            </button>
-          </nav>
-        </div>
-
-        <div class="bar-row bar-settings">
-          <div class="bar-field">
-            <label for="fps">Frame rate</label>
-            <select id="fps" name="fps" aria-label="Frame rate">
-              <option value="5">5 fps</option>
-              <option value="10" selected>10 fps</option>
-              <option value="12">12 fps</option>
-              <option value="15">15 fps</option>
-              <option value="20">20 fps</option>
-            </select>
-          </div>
-
-          <div class="bar-field">
-            <label for="quality">Quality</label>
-            <select id="quality" name="quality" aria-label="Quality preset">
-              <option value="Small">Small</option>
-              <option value="Balanced" selected>Balanced</option>
-              <option value="Sharp">Sharp</option>
-            </select>
-          </div>
-
-          <div class="bar-field">
-            <label for="resolution">Resolution</label>
-            <select id="resolution" name="resolution" aria-label="Resolution preset">
-              <option value="640x360">640×360</option>
-              <option value="800x450" selected>800×450</option>
-              <option value="1280x720">1280×720</option>
-              <option value="1920x1080">1920×1080</option>
-              <option value="custom" id="resolution-custom" hidden>Custom</option>
-            </select>
-          </div>
-
-          <label class="bar-check" title="Include the mouse cursor in the GIF">
-            <input type="checkbox" id="cursor-enabled" checked />
-            Cursor
-          </label>
-
-          <label class="bar-check" title="Choose the GIF file after Stop instead of auto-saving">
-            <input type="checkbox" id="ask-first" />
-            Ask before saving
-          </label>
-
-          <div class="bar-field bar-field-folder">
-            <label for="save-dir">Save folder</label>
-            <input
-              type="text"
-              id="save-dir"
-              name="save-dir"
-              placeholder="Default (Pictures/CropLoop)"
-              autocomplete="off"
-              spellcheck="false"
-              aria-label="Save folder, empty for the default Pictures/CropLoop folder"
-            />
-          </div>
-        </div>
-
-        <p id="bar-status" class="status bar-status" role="status" aria-live="polite"></p>
-      </footer>
-
-      <!-- Welcome: a simple dialog only — no settings in it -->
-      <div id="view-welcome" class="welcome-overlay" hidden>
-        <section
-          class="welcome-dialog"
-          role="alertdialog"
-          aria-modal="true"
-          aria-labelledby="welcome-heading"
-          aria-describedby="welcome-text"
-        >
-          <h2 id="welcome-heading" tabindex="-1">Welcome to CropLoop</h2>
-          <p id="welcome-text">
-            Position the frame over what you want to show, press Record, then
-            Stop — CropLoop saves a GIF on this machine. Nothing is uploaded.
-            Smaller regions and lower frame rates make much smaller GIFs.
-          </p>
-          <label class="check-row">
-            <input type="checkbox" id="welcome-dont-show" checked />
-            Don’t show this again
-          </label>
-          <div class="actions">
-            <button type="button" id="welcome-start" class="btn btn-primary">
-              Get started
-            </button>
-          </div>
-          <p id="welcome-status" class="status" role="status" aria-live="polite"></p>
-        </section>
+        <!-- Welcome: minimal prompt only — no settings in it. The
+             first-run prompt normally sits above the native toolbar;
+             this remains so a requested "welcome" view still works. -->
+        <main id="view-welcome" class="view" hidden>
+          <section
+            class="welcome-card"
+            role="alertdialog"
+            aria-labelledby="welcome-heading"
+            aria-describedby="welcome-text"
+          >
+            <h2 id="welcome-heading" tabindex="-1">Welcome to CropLoop</h2>
+            <p id="welcome-text">
+              Drag to select an area, then press Record on the toolbar.
+              CropLoop saves a GIF on this machine — nothing is uploaded.
+              Smaller regions and lower frame rates make much smaller GIFs.
+            </p>
+            <label class="check-row">
+              <input type="checkbox" id="welcome-dont-show" checked />
+              Don’t show this again
+            </label>
+            <div class="actions">
+              <button type="button" id="welcome-start" class="btn btn-primary">
+                Get started
+              </button>
+            </div>
+            <p id="welcome-status" class="status" role="status" aria-live="polite"></p>
+          </section>
+        </main>
       </div>
     </div>
 
