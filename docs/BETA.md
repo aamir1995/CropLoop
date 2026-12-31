@@ -146,7 +146,7 @@ never overwritten by accident.
 | Ctrl+Alt+Shift+P | Pause / resume | While recording only |
 | Ctrl+Alt+Shift+S | Stop | While recording only |
 | R / P / S | Record / pause-resume / stop | Toolbar or rectangle focused |
-| Esc | Cancel selection or countdown; when idle, close the shell and quit CropLoop | Native toolbar / rectangle / selection overlay |
+| Esc | Close the custom-size entry if it is open; otherwise cancel selection or countdown; when idle, close the shell and quit CropLoop (but see the result-card note below) | Native toolbar / rectangle / selection overlay |
 | Esc | Close the gear sheet or result card only (see note below) | Webview surface focused |
 | Arrow keys | Nudge rectangle 1 px (Shift: 10 px) | Rectangle focused |
 
@@ -154,11 +154,19 @@ The pause/stop hotkeys are registered only while a recording is in
 progress and released when it stops, so they do not clash with your
 other apps the rest of the time. Both are configurable in the gear
 sheet. Esc behaves differently by surface: on the native toolbar,
-rectangle or selection overlay it cancels the selection or
-countdown, and when idle (toolbar or rectangle focused, with no
-selection or countdown running) it closes the shell and quits
-CropLoop, while in a webview surface (the
-gear sheet or result card) it only closes that surface. In
+rectangle or selection overlay it first closes the custom-size
+entry if that is open — even with the toolbar or rectangle
+focused and no selection or countdown running, Esc then closes
+the entry instead of quitting. Otherwise it cancels the
+selection or countdown, and when idle (toolbar or rectangle
+focused, with no selection or countdown running) it closes the
+shell and quits CropLoop — with one exception: if the result
+card is open and still retaining a take (for example after
+cancelling the save dialogue, which leaves the toolbar idle
+with the take on the result card), Esc closes the shell but
+CropLoop stays running until the result card is closed, and
+quits then. In a webview surface (the
+gear sheet or result card) Esc only closes that surface. In
 particular, Esc in the gear sheet while recording or paused closes
 the sheet and preserves the recording — it does not cancel or
 discard the take. If another app already owns one of them,
@@ -193,11 +201,17 @@ it only, preserving any recording in progress.
 Tick **"Ask before saving"** in the gear sheet if you would rather
 choose the file each time: after Stop, a standard Windows save
 dialogue picks the GIF path before encoding. Cancelling the
-dialogue keeps the recording and releases the toolbar — Retry to
-choose again, or Delete to discard it.
+dialogue keeps the recording on the result card and releases
+the toolbar back to idle — Retry to choose again, or Delete to
+discard it. While that result card is still open retaining the
+take, Esc or the toolbar's close button closes the shell
+(rectangle and toolbar) but CropLoop stays running until the
+result card is closed, and quits then.
 
 Closing the result card keeps the saved file; the toolbar's close
-button quits when idle. **Copy diagnostics** in the gear sheet
+button quits when idle, unless the result card is open retaining
+a take, in which case quitting waits until the card closes as
+above. **Copy diagnostics** in the gear sheet
 puts plain-text diagnostics (version, Windows build, capture
 backend/border status, settings, recent errors) on the clipboard
 for bug reports; review it before sharing.
@@ -319,7 +333,10 @@ version/build and display setup:
       interior click-through into the app underneath, dotted border
       readable on light and dark content, rectangle clamped to one
       monitor.
-- [ ] **Floating toolbar:** drag it anywhere, its last position
+- [ ] **Floating toolbar:** drag it around — the drag is clamped
+      to the work area of the monitor where the drag started, so
+      it stops at that work area's edge rather than crossing to
+      another monitor; its last position is
       remembered (a single position, not one per monitor),
       tooltips on every control, preset dropdown
       applies exact sizes (readout shows the applied size) with
@@ -358,10 +375,16 @@ version/build and display setup:
       content is about the same size as beta.2 at the same quality
       and frame rate (encoder unchanged); text stays crisp at
       Balanced.
-- [ ] **Multi-monitor / DPI:** rectangle drag and resize across
-      monitors with different scaling; no tearing; region stays
-      where you put it; toolbar and handles usable at high DPI.
-      (Recording itself is primary-monitor only in this beta.)
+- [ ] **Multi-monitor / DPI:** with monitors at different
+      scaling, drag and resize the rectangle towards a
+      neighbouring monitor and confirm it stops at the edge of
+      its own monitor and stays wholly on that monitor — it is
+      clamped there and cannot be dragged or resized across
+      onto the other monitor. No tearing; region stays where
+      you put it; and at the primary monitor's DPI scaling the
+      rectangle handles, size readout and toolbar stay usable
+      and correctly sized. (Recording itself is primary-monitor
+      only in this beta.)
 - [ ] **HDR display:** record with HDR on; check colours in the GIF
       against the screen.
 - [ ] **Protected content:** record a region showing protected

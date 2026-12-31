@@ -62,7 +62,10 @@ and is destroyed on close, preserving the idle-RAM budget.
   border, resize by handles, live size readout on the rectangle.
 - The interior is click-through at all times, including while
   recording, so the recorded app stays usable.
-- The rectangle is clamped to one monitor; per-monitor DPI
+- The rectangle is clamped to one monitor: dragging or
+  resizing it towards a neighbouring monitor stops at the edge
+  of its own monitor, and it stays wholly on that monitor
+  rather than crossing or spanning monitors. Per-monitor DPI
   behaviour is unchanged from earlier betas.
 - Presets and numeric size remain available from the toolbar
   preset dropdown for exact dimensions; applying one resizes the
@@ -113,7 +116,10 @@ control, and a drag handle at the left end. Idle layout:
   the next recording; they lock while recording.
 - The toolbar remembers its last position (a single position,
   not one per monitor) and avoids covering the rectangle's
-  handles where it can; it can be dragged anywhere and stays
+  handles where it can; it can be dragged around within the
+  work area of the monitor where the drag started — the drag
+  is clamped to that work area, so the toolbar stops at its
+  edge rather than crossing to another monitor — and stays
   always on top.
 
 ## Recording states
@@ -145,7 +151,12 @@ non-zero and the existing soft size warnings), and actions in one
 row: Copy, Open folder, Smaller (re-export), Record again,
 Delete. Done/close keeps the saved file. Record again returns to
 rectangle + toolbar with the previous region restored. Delete is
-explicit and immediate.
+explicit and immediate. If the shell is closed (Esc or the
+toolbar close button) while the card is open retaining a take —
+for example after cancelling the save dialogue, with the
+toolbar back to idle — the app stays running until the card is
+closed, and quits then; closing the shell alone does not quit
+while the card retains the take.
 
 ## Gear sheet
 
@@ -159,10 +170,18 @@ dialogue releases the controls and keeps the offer.
 ## Keyboard and accessibility
 
 - Native surfaces (toolbar, rectangle, selection overlay): R
-  record, P pause/resume, S stop, and Esc cancels the selection or
-  countdown; when idle (toolbar or rectangle focused, with no
-  selection or countdown running) Esc closes the shell and quits
-  CropLoop. Repeated keydown events are
+  record, P pause/resume, S stop, and Esc first closes the
+  custom-size entry if that is open — even with the toolbar or
+  rectangle focused and no selection or countdown running, Esc
+  then closes the entry instead of quitting. Otherwise Esc
+  cancels the selection or countdown; when idle (toolbar or
+  rectangle focused, with no selection or countdown running)
+  Esc closes the shell and quits CropLoop, unless the result
+  card is open and still retaining a take (for example after
+  cancelling the save dialogue, which leaves the toolbar idle
+  with the take on the result card): then Esc closes the shell
+  but the app stays running until the result card is closed,
+  and quits then. Repeated keydown events are
   ignored for transport keys. Arrow keys nudge the rectangle by
   1 px (Shift: 10 px) when it has focus; numeric size entry
   remains the precise path.

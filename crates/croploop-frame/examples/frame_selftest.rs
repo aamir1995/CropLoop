@@ -31,8 +31,9 @@ mod win {
 
     use croploop_core::Region;
     use croploop_frame::{
-        toolbar_layout, window_rect, FrameConfig, FrameIntent, FrameMetrics, FrameState,
-        FrameWindow, ToolbarControl, ToolbarDisplay, ToolbarSettings,
+        hit_zone, interior_inset, toolbar_layout, window_rect, FrameConfig, FrameIntent,
+        FrameMetrics, FrameState, FrameWindow, ToolbarControl, ToolbarDisplay, ToolbarSettings,
+        Zone,
     };
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -296,13 +297,27 @@ mod win {
 
             eprintln!("[frame_selftest] interior clicks");
             // 100 interior clicks: 50 normal, 50 fast-entry.
-            // Inset clears the handle hit targets and pills that
-            // overlap the interior edge.
+            // The inset is derived from the scaled handle/pill
+            // dimensions (at 192 DPI the 52 px handle hit target
+            // reaches 26 px into the interior, so a fixed inset
+            // would land on the frame), and every grid point is
+            // verified Interior before clicking.
+            let inset = interior_inset(metrics);
+            let mut interior_points = 0u32;
             let mut sent = 0u32;
             for row in 0..10 {
                 for col in 0..10 {
-                    let x = REGION.x + 20 + (REGION.width as i32 - 40) * col / 9;
-                    let y = REGION.y + 20 + (REGION.height as i32 - 40) * row / 9;
+                    let x = REGION.x + inset + (REGION.width as i32 - 2 * inset) * col / 9;
+                    let y = REGION.y + inset + (REGION.height as i32 - 2 * inset) * row / 9;
+                    if hit_zone(
+                        (x - window.x, y - window.y),
+                        window,
+                        metrics,
+                        FrameState::Idle,
+                    ) == Zone::Interior
+                    {
+                        interior_points += 1;
+                    }
                     click(x, y, sent >= 50);
                     sent += 1;
                 }
@@ -327,13 +342,14 @@ mod win {
             let toolbar_received = FRAME_CLICKS.load(Ordering::SeqCst) - before;
 
             let memory_mb = peak_working_set_mb();
-            let passed = interior_received == 100
+            let passed = interior_points == 100
+                && interior_received == 100
                 && border_received == 10
                 && toolbar_received == 10
                 && memory_mb <= 60.0
                 && cold_start_ms <= 1000;
             println!(
-                "{{\n  \"test\": \"m2-frame-selftest\",\n  \"platform\": \"windows\",\n  \"passed\": {passed},\n  \"interior_clicks_sent\": 100,\n  \"interior_clicks_received_by_target\": {interior_received},\n  \"border_clicks_received_by_frame\": {border_received},\n  \"toolbar_clicks_received_by_frame\": {toolbar_received},\n  \"hit_test_interior_is_target\": {hit_interior},\n  \"hit_test_border_is_frame\": {hit_border},\n  \"hit_test_toolbar_is_frame\": {hit_toolbar},\n  \"peak_working_set_mb\": {memory_mb:.2},\n  \"memory_budget_mb\": 60,\n  \"cold_start_ms\": {cold_start_ms},\n  \"cold_start_budget_ms\": 1000\n}}"
+                "{{\n  \"test\": \"m2-frame-selftest\",\n  \"platform\": \"windows\",\n  \"passed\": {passed},\n  \"interior_clicks_sent\": 100,\n  \"interior_points_clear_of_frame\": {interior_points},\n  \"interior_clicks_received_by_target\": {interior_received},\n  \"border_clicks_received_by_frame\": {border_received},\n  \"toolbar_clicks_received_by_frame\": {toolbar_received},\n  \"hit_test_interior_is_target\": {hit_interior},\n  \"hit_test_border_is_frame\": {hit_border},\n  \"hit_test_toolbar_is_frame\": {hit_toolbar},\n  \"peak_working_set_mb\": {memory_mb:.2},\n  \"memory_budget_mb\": 60,\n  \"cold_start_ms\": {cold_start_ms},\n  \"cold_start_budget_ms\": 1000\n}}"
             );
             eprintln!("[frame_selftest] done, passed={passed}");
             frame.close();

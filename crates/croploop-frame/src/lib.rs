@@ -40,7 +40,13 @@
 //!   here, then emits `Record`. The app must not delay again.
 //!   (A record started elsewhere, e.g. by hotkey, is not delayed
 //!   by this crate; `event.settings.delay_secs` is available if
-//!   the app wants to apply it there.)
+//!   the app wants to apply it there.) Cancelling the countdown
+//!   (toolbar Cancel or Esc) settles back to Idle locally and
+//!   emits nothing: the countdown is frame-local, so the app
+//!   never saw it start, and an emitted `Cancel` would invite a
+//!   delayed Idle answer that could kill a new countdown the
+//!   user started in the meantime. `Cancel` is only emitted for
+//!   a recording discard and for encoding.
 //! * **Stop / encoding Cancel are not optimistic**: Stop leaves
 //!   the toolbar in Recording/Paused until the app answers with
 //!   `set_toolbar_state(Encoding)` (or `Idle`), and Cancel during
@@ -219,9 +225,11 @@ pub enum FrameIntent {
     Pause,
     Resume,
     Stop,
-    /// Stop and discard the take; also cancels a countdown, and
-    /// cancels encoding (the app keeps the spool and offers
-    /// retry/discard). Interpret by phase.
+    /// Stop and discard the take, or cancel encoding (the app
+    /// keeps the spool and offers retry/discard). Interpret by
+    /// phase. Cancelling a delayed-start countdown does not
+    /// emit this: the countdown is frame-local and settles to
+    /// Idle here (see crate docs).
     Cancel,
     Close,
     /// Region moved/resized/preset/numeric entry/selection; the
@@ -252,8 +260,13 @@ pub enum FrameIntent {
     /// Drag-select / window pick cancelled with Esc; the previous
     /// region (and mode) has been restored.
     SelectionCancelled,
-    /// Toolbar dragged to a new position (top-left, physical px);
-    /// persist per monitor if desired.
+    /// Toolbar dragged to a new position: top-left of the main
+    /// row in physical px, excluding any temporary strip above
+    /// it (toast/welcome), so a persisted position restores the
+    /// row to the same place whether or not a strip is showing.
+    /// Same convention as [`FrameEvent::toolbar_position`] and
+    /// [`FrameConfig::toolbar_position`]; persist per monitor if
+    /// desired.
     ToolbarMoved {
         x: i32,
         y: i32,
@@ -267,7 +280,13 @@ pub struct FrameEvent {
     pub region: Region,
     pub state: FrameState,
     pub settings: ToolbarSettings,
-    /// Toolbar top-left in physical px at event time.
+    /// Toolbar main-row top-left in physical px at event time,
+    /// excluding any temporary strip above the row (toast /
+    /// welcome). This is the stable position to persist: the
+    /// window top moves up while a strip is showing, the row
+    /// does not. Same convention as
+    /// [`FrameIntent::ToolbarMoved`] and
+    /// [`FrameConfig::toolbar_position`].
     pub toolbar_position: (i32, i32),
 }
 
@@ -352,6 +371,69 @@ pub fn countdown_tick(remaining: u32) -> CountdownTick {
     match remaining.checked_sub(1) {
         Some(0) | None => CountdownTick::Start,
         Some(next) => CountdownTick::Remaining(next),
+    }
+}
+
+/// Delayed-start countdown state, owned by the frame. Pure
+/// logic so the invalidation rules are testable off Windows:
+/// a tick only counts while the frame is still in
+/// [`FrameState::Countdown`] with a live countdown. Cancelling,
+/// or the app settling the state elsewhere (e.g. `Encoding`
+/// pushed during the countdown), invalidates it, so a late
+/// timer tick can never start a take; and finishing disarms it,
+/// so `Record` is emitted exactly once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CountdownTimer {
+    remaining: Option<u32>,
+}
+
+impl CountdownTimer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Arm (or re-arm) the countdown for `secs` seconds.
+    pub fn start(&mut self, secs: u32) {
+        self.remaining = Some(secs);
+    }
+
+    /// Invalidate the countdown: user cancel, or the state was
+    /// settled elsewhere. Later ticks are stale.
+    pub fn cancel(&mut self) {
+        self.remaining = None;
+    }
+
+    /// Seconds left to display, or `None` when no countdown is
+    /// live.
+    pub fn remaining(&self) -> Option<u32> {
+        self.remaining
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.remaining.is_some()
+    }
+
+    /// One timer second elapsed in frame state `state`.
+    /// `Some(Remaining)` updates the display, `Some(Start)`
+    /// means emit `Record` now, and `None` is a stale tick
+    /// (cancelled, superseded, or already finished) that must
+    /// emit nothing.
+    pub fn tick(&mut self, state: FrameState) -> Option<CountdownTick> {
+        if state != FrameState::Countdown {
+            self.remaining = None;
+            return None;
+        }
+        let remaining = self.remaining?;
+        match countdown_tick(remaining) {
+            CountdownTick::Remaining(next) => {
+                self.remaining = Some(next);
+                Some(CountdownTick::Remaining(next))
+            }
+            CountdownTick::Start => {
+                self.remaining = None;
+                Some(CountdownTick::Start)
+            }
+        }
     }
 }
 
@@ -674,6 +756,26 @@ pub fn hit_zone(point: (i32, i32), window: Region, m: FrameMetrics, state: Frame
     Zone::Border
 }
 
+/// Smallest inset from the recorded region's edges (physical
+/// px) that is guaranteed to land in [`Zone::Interior`],
+/// clearing the handle hit targets and the tag/size-readout
+/// pills that overlap the interior edge, plus 1 px of margin
+/// for synthetic-click rounding. Derived from the scaled
+/// dimensions, so it grows with DPI: at 192 DPI the handle hit
+/// target is 52 px and reaches 26 px into the interior, where
+/// a fixed 20 px inset would still hit the frame.
+pub fn interior_inset(m: FrameMetrics) -> i32 {
+    // Handle hit targets are centred on the region corners/edge
+    // midpoints; an odd size reaches one px further on the
+    // interior side, hence the ceiling half.
+    let handle_reach = (m.handle_hit() + 1) / 2;
+    // Pills are scaled(24) tall, centred on an edge; the first
+    // interior row clear of the pill is just past its inner
+    // half.
+    let pill_reach = m.scaled(24.0) / 2 + 1;
+    handle_reach.max(pill_reach) + 1
+}
+
 /// Resize `region` by dragging `edge` by (`dx`, `dy`), honouring
 /// [`MIN_REGION`] (the opposite edge stays put). Caller checks
 /// [`FrameState::resize_locked`] first.
@@ -904,6 +1006,39 @@ pub fn toolbar_window_height(m: FrameMetrics, toast: bool, welcome: bool, custom
 /// Height of the strip above the main row (toast + welcome).
 pub fn toolbar_top_strip_height(m: FrameMetrics, toast: bool, welcome: bool) -> i32 {
     toolbar_window_height(m, toast, welcome, false) - m.toolbar
+}
+
+/// Stable toolbar position to persist: the main row's top-left,
+/// derived from the window top-left by excluding the temporary
+/// strip above the row. The window grows upward while a toast
+/// or welcome strip shows so the row stays put; persisting the
+/// window top instead would restore the row shifted up by the
+/// strip height once the strip is gone.
+pub fn toolbar_row_position(
+    window_position: (i32, i32),
+    m: FrameMetrics,
+    toast: bool,
+    welcome: bool,
+) -> (i32, i32) {
+    (
+        window_position.0,
+        window_position.1 + toolbar_top_strip_height(m, toast, welcome),
+    )
+}
+
+/// Inverse of [`toolbar_row_position`]: window top-left for a
+/// persisted row position, compensating for whatever strip is
+/// currently showing above the row.
+pub fn toolbar_window_position(
+    row_position: (i32, i32),
+    m: FrameMetrics,
+    toast: bool,
+    welcome: bool,
+) -> (i32, i32) {
+    (
+        row_position.0,
+        row_position.1 - toolbar_top_strip_height(m, toast, welcome),
+    )
 }
 
 /// Toolbar controls, left to right per state. Display-only
@@ -1194,8 +1329,12 @@ pub struct FrameConfig {
     pub restored_region: bool,
     /// Show the one-time welcome prompt above the toolbar.
     pub show_welcome: bool,
-    /// Remembered toolbar top-left (physical px), or `None` for
-    /// bottom-centre of the region's monitor.
+    /// Remembered toolbar main-row top-left (physical px,
+    /// excluding any strip above the row — see
+    /// [`FrameEvent::toolbar_position`]), or `None` for
+    /// bottom-centre of the region's monitor. Restore
+    /// compensates for the strip currently showing, so the row
+    /// lands where it was left.
     pub toolbar_position: Option<(i32, i32)>,
 }
 
@@ -1806,6 +1945,152 @@ mod tests {
         assert_eq!(toolbar_window_height(m, false, false, false), m.toolbar);
         assert!(toolbar_window_height(m, true, true, true) > m.toolbar);
         assert_eq!(toolbar_top_strip_height(m, true, false), m.scaled(38.0));
+    }
+
+    #[test]
+    fn countdown_uninterrupted_starts_exactly_once() {
+        let mut timer = CountdownTimer::new();
+        assert!(!timer.is_active());
+        timer.start(3);
+        assert_eq!(timer.remaining(), Some(3));
+        assert_eq!(
+            timer.tick(FrameState::Countdown),
+            Some(CountdownTick::Remaining(2))
+        );
+        assert_eq!(
+            timer.tick(FrameState::Countdown),
+            Some(CountdownTick::Remaining(1))
+        );
+        assert_eq!(
+            timer.tick(FrameState::Countdown),
+            Some(CountdownTick::Start)
+        );
+        assert!(!timer.is_active());
+        // A duplicate/late tick after Start must not emit Record
+        // a second time, whatever state the frame has moved to.
+        assert_eq!(timer.tick(FrameState::Countdown), None);
+        assert_eq!(timer.tick(FrameState::Recording), None);
+    }
+
+    #[test]
+    fn countdown_cancel_invalidates_late_tick() {
+        let mut timer = CountdownTimer::new();
+        timer.start(1);
+        timer.cancel();
+        assert_eq!(timer.remaining(), None);
+        // Late timer tick after cancel: no Record, in the
+        // settled Idle state or if it somehow still reads
+        // Countdown.
+        assert_eq!(timer.tick(FrameState::Idle), None);
+        assert_eq!(timer.tick(FrameState::Countdown), None);
+        // A new countdown started straight after the cancel is
+        // unaffected and still starts.
+        timer.start(1);
+        assert_eq!(
+            timer.tick(FrameState::Countdown),
+            Some(CountdownTick::Start)
+        );
+    }
+
+    #[test]
+    fn countdown_superseded_by_encoding_invalidates_late_tick() {
+        // Encoding pushed during the countdown (apply_state
+        // cancels the timer on every transition out of
+        // Countdown): the late tick must not start a take.
+        let mut timer = CountdownTimer::new();
+        timer.start(1);
+        timer.cancel();
+        assert_eq!(timer.tick(FrameState::Encoding), None);
+        assert_eq!(timer.tick(FrameState::Countdown), None);
+        // Even without the explicit cancel, a tick arriving in
+        // any non-Countdown state is stale and disarms.
+        let mut timer = CountdownTimer::new();
+        timer.start(1);
+        assert_eq!(timer.tick(FrameState::Encoding), None);
+        assert!(!timer.is_active());
+        assert_eq!(timer.tick(FrameState::Countdown), None);
+    }
+
+    #[test]
+    fn toolbar_row_position_excludes_temporary_strips() {
+        let m = FrameMetrics::default();
+        let row = (300, 900);
+        // No strip: row and window tops coincide.
+        assert_eq!(toolbar_window_position(row, m, false, false), row);
+        assert_eq!(toolbar_row_position(row, m, false, false), row);
+        // Toast visible at quit: the window top sits a toast
+        // strip above the row, but the persisted row position
+        // is unchanged, and restoring with no strip puts the
+        // window (and row) back at the row position — no shift
+        // up by the strip height.
+        let toast_window = toolbar_window_position(row, m, true, false);
+        assert_eq!(toast_window.1, row.1 - m.scaled(38.0));
+        assert_eq!(toolbar_row_position(toast_window, m, true, false), row);
+        assert_eq!(toolbar_window_position(row, m, false, false), row);
+        // Restore compensates for the strip currently showing
+        // (welcome at launch), and every combination round-trips.
+        for toast in [false, true] {
+            for welcome in [false, true] {
+                let window = toolbar_window_position(row, m, toast, welcome);
+                assert_eq!(toolbar_row_position(window, m, toast, welcome), row);
+            }
+        }
+        let welcome_window = toolbar_window_position(row, m, false, true);
+        assert_eq!(welcome_window.1, row.1 - m.scaled(66.0));
+        // Scales with DPI.
+        let m192 = FrameMetrics::for_dpi(192);
+        assert_eq!(
+            toolbar_row_position(
+                toolbar_window_position(row, m192, true, true),
+                m192,
+                true,
+                true
+            ),
+            row
+        );
+    }
+
+    #[test]
+    fn interior_inset_clears_frame_at_high_dpi() {
+        // The self-test geometry: 484x384 region, 10x10 grid.
+        // Every grid point must be Interior at any DPI,
+        // including 192 where the 52 px handle hit target
+        // reaches 26 px into the region (a fixed 20 px inset
+        // lands on the frame there).
+        let region = Region::new(214, 214, 484, 384);
+        for dpi in [96, 120, 144, 192] {
+            let m = FrameMetrics::for_dpi(dpi);
+            let window = window_rect(region, m);
+            let inset = interior_inset(m);
+            let mut interior = 0;
+            for row in 0..10 {
+                for col in 0..10 {
+                    let point = (
+                        m.border + inset + (region.width as i32 - 2 * inset) * col / 9,
+                        m.border + inset + (region.height as i32 - 2 * inset) * row / 9,
+                    );
+                    if hit_zone(point, window, m, FrameState::Idle) == Zone::Interior {
+                        interior += 1;
+                    }
+                }
+            }
+            assert_eq!(interior, 100, "dpi {dpi} inset {inset}");
+        }
+        let m192 = FrameMetrics::for_dpi(192);
+        assert_eq!(m192.handle_hit(), 52);
+        assert!(interior_inset(m192) > 26);
+        // The old fixed 20 px inset hits the corner handle at
+        // 192 DPI.
+        let window = window_rect(region, m192);
+        assert_ne!(
+            hit_zone(
+                (m192.border + 20, m192.border + 20),
+                window,
+                m192,
+                FrameState::Idle
+            ),
+            Zone::Interior
+        );
     }
 
     #[cfg(not(windows))]

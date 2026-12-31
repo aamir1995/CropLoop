@@ -56,16 +56,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::{
-    apply_preset, clamp_region, clamp_toolbar_position, countdown_tick, default_toolbar_position,
-    delay_menu_label, drag_region, elapsed_tag_rect, finalise_drag_region, format_elapsed,
-    format_size_readout, fullscreen_warning, handle_hit_rects, handle_rects, hit_zone,
-    intersect_region, normalise_delay, nudge_region, pick_window_candidate, preset_menu_label,
-    quality_menu_label, resize_region_clamped, size_readout_rect, toolbar_layout,
-    toolbar_top_strip_height, toolbar_window_height, transition, window_pick_region, window_rect,
-    CaptureMode, CountdownTick, Edge, FrameCallback, FrameConfig, FrameError, FrameEvent,
-    FrameIntent, FrameMetrics, FrameState, QualityChoice, ToolbarControl, ToolbarDisplay,
-    ToolbarSettings, ToolbarState, Zone, DELAY_OPTIONS, FPS_OPTIONS, MIN_REGION, PRESETS,
-    WM_APP_SHOW,
+    apply_preset, clamp_region, clamp_toolbar_position, default_toolbar_position, delay_menu_label,
+    drag_region, elapsed_tag_rect, finalise_drag_region, format_elapsed, format_size_readout,
+    fullscreen_warning, handle_hit_rects, handle_rects, hit_zone, intersect_region,
+    normalise_delay, nudge_region, pick_window_candidate, preset_menu_label, quality_menu_label,
+    resize_region_clamped, size_readout_rect, toolbar_layout, toolbar_row_position,
+    toolbar_top_strip_height, toolbar_window_height, toolbar_window_position, transition,
+    window_pick_region, window_rect, CaptureMode, CountdownTick, CountdownTimer, Edge,
+    FrameCallback, FrameConfig, FrameError, FrameEvent, FrameIntent, FrameMetrics, FrameState,
+    QualityChoice, ToolbarControl, ToolbarDisplay, ToolbarSettings, ToolbarState, Zone,
+    DELAY_OPTIONS, FPS_OPTIONS, MIN_REGION, PRESETS, WM_APP_SHOW,
 };
 
 const WM_APP_APPLY_SIZE: u32 = WM_APP + 1;
@@ -326,6 +326,9 @@ struct Inner {
     state: FrameState,
     settings: ToolbarSettings,
     display: ToolbarDisplay,
+    /// Delayed-start countdown; `display.countdown_secs`
+    /// mirrors its remaining seconds for painting.
+    countdown: CountdownTimer,
     metrics: FrameMetrics,
     toolbar_metrics: FrameMetrics,
     callback: FrameCallback,
@@ -343,8 +346,12 @@ struct Inner {
     hover: Option<ToolbarControl>,
     pressed: Option<ToolbarControl>,
     selection_drag: Option<Drag>,
+    /// Toolbar drag: cursor at grab, main-row position at grab.
     toolbar_drag: Option<(POINT, (i32, i32))>,
     overlay: Option<Overlay>,
+    /// Toolbar *window* top-left, including any strip above the
+    /// row. Events/persistence use the row position instead
+    /// ([`Inner::row_position`]).
     toolbar_pos: (i32, i32),
     has_region: bool,
     selection_visible: bool,
@@ -366,13 +373,26 @@ struct Inner {
 }
 
 impl Inner {
+    /// Stable main-row top-left to report/persist: window
+    /// position excluding the temporary strip above the row, so
+    /// quitting while a toast is showing does not shift the row
+    /// up on the next launch.
+    fn row_position(&self) -> (i32, i32) {
+        toolbar_row_position(
+            self.toolbar_pos,
+            self.toolbar_metrics,
+            self.toast.is_some(),
+            self.welcome,
+        )
+    }
+
     fn emit(&mut self, intent: FrameIntent) {
         let event = FrameEvent {
             intent,
             region: self.region,
             state: self.state,
             settings: self.settings,
-            toolbar_position: self.toolbar_pos,
+            toolbar_position: self.row_position(),
         };
         (self.callback)(event);
     }
@@ -1444,9 +1464,11 @@ fn update_window_hover(inner: &mut Inner, point: (i32, i32)) {
 fn apply_state(inner: &mut Inner, state: FrameState) {
     inner.state = state;
     if state != FrameState::Countdown {
-        // No stale countdown: kill the timer on every transition
-        // out of (or past) Countdown, not just into Idle, so it
-        // cannot fire later and start a take unasked.
+        // No stale countdown: invalidate and kill the timer on
+        // every transition out of (or past) Countdown, not just
+        // into Idle, so a late tick cannot start a take unasked
+        // (e.g. Encoding pushed during the countdown).
+        inner.countdown.cancel();
         inner.display.countdown_secs = None;
         unsafe {
             let _ = KillTimer(inner.hwnd_toolbar, TIMER_COUNTDOWN);
@@ -1508,7 +1530,8 @@ fn start_record(inner: &mut Inner) {
     let delay = normalise_delay(inner.settings.delay_secs);
     if delay > 0 {
         inner.state = FrameState::Countdown;
-        inner.display.countdown_secs = Some(delay);
+        inner.countdown.start(delay);
+        inner.display.countdown_secs = inner.countdown.remaining();
         unsafe {
             SetTimer(inner.hwnd_toolbar, TIMER_COUNTDOWN, 1000, None);
         }
@@ -1520,32 +1543,31 @@ fn start_record(inner: &mut Inner) {
 }
 
 fn cancel_countdown(inner: &mut Inner) {
+    if inner.state != FrameState::Countdown {
+        return;
+    }
     unsafe {
         let _ = KillTimer(inner.hwnd_toolbar, TIMER_COUNTDOWN);
     }
+    inner.countdown.cancel();
     inner.display.countdown_secs = None;
-    inner.intent(FrameIntent::Cancel);
+    // Settle Idle locally and emit nothing. The countdown is
+    // frame-local (its start emitted nothing either), so the
+    // app has nothing to undo; emitting Cancel would invite a
+    // delayed Idle answer from the app that could arrive after
+    // the user started a new countdown and kill it.
+    inner.state = FrameState::Idle;
     sync_all(inner);
 }
 
 fn countdown_elapsed(inner: &mut Inner) {
-    if inner.state != FrameState::Countdown {
-        // Stale timer tick after the state moved on: disarm and
-        // never start a take from it.
-        unsafe {
-            let _ = KillTimer(inner.hwnd_toolbar, TIMER_COUNTDOWN);
-        }
-        inner.display.countdown_secs = None;
-        return;
-    }
-    let remaining = inner.display.countdown_secs.unwrap_or(0);
-    match countdown_tick(remaining) {
-        CountdownTick::Remaining(next) => {
+    match inner.countdown.tick(inner.state) {
+        Some(CountdownTick::Remaining(next)) => {
             inner.display.countdown_secs = Some(next);
             sync_toolbar(inner);
             repaint(inner);
         }
-        CountdownTick::Start => {
+        Some(CountdownTick::Start) => {
             unsafe {
                 let _ = KillTimer(inner.hwnd_toolbar, TIMER_COUNTDOWN);
             }
@@ -1553,6 +1575,15 @@ fn countdown_elapsed(inner: &mut Inner) {
             inner.state = FrameState::Idle;
             inner.intent(FrameIntent::Record);
             sync_all(inner);
+        }
+        None => {
+            // Stale timer tick after the countdown was cancelled
+            // or the state moved on: disarm and never start a
+            // take from it.
+            unsafe {
+                let _ = KillTimer(inner.hwnd_toolbar, TIMER_COUNTDOWN);
+            }
+            inner.display.countdown_secs = None;
         }
     }
 }
@@ -2880,7 +2911,7 @@ extern "system" fn toolbar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
                         inner.emit(FrameIntent::FrameClicked);
                         let mut cursor = POINT::default();
                         let _ = GetCursorPos(&mut cursor);
-                        inner.toolbar_drag = Some((cursor, inner.toolbar_pos));
+                        inner.toolbar_drag = Some((cursor, inner.row_position()));
                         SetCapture(hwnd);
                     }
                     Some(control) if control.is_clickable() => {
@@ -2894,30 +2925,37 @@ extern "system" fn toolbar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
                         // Display-only area: drag the toolbar.
                         let mut cursor = POINT::default();
                         let _ = GetCursorPos(&mut cursor);
-                        inner.toolbar_drag = Some((cursor, inner.toolbar_pos));
+                        inner.toolbar_drag = Some((cursor, inner.row_position()));
                         SetCapture(hwnd);
                     }
                 }
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
-                if let Some((start_cursor, start_pos)) = inner.toolbar_drag {
+                if let Some((start_cursor, start_row)) = inner.toolbar_drag {
                     let mut cursor = POINT::default();
                     let _ = GetCursorPos(&mut cursor);
+                    // Drag in row coordinates, converting to the
+                    // window top for the strip currently showing,
+                    // so a strip appearing/expiring mid-drag does
+                    // not make the row jump.
+                    let row = (
+                        start_row.0 + cursor.x - start_cursor.x,
+                        start_row.1 + cursor.y - start_cursor.y,
+                    );
+                    let window = toolbar_window_position(
+                        row,
+                        inner.toolbar_metrics,
+                        inner.toast.is_some(),
+                        inner.welcome,
+                    );
                     let size = inner.toolbar_size();
                     let centre = POINT {
-                        x: start_pos.0 + size.0 / 2,
-                        y: start_pos.1 + size.1 / 2,
+                        x: window.0 + size.0 / 2,
+                        y: window.1 + size.1 / 2,
                     };
                     let work = monitor_areas_at(centre).1;
-                    inner.toolbar_pos = clamp_toolbar_position(
-                        (
-                            start_pos.0 + cursor.x - start_cursor.x,
-                            start_pos.1 + cursor.y - start_cursor.y,
-                        ),
-                        size,
-                        work,
-                    );
+                    inner.toolbar_pos = clamp_toolbar_position(window, size, work);
                     sync_toolbar(inner);
                 } else {
                     let point = point_from_lparam(l);
@@ -2942,10 +2980,12 @@ extern "system" fn toolbar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                if let Some((_, start_pos)) = inner.toolbar_drag.take() {
+                if let Some((_, start_row)) = inner.toolbar_drag.take() {
                     let _ = ReleaseCapture();
-                    if inner.toolbar_pos != start_pos {
-                        let (x, y) = inner.toolbar_pos;
+                    // Report the row position, excluding any
+                    // strip above it, for persistence.
+                    let (x, y) = inner.row_position();
+                    if (x, y) != start_row {
                         inner.emit(FrameIntent::ToolbarMoved { x, y });
                     }
                 }
@@ -3274,6 +3314,7 @@ impl FrameWindow {
                 state: config.state,
                 settings: config.settings.normalised(),
                 display: ToolbarDisplay::default(),
+                countdown: CountdownTimer::new(),
                 metrics: FrameMetrics::default(),
                 toolbar_metrics: FrameMetrics::default(),
                 callback,
@@ -3293,6 +3334,9 @@ impl FrameWindow {
                 selection_drag: None,
                 toolbar_drag: None,
                 overlay: None,
+                // Remembered row position for now; converted to
+                // the window top below once toolbar metrics (and
+                // thus the current strip height) are known.
                 toolbar_pos: config.toolbar_position.unwrap_or((0, 0)),
                 has_region: config.restored_region,
                 selection_visible: true,
@@ -3465,6 +3509,17 @@ impl FrameWindow {
                             clamp_toolbar_position((centred_x, below), size, work);
                     }
                 }
+            } else if let Some(row) = config.toolbar_position {
+                // Persisted position is the main row, excluding
+                // strips: compensate for the strip showing now
+                // (welcome at launch; no toast yet) so the row
+                // lands where it was left.
+                inner_ref.toolbar_pos = toolbar_window_position(
+                    row,
+                    inner_ref.toolbar_metrics,
+                    inner_ref.toast.is_some(),
+                    inner_ref.welcome,
+                );
             }
             sync_all(inner_ref);
             Ok(Self {
