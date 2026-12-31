@@ -8,9 +8,12 @@ watermark, no upload, no video formats — GIF only, done well.
 CropLoop is a free and open-source (AGPL-3.0-or-later) tool for everyone: developers and technical writers making GIFs
 for READMEs, documentation and bug reports, and anyone who wants
 to show, not tell — a quick how-to for a colleague, a bug clip for
-support, a moment worth sharing.
+support, a moment worth sharing. AI agents are first-class users
+too: agent mode (CLI/MCP, on the user's machine or headless) is
+planned on the same recording core, with consent and audit
+controls — see Platform support below.
 
-> **Status: first Windows beta, 0.2.0-beta.1.** Windows only for now
+> **Status: first Windows beta, 0.2.0-beta.2.** Windows only for now
 > (Windows 10 version 2004+ / 11); macOS and Linux are later stages,
 > and agent mode (CLI/MCP, headless) is planned after this beta.
 > Spikes 1–4 are done (see
@@ -21,7 +24,7 @@ support, a moment worth sharing.
 ## Download
 
 The beta installer will be published on the project's **GitHub
-Releases** page — check there for `0.2.0-beta.1`, and download only
+Releases** page — check there for `0.2.0-beta.2`, and download only
 from that page. The beta installer is **unsigned**, so Windows
 SmartScreen will warn on first run; verify the download against the
 release's `SHA256SUMS` file first. Install instructions, the
@@ -43,9 +46,12 @@ are in [docs/BETA.md](docs/BETA.md). Changes are listed in
   content; the encoder choice is automatic.
 - Cursor shown or hidden. (Click highlights are planned where the OS
   legitimately allows passive click detection; not in this beta.)
-- Auto-save to `Pictures/CropLoop/` by default, one main window
-  (welcome, recording preview with size warnings, settings, help,
-  diagnostics, recovery), and re-export smaller without
+- Auto-save to `Pictures/CropLoop/` by default, and one main window
+  in a media-player layout: preview above a bottom control bar with
+  record/pause/stop/cancel, an elapsed clock, frame rate, quality,
+  resolution preset (with large-file and downscale warnings), cursor
+  and save options, plus settings, help, diagnostics and recovery.
+  Welcome is a simple first-run dialog. Re-export smaller without
   re-recording, from a capped local spool with crash recovery.
 - Local-only: no telemetry, no account, no network use.
 
@@ -53,10 +59,11 @@ are in [docs/BETA.md](docs/BETA.md). Changes are listed in
 
 | Platform | Minimum | Status |
 | --- | --- | --- |
-| Windows | 10 version 2004 / 11 | **Beta 0.2.0-beta.1** — Windows Graphics Capture, primary monitor |
+| Windows | 10 version 2004 / 11 | **Beta 0.2.0-beta.2** — Windows Graphics Capture, primary monitor |
 | macOS | 13+ (Apple Silicon) | Planned — ScreenCaptureKit; Screen Recording permission required |
 | Linux Wayland | GNOME / KDE | Planned — xdg-desktop-portal + PipeWire; global shortcuts need GNOME 48+ / portal 1.20+, with fallbacks on older desktops |
 | Linux X11 | Cinnamon-class desktops | Planned — floating frame, after Wayland |
+| AI agents (CLI/MCP) | Same OS support as above | Planned next stage — CLI + MCP server over the shared core, headless or on the user's machine, with consent, recording indicator and audit log |
 
 Delivery is staged: Windows beta → agent mode (CLI/MCP, headless,
 for AI agents recording on the user's machine or headless, sharing

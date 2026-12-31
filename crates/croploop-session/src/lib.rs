@@ -617,6 +617,14 @@ impl<B: CaptureBackend> RecordSession<B> {
         &self.config
     }
 
+    /// Recorded time so far, excluding paused intervals. Only
+    /// meaningful while recording/paused: after Stop the wall
+    /// clock keeps running, so callers freeze the value they
+    /// display (the finished take carries its own duration).
+    pub fn elapsed(&self) -> Duration {
+        self.wall_presentation()
+    }
+
     fn emit(&mut self, event: SessionEvent) {
         (self.events)(event);
     }

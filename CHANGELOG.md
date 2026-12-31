@@ -5,6 +5,36 @@ All notable changes to CropLoop are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0-beta.2] - Unreleased
+
+Redesign round from first tester feedback. Windows only, as beta.1.
+
+### Changed
+
+- Media-player-style main window: a bottom control bar holds
+  Record/Pause/Stop/Cancel, elapsed-time indicator, frame rate,
+  quality, resolution preset dropdown, cursor and save options,
+  with Settings/Help/Diagnostics one click away. The welcome
+  message is now a simple prompt with a don't-show-again option,
+  no settings in it. See [docs/UI_REDESIGN.md](docs/UI_REDESIGN.md).
+- Resolution presets are a dropdown (640×360 to 1920×1080 plus
+  custom) with contextual warnings: large-file risk for big
+  regions at high frame rates, and a degraded-quality warning
+  when Small downscales the output.
+- Encoder, second size pass: content-adaptive settings for
+  busy/video-like clips (perceptual change threshold, smaller
+  palette with refined colours, lower frame-rate caps) and a
+  genuinely small Small preset (half size, 1080p → 540p).
+  Benchmarks: motion-heavy 1080p roughly halved again at
+  Balanced, Small down ~60%, UI text quality held. See
+  [docs/ENCODER.md](docs/ENCODER.md).
+
+### Added
+
+- Elapsed seconds indicator while recording (paused time
+  excluded) and duration on the result view.
+- In-window keyboard shortcuts for transport controls.
+
 ## [0.2.0-beta.1] - 2026-12-30
 
 First public beta. Windows only; macOS, Linux and agent mode

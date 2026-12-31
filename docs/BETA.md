@@ -5,7 +5,7 @@ place the frame over what you want to show, press record, get a
 small, sharp GIF. No account, no watermark, no upload, and no video
 formats — GIF only, done well.
 
-This guide covers the first public beta, **0.2.0-beta.1**, which is
+This guide covers the first public beta, **0.2.0-beta.2**, which is
 **Windows only**. macOS and Linux builds are planned for later
 stages (see the staged delivery in [PLAN.md](PLAN.md)); agent mode
 (a CLI/MCP front-end for AI agents, sharing the same recording core)
@@ -27,7 +27,7 @@ the things we most need verified on real machines.
 ## Installing
 
 1. Go to the project's **GitHub Releases** page and find the
-   `0.2.0-beta.1` release. (If you are reading this before that
+   `0.2.0-beta.2` release. (If you are reading this before that
    release is published, the installer will appear there once it is;
    check the Releases page rather than downloading CropLoop from
    anywhere else.)
@@ -71,27 +71,35 @@ checksum you have not verified.
 
 ## Your first recording
 
-1. Launch CropLoop. A transparent frame with a toolbar above it
-   appears. The inside of the frame is click-through: you can use
-   the app underneath normally.
+1. Launch CropLoop. On first run a short welcome dialog appears
+   (tick "Don't show this again" to skip it next time). A
+   transparent frame with a toolbar above it appears. The inside
+   of the frame is click-through: you can use the app underneath
+   normally.
 2. Position the frame: drag its border to move it, drag the border
    edges/corners to resize, use a size preset (800×450, 1280×720,
    640×360), or type a width × height in the toolbar and press
    Enter. The size readout shows the region that will be recorded.
    Keep the frame on your **primary monitor** in this beta.
-3. Press **Record** in the toolbar. The border turns red while
-   recording (amber while paused, blue when idle). You can keep
+3. Press **Record** in the frame toolbar, or in the control bar at
+   the bottom of the CropLoop window. The border turns red while
+   recording (amber while paused, blue when idle), and the control
+   bar clock shows the recorded time as mm:ss. You can keep
    working in the app underneath, and you can move the frame while
    recording — resizing is locked until you stop, and the toolbar
    says so.
-4. **Pause / resume** from the toolbar, or with
-   **Ctrl+Alt+Shift+P**. Paused time is excluded from the GIF.
-5. **Stop** from the toolbar, or with **Ctrl+Alt+Shift+S**.
-   Pressing **Esc** cancels and discards the take instead.
+4. **Pause / resume** from the control bar or toolbar, or with
+   **Ctrl+Alt+Shift+P**. Paused time is excluded from the GIF and
+   from the clock.
+5. **Stop** from the control bar or toolbar, or with
+   **Ctrl+Alt+Shift+S**. **Cancel** in the control bar (or
+   **Esc**) discards the take instead. In the CropLoop window,
+   **R** / **P** / **S** / **Esc** also record / pause / stop /
+   cancel.
 6. CropLoop encodes the GIF (with a progress bar you can cancel;
-   cancelling keeps the recording so you can retry) and opens the
-   CropLoop window on the Recording view: preview, file size,
-   dimensions, duration and dropped-frame count. From there you can
+   cancelling keeps the recording so you can retry) and shows the
+   preview above the control bar: duration, file size, dimensions
+   and dropped-frame count. From there you can
    **Re-export smaller**
    (steps the quality down, or halves the frame rate if already at
    the smallest setting, without re-recording), **Copy file**,
@@ -121,25 +129,35 @@ or pick different hotkeys in Settings.
 ### Where GIFs are saved
 
 By default, recordings auto-save to **`Pictures/CropLoop/`** with
-timestamped names like `CropLoop_20261230_171300.gif`. You can
-change the save folder, frame rate (5/10/12/15/20 fps, default 10),
-quality preset (Small / Balanced / Sharp), cursor visibility and
-hotkeys in Settings.
+timestamped names like `CropLoop_20261230_171300.gif`. The control
+bar at the bottom of the CropLoop window holds the everyday
+settings. Frame rate (5/10/12/15/20 fps, default 10), quality
+preset (Small / Balanced / Sharp), cursor visibility, save folder
+and "ask before saving" are saved as soon as they change and
+applied from the next recording. The resolution preset
+(640×360 / 800×450 / 1280×720 / 1920×1080) is the exception: it
+applies immediately by resizing the frame, is not persisted, and
+restarting CropLoop restores the default 800×450.
+Warnings above the bar flag combinations likely to produce a very
+large GIF (large region, high frame rate, Sharp) and the
+downscaling Small quality applies (output scaled to half size,
+frame rate capped at 10 fps, 8 fps on busy screens), so check them before recording a
+large region. Hotkeys and the welcome-dialog option live in
+Settings.
 
-Tick **"Ask before saving"** in Settings if you would rather choose
-the file each time: after Stop, a standard Windows save dialog picks
-the GIF path before encoding. Cancelling the dialog keeps the
-recording — use Retry encode in the Recording view to choose again,
-or Delete to discard it.
+Tick **"Ask before saving"** in the control bar if you would rather
+choose the file each time: after Stop, a standard Windows save
+dialog picks the GIF path before encoding. Cancelling the dialog
+keeps the recording — use Retry encode in the Recording view to
+choose again, or Delete to discard it.
 
-Settings and help live in the same single CropLoop window as the
-recording result (Recording / Settings / Help / Diagnostics /
-Recovery tabs). A welcome screen opens on first run, with a
-"Don't show this again" option. Afterwards, reopen the window from
-the frame toolbar's settings button, or by launching CropLoop again
-with `--settings` while it is running. Closing the window just
-closes the window — close the frame to quit. **Copy diagnostics** in
-the Diagnostics view puts plain-text diagnostics
+Everything lives in the single CropLoop window: preview above the
+control bar, with Recording / Settings / Help / Diagnostics /
+Recovery access in the bar itself. Afterwards, reopen the window
+from the frame toolbar's settings button, or by launching CropLoop
+again with `--settings` while it is running. Closing the window
+just closes the window — close the frame to quit.
+**Copy diagnostics** in the Diagnostics view puts plain-text diagnostics
 (version, Windows build, capture backend/border status, settings,
 recent errors) on the clipboard for bug reports; review it before
 sharing.
@@ -163,7 +181,7 @@ screenshots.
 
 ## Known limitations
 
-Honest list for 0.2.0-beta.1:
+Honest list for 0.2.0-beta.2:
 
 - **Windows only.** No macOS or Linux build yet; they are later
   stages. Agent mode (CLI/MCP/headless) is also planned after this
@@ -203,7 +221,7 @@ Honest list for 0.2.0-beta.1:
 Please report bugs as **GitHub issues** on the project repository
 (use the bug report template). A useful report includes:
 
-- CropLoop version (e.g. 0.2.0-beta.1) and where you downloaded it.
+- CropLoop version (e.g. 0.2.0-beta.2) and where you downloaded it.
 - Windows version and build (Settings → System → About, or run
   `winver`).
 - The output of **Copy diagnostics** in Settings (review it first —
@@ -264,7 +282,17 @@ version/build and display setup:
       duration.
 - [ ] **Pause/resume timing:** pause for a known interval (say
       10 seconds) mid-recording; the GIF's duration and motion
-      should exclude the paused time with no jump or freeze.
+      should exclude the paused time with no jump or freeze, and
+      the control-bar clock should pause too.
+- [ ] **Control bar:** record / pause / resume / stop / cancel
+      from the bar (and R/P/S/Esc in the window); elapsed clock
+      counts mm:ss while recording; resolution dropdown resizes
+      the frame (and shows Custom after a manual resize); warnings
+      appear for 1920×1080 / Sharp / high frame rate and for Small
+      downscaling; quick settings other than the resolution preset
+      persist across a restart, while the resolution preset applies
+      immediately, is not persisted, and a restart restores the
+      default 800×450.
 - [ ] **Display change mid-recording:** change resolution/scaling,
       or disconnect a display, while recording; the take should stop
       cleanly and save rather than crash or corrupt.

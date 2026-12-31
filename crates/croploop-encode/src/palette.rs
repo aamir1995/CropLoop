@@ -14,7 +14,14 @@
 //! cut over the rest. Pure population-weighted median cut starves
 //! rare text colours when video fills most of the frame; pure
 //! popularity wastes slots on gradient bins. The hybrid protects
-//! text crispness while still covering gradients.
+//! text crispness while still covering gradients. When the palette
+//! is small relative to the colour population (busy content), the
+//! median cut splits by weighted variance and the result is
+//! refined with a few Lloyd (k-means) iterations, reserved colours
+//! held fixed; measured on the benchmark this both shrinks motion
+//! files and raises PSNR at a 63-entry palette. On UI-like content
+//! refinement is skipped: a more exact palette there only adds
+//! index churn (measured larger files for a small PSNR gain).
 
 /// One RGB colour.
 pub type Rgb = [u8; 3];
@@ -151,6 +158,31 @@ impl ColorBox {
         best
     }
 
+    /// Weighted per-channel SSE about the mean, with the luma-ish
+    /// channel weights used for nearest-colour mapping. Splitting
+    /// the box/channel with the largest SSE targets the error the
+    /// palette actually contributes, unlike range, which a single
+    /// outlier colour can dominate.
+    fn weighted_sse(&self) -> [f64; 3] {
+        const W: [f64; 3] = [3.0, 4.0, 2.0];
+        let n = self.weight.max(1) as f64;
+        let mut sum = [0f64; 3];
+        let mut sumsq = [0f64; 3];
+        for (c, count) in &self.colors {
+            let w = *count as f64;
+            for ch in 0..3 {
+                let v = f64::from(c[ch]);
+                sum[ch] += v * w;
+                sumsq[ch] += v * v * w;
+            }
+        }
+        let mut sse = [0f64; 3];
+        for ch in 0..3 {
+            sse[ch] = (sumsq[ch] - sum[ch] * sum[ch] / n).max(0.0) * W[ch];
+        }
+        sse
+    }
+
     fn average(&self) -> Rgb {
         let n = self.weight.max(1);
         let mut sum = [0u64; 3];
@@ -160,6 +192,49 @@ impl ColorBox {
             }
         }
         [(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8]
+    }
+}
+
+/// Lloyd (k-means) refinement of the non-reserved palette entries:
+/// assign each histogram colour to its nearest palette entry
+/// (weighted distance), then move each non-reserved entry to the
+/// weighted centroid of its assigned colours, snapped to the grid.
+/// Reserved colours (the first `fixed` entries) never move, so
+/// exact text/UI colours stay exact. Three iterations; assignment
+/// is stride-subsampled to ~50k histogram entries so the cost stays
+/// bounded even for a fine quantisation grid.
+fn refine_palette(palette: &mut [Rgb], fixed: usize, entries: &[(Rgb, u64)], grid: QuantGrid) {
+    if palette.len() <= fixed {
+        return;
+    }
+    let stride = entries.len().div_ceil(50_000).max(1);
+    for _ in 0..3 {
+        let mut sums = vec![[0f64; 3]; palette.len()];
+        let mut weights = vec![0f64; palette.len()];
+        for &(color, count) in entries.iter().step_by(stride) {
+            let mut best = 0usize;
+            let mut best_dist = i32::MAX;
+            for (i, p) in palette.iter().enumerate() {
+                let dr = i32::from(color[0]) - i32::from(p[0]);
+                let dg = i32::from(color[1]) - i32::from(p[1]);
+                let db = i32::from(color[2]) - i32::from(p[2]);
+                let dist = 3 * dr * dr + 4 * dg * dg + 2 * db * db;
+                if dist < best_dist {
+                    best_dist = dist;
+                    best = i;
+                }
+            }
+            let w = count as f64;
+            for ch in 0..3 {
+                sums[best][ch] += f64::from(color[ch]) * w;
+            }
+            weights[best] += w;
+        }
+        for i in fixed..palette.len() {
+            if weights[i] > 0.0 {
+                palette[i] = grid.snap(sums[i].map(|s| (s / weights[i]).round() as u8));
+            }
+        }
     }
 }
 
@@ -205,21 +280,30 @@ pub fn build_palette(entries: &[(Rgb, u64)], max_colors: usize, grid: QuantGrid)
         .filter(|(c, _)| !reserved.contains(c))
         .collect();
     let slots = max_colors - palette.len();
+    // Variance splitting + Lloyd refinement only when the palette
+    // is small relative to the colour population (busy content or
+    // a small preset palette); see the module docs.
+    let refine = entries.len() > 16_384 || max_colors <= 64;
     if !rest.is_empty() && slots > 0 {
         let mut boxes: Vec<ColorBox> = vec![ColorBox::new(rest)];
         while boxes.len() < slots {
-            // Split the box with the largest population x range.
+            // Split the box with the largest population x range, or
+            // (refining) the largest weighted SSE.
             let mut split_idx: Option<usize> = None;
-            let mut split_score = 0u64;
+            let mut split_score = 0f64;
             for (i, b) in boxes.iter().enumerate() {
                 if b.colors.len() < 2 {
                     continue;
                 }
-                let (_, range) = b.widest_channel();
-                if range == 0 {
-                    continue;
-                }
-                let score = b.weight.saturating_mul(u64::from(range));
+                let score = if refine {
+                    b.weighted_sse().iter().sum()
+                } else {
+                    let (_, range) = b.widest_channel();
+                    if range == 0 {
+                        continue;
+                    }
+                    b.weight as f64 * f64::from(range)
+                };
                 if score > split_score {
                     split_score = score;
                     split_idx = Some(i);
@@ -227,7 +311,12 @@ pub fn build_palette(entries: &[(Rgb, u64)], max_colors: usize, grid: QuantGrid)
             }
             let Some(idx) = split_idx else { break };
             let mut b = boxes.swap_remove(idx);
-            let (channel, _) = b.widest_channel();
+            let channel = if refine {
+                let sse = b.weighted_sse();
+                (0..3).max_by(|&a, &c| sse[a].total_cmp(&sse[c])).unwrap()
+            } else {
+                b.widest_channel().0
+            };
             b.colors.sort_unstable_by_key(|&(c, _)| c[channel]);
             // Split at the weighted median, keeping both halves
             // non-empty.
@@ -248,6 +337,9 @@ pub fn build_palette(entries: &[(Rgb, u64)], max_colors: usize, grid: QuantGrid)
         for b in &boxes {
             palette.push(grid.snap(b.average()));
         }
+    }
+    if refine {
+        refine_palette(&mut palette, reserved.len(), entries, grid);
     }
     palette.sort_unstable();
     palette.dedup();

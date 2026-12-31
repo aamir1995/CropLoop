@@ -1,8 +1,11 @@
-// CropLoop frontend: one main window, six views.
+// CropLoop frontend: one main window, media-player layout.
 //
 // The capture frame is native-drawn and never a webview; this code runs
-// only in the single lazy main window (label "main"). Welcome, recording
-// result, settings, help, diagnostics and recovery are views here.
+// only in the single lazy main window (label "main"). The stage hosts
+// recording result / settings / help / diagnostics / recovery views
+// above a bottom control bar (transport, elapsed clock, quick
+// settings, resolution preset, view access); welcome is a simple
+// dialog over the stage, with no settings in it.
 //
 // State model (the beta.1 "loading… + Record again" fix): the backend
 // snapshot is the single source of truth. The frontend fetches the full
@@ -81,6 +84,9 @@ interface UiState {
   recovery: RecoveryInfo[];
   hotkeyError: string | null;
   recentErrors: string[];
+  elapsedMs: number;
+  regionWidth: number;
+  regionHeight: number;
 }
 
 interface EncodeProgress {
@@ -128,6 +134,17 @@ function formatBytes(bytes: number): string {
 
 function formatDuration(durationMs: number): string {
   return `${(Math.max(0, durationMs) / 1000).toFixed(1)} s`;
+}
+
+/** mm:ss clock (h:mm:ss past an hour), for the control bar and result. */
+function formatClock(durationMs: number): string {
+  const totalSeconds = Math.floor(Math.max(0, durationMs) / 1000);
+  const seconds = totalSeconds % 60;
+  const minutes = Math.floor(totalSeconds / 60) % 60;
+  const hours = Math.floor(totalSeconds / 3600);
+  const mm = String(minutes).padStart(2, "0");
+  const ss = String(seconds).padStart(2, "0");
+  return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
 type StatusKind = "info" | "success" | "error";
@@ -204,6 +221,9 @@ function demoState(view: View): UiState {
     recovery: [],
     hotkeyError: null,
     recentErrors: [],
+    elapsedMs: 0,
+    regionWidth: 800,
+    regionHeight: 450,
   };
 }
 
@@ -225,8 +245,40 @@ let settingsDirty = false;
 let settingsSaving = false;
 let settingsAppliedOnce = false;
 
+// Settings saves are serialised through a queue of field-scoped
+// patches applied to the last backend-acknowledged settings (see
+// queueSettingsSave). This window is the only writer of these
+// fields (onboardingSeen is owned by set_onboarding_seen), and a
+// state snapshot can lag an acknowledged save, so acknowledged
+// settings — not ui.settings — are the base every save builds on
+// and what the settings controls render from.
+type SettingsPatch = Partial<Omit<SettingsInfo, "onboardingSeen">>;
+let acknowledgedSettings: SettingsInfo | null = null;
+let settingsSaveQueue: Promise<void> = Promise.resolve();
+
 // Diagnostics local state.
 let diagnosticsLoaded = false;
+
+// Control-bar local state. Quick settings save immediately; the
+// folder text is the only free-text field, so it alone can be dirty.
+// A count, not a flag: several quick-setting saves can be queued.
+let barSaveCount = 0;
+let folderDirty = false;
+
+// Recovery-view local state. The list is rebuilt only when the
+// recovery data actually changes (signature cache), so state
+// refreshes cannot cancel an armed discard or steal focus; armed
+// and busy state live here, keyed by spool path, so they also
+// survive a rebuild when the data does change.
+let recoverySignature: string | null = null;
+const recoveryArmed = new Set<string>();
+const recoveryBusy = new Set<string>();
+const recoveryArmTimers = new Map<string, number>();
+// Clock interpolation between backend elapsed updates (~4/s while
+// recording): base value + when it arrived; paused freezes it.
+let clockBaseMs = 0;
+let clockBaseAt = 0;
+let clockPhase: Phase = "idle";
 
 const setGlobalStatus = makeStatus(el<HTMLParagraphElement>("#global-status"));
 const setResultStatus = makeStatus(el<HTMLParagraphElement>("#result-status"));
@@ -234,6 +286,7 @@ const setSettingsStatus = makeStatus(el<HTMLParagraphElement>("#settings-status"
 const setWelcomeStatus = makeStatus(el<HTMLParagraphElement>("#welcome-status"));
 const setDiagnosticsStatus = makeStatus(el<HTMLParagraphElement>("#diagnostics-status"));
 const setRecoveryStatus = makeStatus(el<HTMLParagraphElement>("#recovery-status"));
+const setBarStatus = makeStatus(el<HTMLParagraphElement>("#bar-status"));
 
 // ---------------------------------------------------------------------------
 // Navigation
@@ -244,6 +297,13 @@ function showView(view: View, focusHeading = false): void {
   for (const v of VIEWS) {
     el<HTMLElement>(`#view-${v}`).hidden = v !== view;
   }
+  // Welcome is a modal dialog: the control bar and its warnings are
+  // not reachable behind it.
+  const welcome = view === "welcome";
+  el<HTMLElement>("#control-bar").hidden = welcome;
+  el<HTMLElement>("#stage").hidden = welcome;
+  if (welcome) el<HTMLElement>("#bar-warnings").hidden = true;
+  else renderWarnings();
   document.querySelectorAll<HTMLButtonElement>(".nav-btn").forEach((btn) => {
     const active = btn.dataset.view === view;
     btn.classList.toggle("nav-active", active);
@@ -264,10 +324,10 @@ function showView(view: View, focusHeading = false): void {
   if (view === "diagnostics" && !diagnosticsLoaded) {
     void loadDiagnostics(false);
   }
-  if (focusHeading) {
+  if (focusHeading || view === "welcome") {
     el<HTMLElement>(`#view-${view} h2`).focus({ preventScroll: true });
   }
-  window.scrollTo({ top: 0 });
+  el<HTMLElement>("#stage").scrollTo({ top: 0 });
 }
 
 // ---------------------------------------------------------------------------
@@ -283,6 +343,12 @@ function applyState(next: UiState): void {
   const previousSeq = appliedViewSeq;
   ui = next;
   loaded = true;
+  // Seed the acknowledged settings once; afterwards only
+  // onboardingSeen (owned by the backend command) is taken from
+  // snapshots, which can lag a save this window just made.
+  acknowledgedSettings = acknowledgedSettings
+    ? { ...acknowledgedSettings, onboardingSeen: next.settings.onboardingSeen }
+    : { ...next.settings };
   el<HTMLElement>("#loading-panel").hidden = true;
   el<HTMLSpanElement>("#version").textContent = next.version;
 
@@ -297,7 +363,12 @@ function applyState(next: UiState): void {
     showView(next.view, previousSeq !== 0);
   }
 
+  clockBaseMs = next.elapsedMs;
+  clockBaseAt = performance.now();
+  clockPhase = next.phase;
+  renderClock();
   renderResult();
+  renderBar();
   renderSettingsFromState();
   renderRecovery();
   renderRecentErrors();
@@ -352,8 +423,14 @@ function renderResult(): void {
   if (recording) {
     el<HTMLParagraphElement>("#result-recording-text").textContent =
       phase === "paused"
-        ? `Paused. Resume or stop from the frame toolbar, or with ${ui.settings.pauseHotkey} / ${ui.settings.stopHotkey}.`
-        : `Recording… Stop from the frame toolbar or with ${ui.settings.stopHotkey}; pause with ${ui.settings.pauseHotkey}. This window will show the GIF when encoding finishes.`;
+        ? `Paused at ${formatClock(ui.elapsedMs)}. Resume or stop from the control bar or frame toolbar, or with ${ui.settings.pauseHotkey} / ${ui.settings.stopHotkey}.`
+        : `Recording… the control-bar clock shows the recorded time. Stop from the control bar, the frame toolbar or with ${ui.settings.stopHotkey}; pause with ${ui.settings.pauseHotkey}. The GIF preview will appear here when encoding finishes.`;
+  }
+
+  const durationChip = el<HTMLParagraphElement>("#result-duration");
+  durationChip.hidden = !result;
+  if (result) {
+    durationChip.textContent = `Duration ${formatClock(result.durationMs)}`;
   }
 
   previewWrap.hidden = !result;
@@ -383,7 +460,7 @@ function renderResult(): void {
   empty.hidden = !showEmpty;
   if (showEmpty) {
     emptyText.textContent = runningUnderTauri()
-      ? "No recording yet. Position the frame over what you want to show and press Record on its toolbar — the finished GIF will appear here."
+      ? "No recording yet. Position the frame over what you want to show, then press Record in the control bar below or on the frame toolbar — the finished GIF will appear here."
       : "No recording to show. (Browser preview — not running under Tauri.)";
   }
 
@@ -392,7 +469,7 @@ function renderResult(): void {
   if (result) {
     meta.textContent = [
       `${result.width}×${result.height}`,
-      formatDuration(result.durationMs),
+      `${formatClock(result.durationMs)} (${formatDuration(result.durationMs)})`,
       formatBytes(result.sizeBytes),
       `${result.frames} frames`,
       result.droppedFrames > 0
@@ -479,61 +556,307 @@ function renderResult(): void {
 function qualityDescription(quality: Quality): string {
   switch (quality) {
     case "Small":
-      return "Small: strongest compression — output scaled to two-thirds (1080p → 720p), capped at 10 fps. Best for sharing and busy screens; fine detail and gradients may soften.";
+      return "Small: strongest compression — output scaled to half size (1080p → 540p), capped at 10 fps (8 fps on busy screens). Best for sharing and busy screens; fine detail and gradients may soften.";
     case "Balanced":
-      return "Balanced: the recommended default — full resolution, sharp UI text, moderate file size, capped at 15 fps.";
+      return "Balanced: the recommended default — full resolution, sharp UI text, moderate file size, capped at 15 fps (12 fps on busy screens).";
     case "Sharp":
       return "Sharp: maximum detail and colour fidelity at full frame rate, with the largest files. Re-export smaller can step down afterwards.";
   }
 }
 
-function updateSizeHint(): void {
+const RESOLUTION_PRESETS: Array<[number, number]> = [
+  [640, 360],
+  [800, 450],
+  [1280, 720],
+  [1920, 1080],
+];
+
+/** Region the warnings should reason about: the frame's actual size
+ * when known, otherwise the selected preset. */
+function warningRegion(): { width: number; height: number } | null {
+  if (ui && ui.regionWidth > 0 && ui.regionHeight > 0) {
+    return { width: ui.regionWidth, height: ui.regionHeight };
+  }
+  const value = el<HTMLSelectElement>("#resolution").value;
+  const match = /^(\d+)x(\d+)$/.exec(value);
+  return match ? { width: Number(match[1]), height: Number(match[2]) } : null;
+}
+
+interface BarWarning {
+  kind: "warn" | "note";
+  text: string;
+}
+
+/** Contextual warnings above the control bar: large-file risk for
+ * big region / high fps / Sharp combinations, and the degraded
+ * quality Small's downscale causes. Ratios are picture-data rates
+ * against 800×450 at 10 fps — arithmetic, not a size promise, since
+ * content decides the final file. */
+function computeWarnings(): BarWarning[] {
+  const warnings: BarWarning[] = [];
   const fps = Number(el<HTMLSelectElement>("#fps").value);
   const quality = el<HTMLSelectElement>("#quality").value as Quality;
-  el<HTMLParagraphElement>("#quality-desc").textContent = qualityDescription(quality);
-  const hint = el<HTMLDivElement>("#size-hint");
-  const risky = quality === "Sharp" && fps >= 15;
-  hint.classList.toggle("size-hint-warn", risky);
-  hint.textContent = risky
-    ? `Size warning: at ${fps} fps${quality === "Sharp" ? " with Sharp quality" : ""}, ` +
-      "large regions produce very large GIFs — a 1920×1080 region at 20 fps can " +
-      "reach tens of megabytes for busy content, which many apps reject. " +
-      "For sharing, keep the region as small as possible; 800×450 at 10 fps " +
-      "with Balanced is a good starting point."
-    : "Size guide: file size grows with region area, frame rate and how much " +
-      "changes on screen. 800×450 at 10 fps is a good sharing size; a " +
-      "1920×1080 region has about six times the pixels and will be far larger.";
+  const region = warningRegion();
+  if (region) {
+    const { width, height } = region;
+    const pixels = width * height;
+    const ratio = (pixels * fps) / (800 * 450 * 10);
+    const large =
+      ratio >= 4 ||
+      pixels >= 1920 * 1080 ||
+      (quality === "Sharp" && fps >= 15 && pixels >= 1280 * 720);
+    if (large) {
+      warnings.push({
+        kind: "warn",
+        text:
+          `Large file risk: ${width}×${height} at ${fps} fps` +
+          `${quality === "Sharp" ? " with Sharp quality" : ""} is about ` +
+          `${ratio.toFixed(1)}× the picture data of 800×450 at 10 fps. ` +
+          "Busy content can reach tens of megabytes, which many apps " +
+          "reject. A smaller region, lower frame rate or Balanced/Small " +
+          "quality will be far smaller.",
+      });
+    } else if (ratio >= 2.5) {
+      warnings.push({
+        kind: "note",
+        text:
+          `Size note: ${width}×${height} at ${fps} fps is about ` +
+          `${ratio.toFixed(1)}× the picture data of 800×450 at 10 fps, ` +
+          "so expect a noticeably larger GIF.",
+      });
+    }
+    if (quality === "Small") {
+      const outW = Math.round(width / 2);
+      const outH = Math.round(height / 2);
+      warnings.push({
+        kind: "warn",
+        text:
+          `Small downscales the output to about ${outW}×${outH} and caps ` +
+          "the frame rate at 10 fps — fine text and gradients may soften. " +
+          "Balanced keeps full resolution if detail matters.",
+      });
+    }
+  } else if (quality === "Small") {
+    warnings.push({
+      kind: "warn",
+      text:
+        "Small downscales the output to half size and caps the " +
+        "frame rate at 10 fps — fine text and gradients may soften.",
+    });
+  }
+  if (quality === "Small" && fps > 10) {
+    warnings.push({
+      kind: "note",
+      text: `Small caps recording at 10 fps; the selected ${fps} fps will not be used.`,
+    });
+  } else if (quality === "Balanced" && fps > 15) {
+    warnings.push({
+      kind: "note",
+      text: `Balanced caps recording at 15 fps; the selected ${fps} fps will not be used. Use Sharp for the full rate, at a larger file size.`,
+    });
+  } else if (quality === "Sharp" && fps >= 15 && warnings.length === 0) {
+    warnings.push({
+      kind: "warn",
+      text:
+        `Sharp at ${fps} fps gives maximum detail and the largest files. ` +
+        "Re-export smaller can step down afterwards.",
+    });
+  }
+  return warnings.slice(0, 3);
+}
+
+function renderWarnings(): void {
+  const strip = el<HTMLDivElement>("#bar-warnings");
+  if (currentView === "welcome" || !loaded) {
+    strip.hidden = true;
+    return;
+  }
+  const warnings = computeWarnings();
+  strip.hidden = warnings.length === 0;
+  strip.replaceChildren();
+  for (const warning of warnings) {
+    const line = document.createElement("p");
+    line.className = warning.kind === "warn" ? "bar-warning" : "bar-note";
+    line.textContent = warning.text;
+    strip.append(line);
+  }
+  el<HTMLParagraphElement>("#quality-desc").textContent = qualityDescription(
+    el<HTMLSelectElement>("#quality").value as Quality,
+  );
+}
+
+/** Elapsed clock in the control bar; interpolates while recording
+ * between backend updates, frozen when paused/encoding/finished. */
+function renderClock(): void {
+  const elapsed =
+    clockPhase === "recording"
+      ? clockBaseMs + Math.max(0, performance.now() - clockBaseAt)
+      : clockBaseMs;
+  const text = formatClock(elapsed);
+  const node = el<HTMLSpanElement>("#elapsed");
+  if (node.textContent !== text) {
+    node.textContent = text;
+    const totalSeconds = Math.floor(elapsed / 1000);
+    el<HTMLParagraphElement>(".clock").setAttribute(
+      "aria-label",
+      `Elapsed recording time ${Math.floor(totalSeconds / 60)} minutes ` +
+        `${totalSeconds % 60} seconds`,
+    );
+  }
+}
+
+function renderBar(): void {
+  if (!ui) return;
+  const { phase, encoding } = ui;
+  const recording = phase === "recording";
+  const paused = phase === "paused";
+  // Lock on the phase, not just the encoding flag: while the
+  // ask-before-saving dialogue is open the phase is already
+  // "encoding" but no encode is running yet, and Record then
+  // would discard the finished, unsaved take.
+  const encodingPhase = phase === "encoding" || encoding;
+  const busy = recording || paused || encodingPhase;
+
+  const record = el<HTMLButtonElement>("#transport-record");
+  record.disabled = busy;
+  record.title = ui.result
+    ? "Record a new take (R) — the current GIF stays saved"
+    : "Record (R)";
+  const pause = el<HTMLButtonElement>("#transport-pause");
+  pause.disabled = !(recording || paused);
+  pause.textContent = paused ? "Resume" : "Pause";
+  pause.setAttribute("aria-label", paused ? "Resume recording" : "Pause recording");
+  el<HTMLButtonElement>("#transport-stop").disabled = !(recording || paused);
+  el<HTMLButtonElement>("#transport-cancel").disabled = !(recording || paused);
+
+  const dot = el<HTMLSpanElement>("#phase-dot");
+  dot.className =
+    "phase-dot" +
+    (recording ? " phase-recording" : paused ? " phase-paused" : encodingPhase ? " phase-encoding" : "");
+  el<HTMLSpanElement>("#phase-label").textContent = recording
+    ? "Recording"
+    : paused
+      ? "Paused"
+      : encodingPhase
+        ? "Encoding…"
+        : phase === "result"
+          ? "Ready — take shown above"
+          : "Ready";
+
+  // Quick settings lock while a take/encode is in progress: they
+  // apply to the next recording, and changing them mid-take would
+  // only confuse which settings the take used.
+  for (const id of ["#fps", "#quality", "#resolution", "#cursor-enabled", "#ask-first", "#save-dir"]) {
+    (el<HTMLElement>(id) as HTMLInputElement | HTMLSelectElement).disabled = busy;
+  }
+
+  // Reflect acknowledged settings, without clobbering a queued or
+  // in-flight save or the folder text being typed.
+  if (barSaveCount === 0) {
+    const settings = acknowledgedSettings ?? ui.settings;
+    const fpsSelect = el<HTMLSelectElement>("#fps");
+    if (!Array.from(fpsSelect.options).some((o) => Number(o.value) === settings.fps)) {
+      const option = document.createElement("option");
+      option.value = String(settings.fps);
+      option.textContent = `${settings.fps} fps`;
+      fpsSelect.append(option);
+    }
+    fpsSelect.value = String(settings.fps);
+    el<HTMLSelectElement>("#quality").value = QUALITIES.includes(settings.quality)
+      ? settings.quality
+      : "Balanced";
+    el<HTMLInputElement>("#cursor-enabled").checked = settings.cursorEnabled;
+    el<HTMLInputElement>("#ask-first").checked = settings.askFirst;
+    const folder = el<HTMLInputElement>("#save-dir");
+    if (!folderDirty && document.activeElement !== folder) {
+      folder.value = settings.saveDir ?? "";
+    }
+  }
+
+  // Resolution dropdown mirrors the frame's actual region; a size
+  // that matches no preset shows as Custom (W×H).
+  if (ui.regionWidth > 0 && ui.regionHeight > 0) {
+    const select = el<HTMLSelectElement>("#resolution");
+    const custom = el<HTMLOptionElement>("#resolution-custom");
+    const preset = RESOLUTION_PRESETS.some(
+      ([w, h]) => w === ui!.regionWidth && h === ui!.regionHeight,
+    );
+    if (preset) {
+      custom.hidden = true;
+      select.value = `${ui.regionWidth}x${ui.regionHeight}`;
+    } else {
+      custom.hidden = false;
+      custom.textContent = `Custom ${ui.regionWidth}×${ui.regionHeight}`;
+      select.value = "custom";
+    }
+  }
+  renderWarnings();
 }
 
 function renderSettingsFromState(): void {
   if (!ui) return;
-  // Never clobber unsaved edits with a state refresh.
+  // Never clobber unsaved hotkey edits with a state refresh.
+  // (Quick settings live in the control bar; see renderBar.)
   if (settingsAppliedOnce && settingsDirty) return;
-  const settings = ui.settings;
-  const fpsSelect = el<HTMLSelectElement>("#fps");
-  if (!Array.from(fpsSelect.options).some((o) => Number(o.value) === settings.fps)) {
-    const option = document.createElement("option");
-    option.value = String(settings.fps);
-    option.textContent = `${settings.fps} fps`;
-    fpsSelect.append(option);
-  }
-  fpsSelect.value = String(settings.fps);
-  el<HTMLSelectElement>("#quality").value = QUALITIES.includes(settings.quality)
-    ? settings.quality
-    : "Balanced";
-  el<HTMLInputElement>("#cursor-enabled").checked = settings.cursorEnabled;
-  el<HTMLInputElement>("#save-dir").value = settings.saveDir ?? "";
+  const settings = acknowledgedSettings ?? ui.settings;
   el<HTMLInputElement>("#pause-hotkey").value = settings.pauseHotkey;
   el<HTMLInputElement>("#stop-hotkey").value = settings.stopHotkey;
-  el<HTMLInputElement>("#ask-first").checked = settings.askFirst;
   settingsAppliedOnce = true;
-  updateSizeHint();
+}
+
+/** Repaint one recovery item's buttons from the armed/busy sets,
+ * without rebuilding the list. */
+function paintRecoveryItem(spoolPath: string): void {
+  const list = el<HTMLUListElement>("#recovery-list");
+  list
+    .querySelectorAll<HTMLButtonElement>("button[data-spool-path]")
+    .forEach((btn) => {
+      if (btn.dataset.spoolPath !== spoolPath) return;
+      btn.disabled = recoveryBusy.has(spoolPath);
+      if (btn.dataset.action === "discard") {
+        const armed = recoveryArmed.has(spoolPath);
+        btn.textContent = armed ? "Confirm discard" : "Discard";
+        btn.classList.toggle("btn-danger-armed", armed);
+      }
+    });
+}
+
+function disarmRecoveryDiscard(spoolPath: string): void {
+  window.clearTimeout(recoveryArmTimers.get(spoolPath));
+  recoveryArmTimers.delete(spoolPath);
+  recoveryArmed.delete(spoolPath);
 }
 
 function renderRecovery(): void {
   if (!ui) return;
+  // State refreshes arrive constantly (elapsed clock, encode
+  // progress, …); rebuilding the buttons for each one would cancel
+  // an armed discard and drop keyboard focus. Rebuild only when
+  // the recovery data itself changes.
+  const signature = JSON.stringify(ui.recovery);
+  if (signature === recoverySignature) return;
+  recoverySignature = signature;
+
   const list = el<HTMLUListElement>("#recovery-list");
   el<HTMLDivElement>("#recovery-empty").hidden = ui.recovery.length !== 0;
+
+  // Forget armed/busy state for spools that are no longer offered.
+  const present = new Set(ui.recovery.map((r) => r.spoolPath));
+  for (const spoolPath of [...recoveryArmed]) {
+    if (!present.has(spoolPath)) disarmRecoveryDiscard(spoolPath);
+  }
+  for (const spoolPath of [...recoveryBusy]) {
+    if (!present.has(spoolPath)) recoveryBusy.delete(spoolPath);
+  }
+
+  // Remember focus inside the list so a rebuild can restore it to
+  // the equivalent button (or the heading if that item is gone).
+  const active = document.activeElement as HTMLElement | null;
+  const focusSpool =
+    active && list.contains(active) ? active.dataset.spoolPath : undefined;
+  const focusAction =
+    active && list.contains(active) ? active.dataset.action : undefined;
+
   list.replaceChildren();
   for (const recovery of ui.recovery) {
     const item = document.createElement("li");
@@ -561,55 +884,80 @@ function renderRecovery(): void {
     recoverButton.type = "button";
     recoverButton.className = "btn btn-primary";
     recoverButton.textContent = "Recover";
+    recoverButton.dataset.action = "recover";
+    recoverButton.dataset.spoolPath = recovery.spoolPath;
     const discardButton = document.createElement("button");
     discardButton.type = "button";
     discardButton.className = "btn btn-danger-outline";
-    discardButton.textContent = "Discard";
+    discardButton.dataset.action = "discard";
+    discardButton.dataset.spoolPath = recovery.spoolPath;
     actions.append(recoverButton, discardButton);
 
-    let discardArmed = false;
-    let discardTimer: number | undefined;
     recoverButton.addEventListener("click", () => {
-      recoverButton.disabled = true;
-      discardButton.disabled = true;
+      if (recoveryBusy.has(recovery.spoolPath)) return;
+      disarmRecoveryDiscard(recovery.spoolPath);
+      recoveryBusy.add(recovery.spoolPath);
+      paintRecoveryItem(recovery.spoolPath);
       setRecoveryStatus("Recovering recording…", "info", true);
-      void invoke("recover_take", { spoolPath: recovery.spoolPath }).catch((err) => {
-        setRecoveryStatus(`Could not recover: ${errorText(err)}`, "error", true);
-        recoverButton.disabled = false;
-        discardButton.disabled = false;
-      });
-      // Success arrives as ui-state-changed switching to the result view.
+      // The command resolves only with the actual outcome
+      // (encode started), and rejects when recovery does not
+      // start — e.g. the ask-before-saving dialogue was
+      // cancelled and the offer kept — so busy state is
+      // released then, not on mere dispatch.
+      void invoke("recover_take", { spoolPath: recovery.spoolPath })
+        .then(() => {
+          recoveryBusy.delete(recovery.spoolPath);
+        })
+        .catch((err) => {
+          recoveryBusy.delete(recovery.spoolPath);
+          paintRecoveryItem(recovery.spoolPath);
+          setRecoveryStatus(`Could not recover: ${errorText(err)}`, "error", true);
+        });
+      // Success also arrives as ui-state-changed switching to
+      // the result view, which prunes the offer from the list.
     });
     discardButton.addEventListener("click", () => {
-      if (!discardArmed) {
-        discardArmed = true;
-        discardButton.textContent = "Confirm discard";
-        discardButton.classList.add("btn-danger-armed");
-        discardTimer = window.setTimeout(() => {
-          discardArmed = false;
-          discardButton.textContent = "Discard";
-          discardButton.classList.remove("btn-danger-armed");
-        }, 4_000);
+      if (recoveryBusy.has(recovery.spoolPath)) return;
+      if (!recoveryArmed.has(recovery.spoolPath)) {
+        recoveryArmed.add(recovery.spoolPath);
+        paintRecoveryItem(recovery.spoolPath);
+        recoveryArmTimers.set(
+          recovery.spoolPath,
+          window.setTimeout(() => {
+            disarmRecoveryDiscard(recovery.spoolPath);
+            paintRecoveryItem(recovery.spoolPath);
+          }, 4_000),
+        );
         return;
       }
-      window.clearTimeout(discardTimer);
-      recoverButton.disabled = true;
-      discardButton.disabled = true;
+      disarmRecoveryDiscard(recovery.spoolPath);
+      recoveryBusy.add(recovery.spoolPath);
+      paintRecoveryItem(recovery.spoolPath);
       void invoke("discard_recovery", { spoolPath: recovery.spoolPath })
         .then(() => setRecoveryStatus("Recording discarded.", "success"))
         .catch((err) => {
+          recoveryBusy.delete(recovery.spoolPath);
+          paintRecoveryItem(recovery.spoolPath);
           setRecoveryStatus(`Could not discard: ${errorText(err)}`, "error", true);
-          recoverButton.disabled = false;
-          discardButton.disabled = false;
-          discardButton.textContent = "Discard";
-          discardButton.classList.remove("btn-danger-armed");
         });
+      // The item leaves the list via ui-state-changed; busy state
+      // is pruned then, so the buttons stay disabled until it does.
     });
     item.append(details, actions);
     list.append(item);
+    paintRecoveryItem(recovery.spoolPath);
+  }
+
+  if (focusSpool && focusAction) {
+    const target = Array.from(
+      list.querySelectorAll<HTMLButtonElement>("button[data-spool-path]"),
+    ).find(
+      (btn) => btn.dataset.spoolPath === focusSpool && btn.dataset.action === focusAction,
+    );
+    if (target && !target.disabled) target.focus({ preventScroll: true });
+    else el<HTMLElement>("#view-recovery h2").focus({ preventScroll: true });
   }
 }
-
 function renderRecentErrors(): void {
   if (!ui) return;
   const list = el<HTMLUListElement>("#recent-errors");
@@ -631,6 +979,35 @@ function renderRecentErrors(): void {
 // ---------------------------------------------------------------------------
 // Actions
 // ---------------------------------------------------------------------------
+
+/**
+ * Queue a settings save. The backend replaces the whole settings
+ * record, so each route (hotkey form, control-bar quick settings)
+ * submits only the fields it owns as a patch; patches run one at a
+ * time, each built on the settings the previous save had
+ * acknowledged. Overlapping saves therefore cannot overwrite each
+ * other with a stale copy of ui.settings, whichever order the
+ * events arrived in. A failed save leaves the acknowledged base
+ * untouched, so a queued patch behind it still applies cleanly.
+ */
+function queueSettingsSave(patch: SettingsPatch): Promise<void> {
+  const run = async (): Promise<void> => {
+    if (!acknowledgedSettings) throw new Error("Settings have not loaded yet.");
+    const settings: SettingsInfo = { ...acknowledgedSettings, ...patch };
+    await invoke("save_settings", { settings });
+    // Keep any onboardingSeen merged from a snapshot while this
+    // save was in flight; the backend owns that field.
+    acknowledgedSettings = {
+      ...settings,
+      onboardingSeen: acknowledgedSettings.onboardingSeen,
+    };
+  };
+  const result = settingsSaveQueue.then(run, run);
+  // Keep the queue alive after a failure; the caller still sees it
+  // through the returned promise.
+  settingsSaveQueue = result.catch(() => undefined);
+  return result;
+}
 
 function disarmDelete(): void {
   window.clearTimeout(deleteArmTimer);
@@ -697,24 +1074,23 @@ function wireEvents(): void {
     });
   });
   el<HTMLButtonElement>("#welcome-start").addEventListener("click", () => {
+    // Browser preview has no backend to invoke; go straight to
+    // settings instead of trapping the user on the welcome dialog.
+    if (!runningUnderTauri()) {
+      showView("settings");
+      return;
+    }
     void (async () => {
       try {
         await invoke("set_onboarding_seen", { seen: dontShow.checked });
         // Close the window back to the frame; if there is no frame
         // (non-Windows / --settings) the backend keeps us in settings.
         await invoke("dismiss_welcome");
-        if (!runningUnderTauri()) showView("settings");
       } catch (err) {
         setWelcomeStatus(errorText(err), "error", true);
       }
     })();
   });
-  el<HTMLButtonElement>("#welcome-settings").addEventListener("click", () =>
-    showView("settings", true),
-  );
-  el<HTMLButtonElement>("#welcome-help").addEventListener("click", () =>
-    showView("help", true),
-  );
 
   // Result
   const preview = el<HTMLImageElement>("#preview");
@@ -794,7 +1170,6 @@ function wireEvents(): void {
   const form = el<HTMLFormElement>("#settings-form");
   form.addEventListener("input", () => {
     settingsDirty = true;
-    updateSizeHint();
     if (!settingsSaving) setSettingsStatus("Unsaved changes.", "info", true);
   });
   form.addEventListener("submit", (event) => {
@@ -803,21 +1178,25 @@ function wireEvents(): void {
     settingsSaving = true;
     el<HTMLButtonElement>("#save-settings").disabled = true;
     setSettingsStatus("Saving…", "info", true);
-    const saveDir = el<HTMLInputElement>("#save-dir").value.trim();
-    const settings: SettingsInfo = {
-      fps: Number(el<HTMLSelectElement>("#fps").value),
-      quality: el<HTMLSelectElement>("#quality").value as Quality,
-      cursorEnabled: el<HTMLInputElement>("#cursor-enabled").checked,
-      saveDir: saveDir === "" ? null : saveDir,
-      pauseHotkey: el<HTMLInputElement>("#pause-hotkey").value.trim(),
-      stopHotkey: el<HTMLInputElement>("#stop-hotkey").value.trim(),
-      askFirst: el<HTMLInputElement>("#ask-first").checked,
-      onboardingSeen: ui.settings.onboardingSeen,
-    };
-    void invoke("save_settings", { settings })
+    // Hotkeys only, as a patch on the acknowledged settings: quick
+    // settings are owned by the control bar, and a queued save from
+    // either route must not overwrite the other's fields.
+    const pauseHotkey = el<HTMLInputElement>("#pause-hotkey").value.trim();
+    const stopHotkey = el<HTMLInputElement>("#stop-hotkey").value.trim();
+    void queueSettingsSave({ pauseHotkey, stopHotkey })
       .then(() => {
-        settingsDirty = false;
-        setSettingsStatus("Saved. Applies from the next recording.", "success");
+        // Edits made while this save was queued/in flight are not
+        // saved yet; keep them dirty so a state refresh cannot
+        // clobber them.
+        const stillCurrent =
+          el<HTMLInputElement>("#pause-hotkey").value.trim() === pauseHotkey &&
+          el<HTMLInputElement>("#stop-hotkey").value.trim() === stopHotkey;
+        if (stillCurrent) {
+          settingsDirty = false;
+          setSettingsStatus("Saved. Applies from the next recording.", "success");
+        } else {
+          setSettingsStatus("Unsaved changes.", "info", true);
+        }
       })
       .catch((err) => setSettingsStatus(`Could not save: ${errorText(err)}`, "error", true))
       .finally(() => {
@@ -835,6 +1214,158 @@ function wireEvents(): void {
         ),
       )
       .catch((err) => setSettingsStatus(`Could not save: ${errorText(err)}`, "error", true));
+  });
+
+  // Control bar: transport
+  const transport = (command: string): void => {
+    if (!runningUnderTauri()) {
+      setBarStatus("Browser preview — transport needs the app.", "info", true);
+      return;
+    }
+    void invoke(command).catch((err) =>
+      setBarStatus(errorText(err), "error", true),
+    );
+  };
+  el<HTMLButtonElement>("#transport-record").addEventListener("click", () =>
+    transport("record_start"),
+  );
+  el<HTMLButtonElement>("#transport-pause").addEventListener("click", () =>
+    transport(ui?.phase === "paused" ? "record_resume" : "record_pause"),
+  );
+  el<HTMLButtonElement>("#transport-stop").addEventListener("click", () =>
+    transport("record_stop"),
+  );
+  el<HTMLButtonElement>("#transport-cancel").addEventListener("click", () =>
+    transport("record_cancel"),
+  );
+
+  // Control bar: quick settings save immediately (next recording).
+  const saveBarSettings = (): void => {
+    renderWarnings();
+    if (!ui) return;
+    if (!runningUnderTauri()) {
+      setBarStatus("Browser preview — settings are not saved.", "info", true);
+      return;
+    }
+    const saveDir = el<HTMLInputElement>("#save-dir").value.trim();
+    // Quick-setting fields only, as a patch on the acknowledged
+    // settings: the hotkeys are owned by the settings form, and a
+    // queued save from either route must not overwrite the other's
+    // fields with a stale copy.
+    const patch: SettingsPatch = {
+      fps: Number(el<HTMLSelectElement>("#fps").value),
+      quality: el<HTMLSelectElement>("#quality").value as Quality,
+      cursorEnabled: el<HTMLInputElement>("#cursor-enabled").checked,
+      askFirst: el<HTMLInputElement>("#ask-first").checked,
+      saveDir: saveDir === "" ? null : saveDir,
+    };
+    barSaveCount += 1;
+    void queueSettingsSave(patch)
+      .then(() => {
+        // Folder text typed while this save was queued/in flight
+        // is not saved yet; keep it dirty.
+        if (el<HTMLInputElement>("#save-dir").value.trim() === saveDir) {
+          folderDirty = false;
+        }
+        setBarStatus("Saved — applies to the next recording.", "success");
+      })
+      .catch((err) => {
+        setBarStatus(`Could not save: ${errorText(err)}`, "error", true);
+        void refreshState();
+      })
+      .finally(() => {
+        barSaveCount -= 1;
+        renderBar();
+      });
+  };
+  for (const id of ["#fps", "#quality", "#cursor-enabled", "#ask-first"]) {
+    el<HTMLElement>(id).addEventListener("change", saveBarSettings);
+  }
+  const folderInput = el<HTMLInputElement>("#save-dir");
+  folderInput.addEventListener("input", () => {
+    folderDirty = true;
+  });
+  folderInput.addEventListener("change", saveBarSettings);
+  folderInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      folderInput.blur(); // change event saves
+    }
+  });
+
+  // Control bar: resolution preset resizes the frame region; the
+  // applied (clamped) size returns in the next state snapshot.
+  el<HTMLSelectElement>("#resolution").addEventListener("change", (event) => {
+    const value = (event.target as HTMLSelectElement).value;
+    const match = /^(\d+)x(\d+)$/.exec(value);
+    renderWarnings();
+    if (!match) return; // Custom: informational only
+    if (!runningUnderTauri()) {
+      setBarStatus("Browser preview — the frame is not resized.", "info", true);
+      return;
+    }
+    void invoke("set_region_preset", {
+      width: Number(match[1]),
+      height: Number(match[2]),
+    })
+      .then(() =>
+        // The frame may clamp the region to fit the screen; the
+        // applied size arrives in the next state snapshot and is
+        // what the dropdown then shows, so only claim the request.
+        setBarStatus(
+          `Frame resize to ${match[1]}×${match[2]} requested — it may be ` +
+            "clamped to fit the screen; the size shown updates once applied.",
+          "success",
+        ),
+      )
+      .catch((err) => {
+        setBarStatus(errorText(err), "error", true);
+        void refreshState();
+      });
+  });
+
+  // Window shortcuts (never while typing in a field): R record,
+  // P pause/resume, S stop, Esc cancel / dismiss welcome.
+  document.addEventListener("keydown", (event) => {
+    // Held keys auto-repeat; transport actions fire once per press.
+    if (event.repeat) return;
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    const target = event.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === "INPUT" ||
+        target.tagName === "SELECT" ||
+        target.tagName === "TEXTAREA" ||
+        target.isContentEditable)
+    ) {
+      return;
+    }
+    if (currentView === "welcome") {
+      if (event.key === "Escape" || event.key === "Enter") {
+        event.preventDefault();
+        el<HTMLButtonElement>("#welcome-start").click();
+      }
+      return;
+    }
+    const phase = ui?.phase;
+    switch (event.key.toLowerCase()) {
+      case "r":
+        if (phase === "idle" || phase === "result") {
+          event.preventDefault();
+          transport("record_start");
+        }
+        break;
+      case "p":
+        if (phase === "recording") transport("record_pause");
+        else if (phase === "paused") transport("record_resume");
+        break;
+      case "s":
+        if (phase === "recording" || phase === "paused") transport("record_stop");
+        break;
+      case "escape":
+        if (phase === "recording" || phase === "paused") transport("record_cancel");
+        break;
+    }
   });
 
   // Diagnostics
@@ -925,6 +1456,8 @@ async function init(): Promise<void> {
 }
 
 wireEvents();
+// Smooth mm:ss between backend elapsed updates; cheap text update.
+window.setInterval(renderClock, 250);
 void init().catch((err: unknown) => {
   console.error("CropLoop UI failed to initialise", err);
   const loadingText = el<HTMLParagraphElement>("#loading-text");
