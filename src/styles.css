@@ -228,9 +228,14 @@ body {
   cursor: pointer;
 }
 
-.nav-btn:hover {
+.nav-btn:hover:not(:disabled) {
   background: var(--control-hover);
   color: var(--text);
+}
+
+.nav-btn:disabled {
+  cursor: default;
+  opacity: 0.55;
 }
 
 .nav-btn.nav-active {
@@ -400,7 +405,7 @@ kbd {
 }
 
 .btn-danger-outline {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 
 .btn-danger-outline:hover:not(:disabled) {

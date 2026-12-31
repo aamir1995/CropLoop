@@ -41,11 +41,13 @@ and is destroyed on close, preserving the idle-RAM budget.
   present. No window opens.
 - Dragging creates the dotted rectangle with a live size readout
   (for example `1280 × 720`). Releasing the drag leaves the
-  rectangle in place with handles for adjustment; dragging again
-  elsewhere starts a new selection.
+  rectangle in place with handles for adjustment. After a
+  selection the overlay is hidden, so dragging outside the
+  rectangle does not start another selection; a new selection is
+  started with **Mode → Re-select area…** on the toolbar.
 - If a previous region exists, it is restored instead of forcing a
-  fresh drag; drag-select remains available by dragging outside
-  the rectangle or using the toolbar's re-select control.
+  fresh drag; drag-select remains available via **Mode →
+  Re-select area…**.
 - First run only: a one-time small prompt above the toolbar
   ("Drag to select an area, then press Record"), with a
   don't-show-again option persisted in settings. It contains no
@@ -155,15 +157,25 @@ dialogue releases the controls and keeps the offer.
 
 ## Keyboard and accessibility
 
-- R record, P pause/resume, S stop, Esc cancels the selection or
-  countdown or closes the topmost surface. Repeated keydown events
-  are ignored for transport keys. Arrow keys nudge the rectangle
-  by 1 px (Shift: 10 px) when it has focus; numeric size entry
+- Native surfaces (toolbar, rectangle, selection overlay): R
+  record, P pause/resume, S stop, and Esc cancels the selection or
+  countdown or exits at startup. Repeated keydown events are
+  ignored for transport keys. Arrow keys nudge the rectangle by
+  1 px (Shift: 10 px) when it has focus; numeric size entry
   remains the precise path.
-- Every toolbar control has a tooltip and an accessible name;
-  focus order follows the visual row and focus rings are visible
-  in both themes. The elapsed tag and toolbar clock expose a timer
-  role. Colour is never the only state signal: recording also
+- Webview surfaces (gear sheet, result card): Esc only closes that
+  surface; it is not the native cancel action. In particular, Esc
+  in the gear sheet while recording or paused closes the sheet and
+  preserves the recording — it does not cancel or discard the
+  take.
+- Current limitation: per-control keyboard focus on the native
+  toolbar is not implemented. The toolbar is drawn on one native
+  window with no control traversal, so there is no visual-row focus
+  order reaching individual controls (preset, frame rate, gear and
+  the rest need a pointer). What exists is a focus ring around the
+  whole toolbar, plus a tooltip on every control; keyboard control
+  is limited to the transport keys, Esc and rectangle nudging
+  above. Colour is never the only state signal: recording also
   changes the border style and shows the seconds tag, and paused
   shows a pause glyph.
 - High-contrast mode: solid dual-contrast border, opaque toolbar

@@ -281,15 +281,18 @@ let folderDirty = false;
 let gearSaveCount = 0;
 
 // Settings saves are serialised through a queue of field-scoped
-// patches applied to the last backend-acknowledged settings (see
-// queueSettingsSave). The backend replaces the whole settings
-// record, and a state snapshot can lag an acknowledged save, so
-// acknowledged settings — not ui.settings — are the base every save
-// builds on and what the gear-sheet controls render from. Fields
-// owned by the toolbar (fps, quality, cursor) are never patched
-// here, so a gear-sheet save cannot overwrite them with stale
-// values; onboardingSeen is owned by set_onboarding_seen.
-type SettingsPatch = Partial<Omit<SettingsInfo, "onboardingSeen">>;
+// patches (see queueSettingsSave): only the fields a gear-sheet
+// control owns are sent, and the backend merges them into the
+// controller's current settings, so a save built on a stale
+// snapshot can never revert a newer toolbar choice (fps,
+// quality, cursor — never patched here). Acknowledged settings
+// are what the gear-sheet controls render from, because a state
+// snapshot can lag a save this window just made; the toolbar
+// fields and onboardingSeen are refreshed from every snapshot,
+// as this window never patches them.
+type SettingsPatch = Partial<
+  Pick<SettingsInfo, "saveDir" | "askFirst" | "pauseHotkey" | "stopHotkey">
+>;
 let acknowledgedSettings: SettingsInfo | null = null;
 let settingsSaveQueue: Promise<void> = Promise.resolve();
 
@@ -416,11 +419,21 @@ function applyState(next: UiState): void {
   const previousSeq = appliedViewSeq;
   ui = next;
   loaded = true;
-  // Seed the acknowledged settings once; afterwards only
-  // onboardingSeen (owned by the backend command) is taken from
-  // snapshots, which can lag a save this window just made.
+  // Seed the acknowledged settings once; afterwards the fields
+  // this window never patches — the toolbar's fps/quality/cursor
+  // and onboardingSeen (owned by the backend command) — are taken
+  // from snapshots, so a toolbar change shows up here instead of
+  // leaving a stale base behind. Gear-sheet fields keep their
+  // acknowledged values, as a snapshot can lag a save this
+  // window just made.
   acknowledgedSettings = acknowledgedSettings
-    ? { ...acknowledgedSettings, onboardingSeen: next.settings.onboardingSeen }
+    ? {
+        ...acknowledgedSettings,
+        fps: next.settings.fps,
+        quality: next.settings.quality,
+        cursorEnabled: next.settings.cursorEnabled,
+        onboardingSeen: next.settings.onboardingSeen,
+      }
     : { ...next.settings };
   el<HTMLElement>("#loading-panel").hidden = true;
   el<HTMLSpanElement>("#version").textContent = next.version;
@@ -479,6 +492,18 @@ function renderResult(): void {
   const cancelledSection = el<HTMLElement>("#cancelled-section");
   const errorSection = el<HTMLElement>("#error-section");
   const hasTake = !!result || encodeStatus === "cancelled" || encodeStatus === "failed";
+
+  // Route back to the retained take from the gear sheet: closing
+  // the result card keeps the take, so "Last recording" reopens
+  // it (preview, Copy, Smaller, Retry). Unavailable when there is
+  // no take to show; available while encoding, so progress and
+  // Cancel stay reachable from the sheet too.
+  const lastRecording = el<HTMLButtonElement>("#nav-last-recording");
+  const lastAvailable = hasTake || encoding || phase === "encoding";
+  lastRecording.disabled = !lastAvailable;
+  lastRecording.title = lastAvailable
+    ? "Open the last recording"
+    : "No recording yet — record something first";
 
   heading.textContent = encoding
     ? "Encoding…"
@@ -856,28 +881,26 @@ function renderRecentErrors(): void {
 // ---------------------------------------------------------------------------
 
 /**
- * Queue a settings save. The backend replaces the whole settings
- * record, so each route (hotkey form, saving options) submits only
- * the fields it owns as a patch; patches run one at a time, each
- * built on the settings the previous save had acknowledged.
- * Overlapping saves therefore cannot overwrite each other — or the
- * toolbar's quick settings — with a stale copy of ui.settings,
- * whichever order the events arrived in. A failed save leaves the
- * acknowledged base untouched, so a queued patch behind it still
- * applies cleanly, and the base only advances on the definitive
- * outcome of save_settings.
+ * Queue a settings save. Each route (hotkey form, saving
+ * options) submits only the fields it owns as a patch, and the
+ * backend merges the patch into the controller's current
+ * settings — serialising frontend saves alone could not protect
+ * against the native toolbar writer, whose newer fps/quality/
+ * cursor choices a whole-record save from this window's stale
+ * base would revert. Patches still run one at a time here so
+ * overlapping gear-sheet saves settle in order. A failed save
+ * leaves the acknowledged settings untouched, so a queued patch
+ * behind it still applies cleanly, and they only advance on the
+ * definitive outcome of save_settings.
  */
 function queueSettingsSave(patch: SettingsPatch): Promise<void> {
   const run = async (): Promise<void> => {
     if (!acknowledgedSettings) throw new Error("Settings have not loaded yet.");
-    const settings: SettingsInfo = { ...acknowledgedSettings, ...patch };
-    await invoke("save_settings", { settings });
-    // Keep any onboardingSeen merged from a snapshot while this
-    // save was in flight; the backend owns that field.
-    acknowledgedSettings = {
-      ...settings,
-      onboardingSeen: acknowledgedSettings.onboardingSeen,
-    };
+    await invoke("save_settings", { patch });
+    // Advance only the patched fields; toolbar fields and
+    // onboardingSeen merged from snapshots while this save was
+    // in flight are kept.
+    acknowledgedSettings = { ...acknowledgedSettings, ...patch };
   };
   const result = settingsSaveQueue.then(run, run);
   // Keep the queue alive after a failure; the caller still sees it
@@ -939,7 +962,15 @@ function wireEvents(): void {
   document.querySelectorAll<HTMLButtonElement>(".nav-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       const view = btn.dataset.view as View | undefined;
-      if (view && SHEET_VIEWS.includes(view)) showView(view);
+      if (!view) return;
+      if (SHEET_VIEWS.includes(view)) {
+        showView(view);
+      } else if (view === "result" && !btn.disabled) {
+        // "Last recording": reopen the retained take. The button
+        // is disabled when no take exists (renderResult), so this
+        // can never strand the user on an empty card from here.
+        showView("result");
+      }
     });
   });
   el<HTMLButtonElement>("#close-window").addEventListener("click", () => {
@@ -1191,11 +1222,14 @@ function wireEvents(): void {
       }
       if (currentView === "welcome") {
         el<HTMLButtonElement>("#welcome-start").click();
-      } else if (ui?.phase === "recording" || ui?.phase === "paused") {
-        // Esc cancels a recording in progress (spec §10); with no
-        // recording it closes the surface below.
-        transport("record_cancel");
       } else {
+        // Esc closes this surface only — never cancels. The gear
+        // sheet can be open while a recording runs (started from
+        // the toolbar), and closing it must preserve the take,
+        // exactly as the ✕ button does; discarding a recording
+        // is the toolbar's explicit Cancel, not a side effect of
+        // dismissing a sheet. closeSurface also routes to the
+        // result card instead while encoding.
         void closeSurface();
       }
       return;
@@ -1211,15 +1245,15 @@ function wireEvents(): void {
     const phase = ui?.phase;
     switch (event.key.toLowerCase()) {
       case "r":
-        // On the result card R is Record again; with no take shown
-        // it starts recording. The backend guard still rejects R
-        // while an unsaved spool-only take exists.
+        // On the result card R is Record again only when a
+        // finished GIF exists. A cancelled/failed encode's take
+        // exists only as a spool — its sole copy — so R must not
+        // invoke record_again there (which discards it without
+        // the Discard confirmation); it sends record_start
+        // instead, and the backend guard rejects it, keeping the
+        // unsaved take and reopening this card.
         if (currentView === "result" && !resultBusy && !ui?.encoding) {
-          const hasTake =
-            !!ui?.result ||
-            ui?.encodeStatus === "cancelled" ||
-            ui?.encodeStatus === "failed";
-          if (hasTake) {
+          if (ui?.result) {
             event.preventDefault();
             void runResultAction("record_again", "Ready — press Record on the toolbar.");
           } else if (phase === "idle") {

@@ -96,6 +96,17 @@ const EDIT_HEIGHT_ID: usize = 102;
 const KEY_COLOUR: COLORREF = COLORREF(0x00FF_00FF);
 const CLEAR_KEY: COLORREF = COLORREF(0x00FF_FF00);
 
+/// `COLORREF` is `0x00BBGGRR`, but a 32-bit `BI_RGB` DIB pixel
+/// is `0x00RRGGBB`: swap the red and blue bytes before comparing
+/// a painted key against DIB pixels. (Magenta survives either
+/// way; cyan does not.)
+const fn dib_pixel(colour: COLORREF) -> u32 {
+    ((colour.0 & 0xFF) << 16) | (colour.0 & 0xFF00) | ((colour.0 >> 16) & 0xFF)
+}
+
+const KEY_COLOUR_PIXEL: u32 = dib_pixel(KEY_COLOUR);
+const CLEAR_KEY_PIXEL: u32 = dib_pixel(CLEAR_KEY);
+
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
@@ -227,9 +238,9 @@ impl LayeredSurface {
             let pixels = std::slice::from_raw_parts_mut(self.bits, (size.0 * size.1) as usize);
             for pixel in pixels {
                 let rgb = *pixel & 0x00FF_FFFF;
-                *pixel = if rgb == KEY_COLOUR.0 {
+                *pixel = if rgb == KEY_COLOUR_PIXEL {
                     u32::from(background_alpha) << 24
-                } else if rgb == CLEAR_KEY.0 {
+                } else if rgb == CLEAR_KEY_PIXEL {
                     1 << 24
                 } else {
                     0xFF00_0000 | rgb
@@ -1011,7 +1022,7 @@ fn show_shell(inner: &mut Inner) {
     inner.shown = true;
     if !inner.has_region && inner.overlay.is_none() && inner.state == FrameState::Idle {
         // Startup with no restored region: dimmed drag-select.
-        start_overlay(inner, OverlayPurpose::DragSelect);
+        start_overlay(inner, OverlayPurpose::DragSelect, inner.settings.mode);
     }
     sync_all(inner);
     unsafe {
@@ -1221,20 +1232,32 @@ fn destroy_shell(inner: &mut Inner) {
     }
 }
 
-fn start_overlay(inner: &mut Inner, purpose: OverlayPurpose) {
+/// `previous_mode` is the mode active before the caller changed
+/// it for this selection, so Esc restores that mode rather than
+/// the newly chosen one. Replacing an active overlay keeps its
+/// original restoration snapshot for the same reason.
+fn start_overlay(inner: &mut Inner, purpose: OverlayPurpose, previous_mode: CaptureMode) {
     if inner.state != FrameState::Idle || inner.hwnd_overlay.0.is_null() {
         return;
     }
     let monitor = region_monitor(inner);
+    let (previous_region, previous_mode, had_region) = match &inner.overlay {
+        Some(existing) => (
+            existing.previous_region,
+            existing.previous_mode,
+            existing.had_region,
+        ),
+        None => (inner.region, previous_mode, inner.has_region),
+    };
     inner.overlay = Some(Overlay {
         purpose,
         monitor,
         start: None,
         current: (monitor.x, monitor.y),
         hover: None,
-        previous_region: inner.region,
-        previous_mode: inner.settings.mode,
-        had_region: inner.has_region,
+        previous_region,
+        previous_mode,
+        had_region,
     });
     inner.custom_entry = false;
     sync_all(inner);
@@ -1450,6 +1473,22 @@ fn start_record(inner: &mut Inner) {
     if inner.state != FrameState::Idle || inner.overlay.is_some() || !inner.has_region {
         return;
     }
+    // Dimensions lock for the take (countdown included): close
+    // the custom-size strip and end any resize gesture so neither
+    // can commit a new size mid-take. A move drag may continue.
+    inner.custom_entry = false;
+    if matches!(
+        inner.selection_drag,
+        Some(Drag {
+            mode: DragMode::Resize(_),
+            ..
+        })
+    ) {
+        inner.selection_drag = None;
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
     let delay = normalise_delay(inner.settings.delay_secs);
     if delay > 0 {
         inner.state = FrameState::Countdown;
@@ -1494,9 +1533,18 @@ fn countdown_elapsed(inner: &mut Inner) {
 }
 
 fn apply_preset_choice(inner: &mut Inner, width: u32, height: u32) {
+    if inner.state.resize_locked() {
+        return;
+    }
     let monitor = region_monitor(inner);
     inner.region = apply_preset(inner.region, (width, height), monitor);
     inner.has_region = true;
+    // Committing a size also finishes any active selection
+    // overlay (e.g. a preset chosen at first launch), otherwise
+    // Record would silently refuse while the overlay is up.
+    if inner.overlay.is_some() {
+        close_overlay(inner);
+    }
     inner.emit(FrameIntent::PresetChanged { width, height });
     inner.emit(FrameIntent::RegionChanged);
     sync_all(inner);
@@ -1517,6 +1565,16 @@ fn read_edit(edit: HWND) -> Option<u32> {
 }
 
 fn apply_custom_entry(inner: &mut Inner) {
+    if inner.state.resize_locked() {
+        // Strip survived into a take (or countdown): close it
+        // without committing the entered size.
+        inner.custom_entry = false;
+        sync_toolbar(inner);
+        unsafe {
+            let _ = SetFocus(inner.hwnd_toolbar);
+        }
+        return;
+    }
     let (Some(width), Some(height)) = (read_edit(inner.edit_width), read_edit(inner.edit_height))
     else {
         show_toast_inner(inner, "Enter a width and height in pixels".to_string());
@@ -1624,12 +1682,15 @@ fn mode_menu(inner: &mut Inner) {
     let Some(chosen) = show_menu(inner, ToolbarControl::Mode, &items) else {
         return;
     };
+    // Captured before any mode mutation below, so Esc in the
+    // overlay restores the mode that was active beforehand.
+    let previous_mode = inner.settings.mode;
     if chosen == 4 {
         if inner.settings.mode != CaptureMode::Region {
             inner.settings.mode = CaptureMode::Region;
             inner.emit(FrameIntent::ModeChanged(CaptureMode::Region));
         }
-        start_overlay(inner, OverlayPurpose::DragSelect);
+        start_overlay(inner, OverlayPurpose::DragSelect, previous_mode);
         return;
     }
     let mode = modes[chosen - 1];
@@ -1638,11 +1699,16 @@ fn mode_menu(inner: &mut Inner) {
         inner.emit(FrameIntent::ModeChanged(mode));
     }
     match mode {
-        CaptureMode::Region => start_overlay(inner, OverlayPurpose::DragSelect),
-        CaptureMode::Window => start_overlay(inner, OverlayPurpose::WindowPick),
+        CaptureMode::Region => start_overlay(inner, OverlayPurpose::DragSelect, previous_mode),
+        CaptureMode::Window => start_overlay(inner, OverlayPurpose::WindowPick, previous_mode),
         CaptureMode::FullScreen => {
             inner.region = region_monitor(inner);
             inner.has_region = true;
+            // Finish any active selection overlay (e.g. chosen
+            // at first launch) so Record is not silently refused.
+            if inner.overlay.is_some() {
+                close_overlay(inner);
+            }
             inner.emit(FrameIntent::RegionChanged);
             sync_all(inner);
             if let Some(warning) = fullscreen_warning(inner.region) {
@@ -1834,11 +1900,12 @@ fn apply_command(inner: &mut Inner, command: Command) {
             sync_selection(inner);
         }
         Command::StartDragSelect => {
+            let previous_mode = inner.settings.mode;
             if inner.settings.mode != CaptureMode::Region {
                 inner.settings.mode = CaptureMode::Region;
                 inner.emit(FrameIntent::ModeChanged(CaptureMode::Region));
             }
-            start_overlay(inner, OverlayPurpose::DragSelect);
+            start_overlay(inner, OverlayPurpose::DragSelect, previous_mode);
         }
     }
 }
@@ -2079,6 +2146,9 @@ fn draw_cursor_glyph(hdc: HDC, rect: RECT, colour: COLORREF, enabled: bool, m: F
             SelectObject(hdc, HGDIOBJ(slash.0));
             let _ = MoveToEx(hdc, cx - s, cy + s, None);
             let _ = LineTo(hdc, cx + s, cy - s);
+            // Deselect before deleting, or DeleteObject fails
+            // and the pen leaks on every paint.
+            SelectObject(hdc, HGDIOBJ(pen.0));
             let _ = DeleteObject(HGDIOBJ(slash.0));
         }
         SelectObject(hdc, old_brush);
@@ -2568,6 +2638,14 @@ extern "system" fn selection_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             }
             WM_MOUSEMOVE => {
                 if let Some(drag) = inner.selection_drag {
+                    // A take may have started mid-gesture (e.g. R
+                    // while holding a handle): never commit a
+                    // resize while locked. Move drags continue.
+                    if matches!(drag.mode, DragMode::Resize(_)) && inner.state.resize_locked() {
+                        inner.selection_drag = None;
+                        let _ = ReleaseCapture();
+                        return LRESULT(0);
+                    }
                     let mut cursor = POINT::default();
                     let _ = GetCursorPos(&mut cursor);
                     let dx = cursor.x - drag.start_cursor.x;
@@ -3575,5 +3653,21 @@ impl Drop for FrameWindow {
             }
             drop(Box::from_raw(self.inner));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paint_keys_convert_to_dib_pixel_order() {
+        // Cyan clear key: COLORREF 0x00FFFF00 paints DIB pixel
+        // 0x0000FFFF, which the alpha conversion must recognise.
+        assert_eq!(CLEAR_KEY_PIXEL, 0x0000_FFFF);
+        // Magenta background key has equal red/blue bytes, so it
+        // is unchanged by the conversion.
+        assert_eq!(KEY_COLOUR_PIXEL, KEY_COLOUR.0);
+        assert_eq!(dib_pixel(rgb(1, 2, 3)), 0x0001_0203);
     }
 }

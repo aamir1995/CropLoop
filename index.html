@@ -61,8 +61,20 @@
 
       <!-- Gear-sheet section navigation: only within the sheet, never
            competing with capture. Hidden on the result card and the
-           welcome prompt. -->
-      <nav id="sheet-nav" class="sheet-nav" aria-label="Settings sections" hidden>
+           welcome prompt. "Last recording" is the route back to a
+           retained take after its card was closed; it is disabled
+           until a take exists. -->
+      <nav id="sheet-nav" class="sheet-nav" aria-label="CropLoop sections" hidden>
+        <button
+          type="button"
+          class="nav-btn"
+          id="nav-last-recording"
+          data-view="result"
+          title="No recording yet — record something first"
+          disabled
+        >
+          Last recording
+        </button>
         <button type="button" class="nav-btn" data-view="settings">Settings</button>
         <button type="button" class="nav-btn" data-view="help">Help</button>
         <button type="button" class="nav-btn" data-view="diagnostics">Diagnostics</button>
@@ -175,8 +187,9 @@
           <p id="result-hint" class="hint" hidden>
             Done and Record again discard the temporary recording file, so
             Smaller is no longer possible afterwards. Simply closing this card
-            keeps the take available when you reopen it. The GIF itself stays
-            in the save folder either way.
+            keeps the take available — reopen it any time from
+            <strong>Last recording</strong> in the gear sheet. The GIF itself
+            stays in the save folder either way.
           </p>
           <p id="result-status" class="status" role="status" aria-live="polite"></p>
         </main>
@@ -259,8 +272,10 @@
                 <code>Ctrl+Alt+Shift+P</code>. Hotkeys are registered only
                 during a recording, so they never clash with other apps the
                 rest of the time. With the toolbar or rectangle focused,
-                <kbd>R</kbd> records, <kbd>P</kbd> pauses/resumes,
-                <kbd>S</kbd> stops and <kbd>Esc</kbd> cancels or closes.
+                <kbd>R</kbd> records, <kbd>P</kbd> pauses/resumes and
+                <kbd>S</kbd> stops; <kbd>Esc</kbd> cancels a selection or
+                countdown, does nothing while recording, and closes CropLoop
+                when idle.
               </p>
               <div class="form-actions">
                 <button type="submit" id="save-settings" class="btn btn-primary">
@@ -331,10 +346,17 @@
                 and can be changed under Settings.
               </li>
               <li>
-                <strong>Cancel:</strong> <kbd>Esc</kbd> while recording
-                discards the take; <kbd>Esc</kbd> otherwise closes the
-                topmost surface. Arrow keys nudge the rectangle by 1&nbsp;px
-                (Shift: 10&nbsp;px) when it has focus.
+                <strong>Cancel:</strong> use the toolbar Cancel button to
+                discard a recording in progress. <kbd>Esc</kbd> never
+                discards a take: with the toolbar or rectangle focused it
+                cancels a selection or countdown, does nothing while
+                recording or paused, and closes CropLoop when idle; in this
+                window (gear sheet or result card) it simply closes the
+                window, keeping any recording
+                running and any finished take available under
+                <strong>Last recording</strong>. Arrow keys nudge the
+                rectangle by 1&nbsp;px (Shift: 10&nbsp;px) when it has
+                focus.
               </li>
               <li>
                 <strong>Quick settings:</strong> size preset (with file-size

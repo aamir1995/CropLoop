@@ -82,10 +82,10 @@ toolbar are the whole product during capture.
 
 1. Launch CropLoop. The desktop dims and a crosshair invites you to
    drag to select an area; the floating toolbar is present from the
-   start. If a previous region exists, it is restored instead, and
-   you can drag outside it (or use the toolbar's re-select control)
-   to select afresh. On first run a one-time prompt above the
-   toolbar says "Drag to select an area, then press Record", with a
+   start. If a previous region exists, it is restored instead; to
+   select afresh, choose **Mode → Re-select area…** on the toolbar
+   (dragging outside the rectangle does not start a new selection).
+   On first run a one-time prompt above the toolbar says "Drag to select an area, then press Record", with a
    don't-show-again option; it contains no settings and never
    blocks capture. Esc at startup exits cleanly, and relaunching
    while CropLoop is running raises the toolbar and rectangle.
@@ -146,14 +146,21 @@ never overwritten by accident.
 | Ctrl+Alt+Shift+P | Pause / resume | While recording only |
 | Ctrl+Alt+Shift+S | Stop | While recording only |
 | R / P / S | Record / pause-resume / stop | Toolbar or rectangle focused |
-| Esc | Cancel selection or countdown, close topmost surface, or exit at startup | — |
+| Esc | Cancel selection or countdown, or exit at startup | Native toolbar / rectangle / selection overlay |
+| Esc | Close the gear sheet or result card only (see note below) | Webview surface focused |
 | Arrow keys | Nudge rectangle 1 px (Shift: 10 px) | Rectangle focused |
 
 The pause/stop hotkeys are registered only while a recording is in
 progress and released when it stops, so they do not clash with your
 other apps the rest of the time. Both are configurable in the gear
-sheet. If another app already owns one of them, CropLoop reports the
-conflict and recording continues — use the toolbar buttons instead,
+sheet. Esc behaves differently by surface: on the native toolbar,
+rectangle or selection overlay it cancels the selection or
+countdown (or exits at startup), while in a webview surface (the
+gear sheet or result card) it only closes that surface. In
+particular, Esc in the gear sheet while recording or paused closes
+the sheet and preserves the recording — it does not cancel or
+discard the take. If another app already owns one of them,
+CropLoop reports the conflict and recording continues — use the toolbar buttons instead,
 or pick different hotkeys in the gear sheet (the ⚙ button on the
 toolbar).
 
@@ -178,7 +185,8 @@ trade-off. Check them before recording a large region.
 Rare settings live behind the gear (⚙) on the toolbar: save
 folder, ask-before-saving, hotkeys, the welcome-prompt toggle,
 help, copy diagnostics, and recovery offers for unfinished takes.
-The gear sheet closes back to the toolbar.
+The gear sheet closes back to the toolbar; Esc in the sheet closes
+it only, preserving any recording in progress.
 
 Tick **"Ask before saving"** in the gear sheet if you would rather
 choose the file each time: after Stop, a standard Windows save
@@ -245,6 +253,12 @@ Honest list for 0.2.0-beta.3:
   mid-range laptops still need beta measurements. The design budgets are in
   [PLAN.md](PLAN.md) §4; treat them as targets, not guarantees, for
   this beta.
+- **No per-control keyboard traversal on the native toolbar yet.**
+  Keyboard support there is the transport keys (R / P / S), Esc and
+  arrow-key nudging, with a focus ring around the whole toolbar and
+  tooltips on controls; there is no visual-row focus order reaching
+  individual controls such as the preset, frame-rate or gear
+  controls, so those need a pointer in this beta.
 - Hotkey conflicts, clipboard paste into various apps, relaunching
   CropLoop while recording, display disconnect/scale changes
   mid-recording, and very long recordings are implemented but not
@@ -289,14 +303,15 @@ version/build and display setup:
       straight to capture setup with no main window.
 - [ ] **Startup and drag-select:** desktop dims, crosshair drag
       creates the dotted rectangle with a live size readout,
-      releasing leaves handles for adjustment, dragging elsewhere
-      starts a new selection, Esc at startup exits cleanly, and the
+      releasing leaves handles for adjustment, **Mode → Re-select
+      area…** starts a new selection (dragging outside the rectangle
+      does not), Esc at startup exits cleanly, and the
       first-run prompt appears once (and not again after
       don't-show-again).
 - [ ] **Restored region:** quit and relaunch; the previous region
-      is restored rather than forcing a fresh drag, and re-select
-      still works. Relaunching while running raises the toolbar and
-      rectangle instead of opening a second recorder.
+      is restored rather than forcing a fresh drag, and **Mode →
+      Re-select area…** still works. Relaunching while running
+      raises the toolbar and rectangle instead of opening a second recorder.
 - [ ] **Rectangle handling:** move by the border, resize by corner
       and edge handles, arrow-key nudge (1 px, Shift 10 px),
       interior click-through into the app underneath, dotted border
@@ -329,7 +344,9 @@ version/build and display setup:
       region restored) and Delete all behave; Done/close keeps the
       saved file. Gear sheet settings (save folder,
       ask-before-saving, hotkeys, welcome toggle), help and copy
-      diagnostics work and close back to the toolbar.
+      diagnostics work and close back to the toolbar. With the gear
+      sheet open during a recording, Esc closes the sheet only and
+      the recording continues (it is not cancelled or discarded).
 - [ ] **Unsaved-take guard:** with an unsaved take present, Record
       (toolbar, hotkey and relaunch) is refused until Record again
       or Delete; cancelling a save dialogue keeps the take and

@@ -568,6 +568,77 @@ impl From<&Settings> for SettingsInfo {
     }
 }
 
+/// A field-scoped settings change: only the fields present are
+/// applied, merged by the controller into its current settings
+/// at the moment the change is processed. Writers never submit a
+/// whole record built from a possibly stale base, so a gear-sheet
+/// save (save folder / ask-first / hotkeys) cannot revert a newer
+/// toolbar choice (fps / quality / cursor), or vice versa —
+/// whichever order the two writers' changes arrive in, each one
+/// touches only its own fields. `onboarding_seen` is not
+/// patchable here; `set_onboarding_seen` owns it.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsPatch {
+    #[serde(default)]
+    pub fps: Option<u32>,
+    #[serde(default)]
+    pub quality: Option<String>,
+    #[serde(default)]
+    pub cursor_enabled: Option<bool>,
+    /// Outer `None`: field absent, keep the current folder.
+    /// `Some(None)`: explicit JSON null, clear back to the
+    /// default folder. `Some(Some(dir))`: set the folder.
+    #[serde(default, deserialize_with = "deserialize_present")]
+    pub save_dir: Option<Option<String>>,
+    #[serde(default)]
+    pub pause_hotkey: Option<String>,
+    #[serde(default)]
+    pub stop_hotkey: Option<String>,
+    #[serde(default)]
+    pub ask_first: Option<bool>,
+}
+
+/// Deserialize a present field as `Some(value)`, so an explicit
+/// JSON null stays distinguishable from an absent field (which
+/// `#[serde(default)]` fills with `None`).
+fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+impl SettingsPatch {
+    /// Apply only the fields this patch carries onto `info`
+    /// (the controller's current settings); every other field
+    /// keeps its current value.
+    fn apply_to(&self, info: &mut SettingsInfo) {
+        if let Some(fps) = self.fps {
+            info.fps = fps;
+        }
+        if let Some(quality) = &self.quality {
+            info.quality = quality.clone();
+        }
+        if let Some(cursor_enabled) = self.cursor_enabled {
+            info.cursor_enabled = cursor_enabled;
+        }
+        if let Some(save_dir) = &self.save_dir {
+            info.save_dir = save_dir.clone();
+        }
+        if let Some(pause_hotkey) = &self.pause_hotkey {
+            info.pause_hotkey = pause_hotkey.clone();
+        }
+        if let Some(stop_hotkey) = &self.stop_hotkey {
+            info.stop_hotkey = stop_hotkey.clone();
+        }
+        if let Some(ask_first) = self.ask_first {
+            info.ask_first = ask_first;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryInfo {
@@ -771,7 +842,7 @@ enum ControllerCmd {
     RecordAgain,
     CloseResult,
     DeleteTake(Sender<Result<(), String>>),
-    SaveSettings(SettingsInfo, Sender<Result<(), String>>),
+    SaveSettings(SettingsPatch, Sender<Result<(), String>>),
     ReexportSmaller,
     RetryEncode,
     RecoverTake(PathBuf, Sender<Result<(), String>>),
@@ -841,6 +912,22 @@ fn toolbar_state_for_phase(phase: Phase) -> ToolbarState {
         Phase::Paused => ToolbarState::Paused,
         Phase::Encoding => ToolbarState::Encoding,
         Phase::Idle | Phase::Result => ToolbarState::Idle,
+    }
+}
+
+/// Toolbar state to push on a show-only path (the webview closed;
+/// just re-show the frame), or `None` to leave the frame's state
+/// untouched. A delayed-start countdown lives only in the frame
+/// while the controller is still Idle/Result, so pushing Idle
+/// there would clear the countdown and kill its timer — closing
+/// the gear sheet mid-countdown must not cancel the recording
+/// that is about to start. Recording/paused/encoding still push
+/// their morph, so closing the webview mid-take keeps the
+/// pause/stop/progress controls (and the resize lock).
+fn show_only_toolbar_state(phase: Phase) -> Option<ToolbarState> {
+    match phase {
+        Phase::Recording | Phase::Paused | Phase::Encoding => Some(toolbar_state_for_phase(phase)),
+        Phase::Idle | Phase::Result => None,
     }
 }
 
@@ -1415,13 +1502,15 @@ impl Controller {
             ControllerCmd::DeleteTake(ack) => {
                 let _ = ack.send(self.delete_take());
             }
-            ControllerCmd::SaveSettings(info, ack) => {
-                let outcome = self.save_settings(info);
+            ControllerCmd::SaveSettings(patch, ack) => {
+                // Field-scoped patch, merged into the current
+                // settings here in the controller: a gear-sheet
+                // save can never revert a toolbar choice made
+                // after the sheet's snapshot was taken.
+                let outcome = self.save_settings_patch(patch);
                 if outcome.is_ok() {
-                    // Gear-sheet fps/quality/cursor edits (the
-                    // sheet owns only some fields today, but the
-                    // save replaces the whole record) must reach
-                    // the toolbar display.
+                    // Keep the toolbar display in step with the
+                    // persisted quick settings.
                     self.sync_toolbar_settings();
                 }
                 let _ = ack.send(outcome);
@@ -1654,10 +1743,10 @@ impl Controller {
     /// definitive save path, and revert the toolbar display to
     /// the persisted values when the save fails, so the toolbar
     /// never shows a value that was not saved.
-    fn apply_toolbar_setting(&mut self, patch: impl FnOnce(&mut SettingsInfo)) {
-        let mut info = SettingsInfo::from(&self.settings);
-        patch(&mut info);
-        if let Err(message) = self.save_settings(info) {
+    fn apply_toolbar_setting(&mut self, patch: impl FnOnce(&mut SettingsPatch)) {
+        let mut settings_patch = SettingsPatch::default();
+        patch(&mut settings_patch);
+        if let Err(message) = self.save_settings_patch(settings_patch) {
             self.report_error(&format!("quick setting not saved: {message}"));
             self.sync_toolbar_settings();
         }
@@ -1673,12 +1762,18 @@ impl Controller {
         }
     }
 
-    /// Show the frame in the state matching the current phase.
-    /// Used when the webview goes away mid-take: forcing Idle
-    /// there would unlock resize and drop pause/stop from the
-    /// toolbar while capture continues.
+    /// Re-show the frame when the webview goes away, without
+    /// disturbing whatever the frame is doing. Mid-take the
+    /// recording/paused/encoding morph is pushed (forcing Idle
+    /// would unlock resize and drop pause/stop while capture
+    /// continues); when Idle/Result nothing is pushed, because a
+    /// delayed-start countdown may be running in the frame and
+    /// pushing Idle would clear it and kill its timer. Showing
+    /// the shell alone does not reset its state.
     fn frame_show_current(&mut self) {
-        self.frame_set_toolbar_state(toolbar_state_for_phase(self.phase));
+        if let Some(state) = show_only_toolbar_state(self.phase) {
+            self.frame_set_toolbar_state(state);
+        }
         if self.frame_alive && !self.frame_closing {
             if let Some(frame) = &self.frame {
                 frame.show();
@@ -1787,15 +1882,15 @@ impl Controller {
                 }
             }
             FrameIntent::FpsChanged(fps) => {
-                self.apply_toolbar_setting(|info| info.fps = fps);
+                self.apply_toolbar_setting(|patch| patch.fps = Some(fps));
             }
             FrameIntent::QualityChanged(choice) => {
-                self.apply_toolbar_setting(|info| {
-                    info.quality = quality_name(quality_from_choice(choice)).to_string();
+                self.apply_toolbar_setting(|patch| {
+                    patch.quality = Some(quality_name(quality_from_choice(choice)).to_string());
                 });
             }
             FrameIntent::CursorChanged(cursor) => {
-                self.apply_toolbar_setting(|info| info.cursor_enabled = cursor);
+                self.apply_toolbar_setting(|patch| patch.cursor_enabled = Some(cursor));
             }
             FrameIntent::DelayChanged(delay_secs) => {
                 let mut candidate = self.shell;
@@ -2975,6 +3070,18 @@ impl Controller {
         }
     }
 
+    /// Merge a field-scoped patch into the controller's current
+    /// settings and persist the result. The merge happens here,
+    /// serialised with every other settings writer on the
+    /// controller thread, so a patch built from a stale snapshot
+    /// (gear sheet opened before a toolbar change) still cannot
+    /// overwrite fields it does not own.
+    fn save_settings_patch(&mut self, patch: SettingsPatch) -> Result<(), String> {
+        let mut info = SettingsInfo::from(&self.settings);
+        patch.apply_to(&mut info);
+        self.save_settings(info)
+    }
+
     fn save_settings(&mut self, info: SettingsInfo) -> Result<(), String> {
         let quality = parse_quality(&info.quality)
             .ok_or_else(|| format!("unknown quality {:?}", info.quality))?;
@@ -3769,18 +3876,21 @@ fn get_settings(shared: State<'_, Shared>) -> SettingsInfo {
     shared.snapshot().settings
 }
 
-/// Persist settings; they apply from the next recording.
-/// Resolves only with the actual outcome, like `recover_take`:
-/// `async` + no ack timeout, so a slow controller (busy behind a
-/// save dialogue, say) can never commit after the frontend has
-/// already reported failure and kept its older acknowledged
-/// settings as the base for the next patch. If the controller
-/// is gone the ack sender is dropped with the command and this
-/// rejects instead of hanging.
+/// Persist a field-scoped settings patch; it applies from the
+/// next recording. The controller merges the patch into its
+/// current settings, so fields the patch does not carry (the
+/// toolbar's fps/quality/cursor, say) keep their current values
+/// however stale the caller's snapshot was. Resolves only with
+/// the actual outcome, like `recover_take`: `async` + no ack
+/// timeout, so a slow controller (busy behind a save dialogue,
+/// say) can never commit after the frontend has already
+/// reported failure. If the controller is gone the ack sender
+/// is dropped with the command and this rejects instead of
+/// hanging.
 #[tauri::command(async)]
-fn save_settings(settings: SettingsInfo, shared: State<'_, Shared>) -> Result<(), String> {
+fn save_settings(patch: SettingsPatch, shared: State<'_, Shared>) -> Result<(), String> {
     let (ack_tx, ack_rx) = mpsc::channel();
-    shared.send(ControllerCmd::SaveSettings(settings, ack_tx));
+    shared.send(ControllerCmd::SaveSettings(patch, ack_tx));
     ack_rx
         .recv()
         .map_err(|_| "controller did not answer save_settings".to_string())?
@@ -4338,6 +4448,61 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&EncodeStatus::Ready).unwrap(),
             "\"ready\""
+        );
+    }
+
+    #[test]
+    fn settings_patch_merges_only_carried_fields() {
+        // Gear sheet opened at 10 fps, toolbar then chose 20 fps /
+        // Sharp / cursor off: a saving-options patch merged into
+        // the controller's current settings must keep the newer
+        // toolbar choices, not revert them from a stale base.
+        let current = Settings {
+            fps: 20,
+            quality: Quality::Sharp,
+            cursor_enabled: false,
+            save_dir: Some(PathBuf::from("/tmp/old")),
+            ..Settings::default()
+        };
+        let mut info = SettingsInfo::from(&current);
+        let patch: SettingsPatch = serde_json::from_str(r#"{"askFirst":true}"#).unwrap();
+        patch.apply_to(&mut info);
+        assert_eq!(info.fps, 20);
+        assert_eq!(info.quality, "Sharp");
+        assert!(!info.cursor_enabled);
+        assert!(info.ask_first);
+        // Absent saveDir keeps the current folder…
+        assert_eq!(info.save_dir.as_deref(), Some("/tmp/old"));
+        // …while an explicit null clears it to the default.
+        let patch: SettingsPatch = serde_json::from_str(r#"{"saveDir":null}"#).unwrap();
+        patch.apply_to(&mut info);
+        assert_eq!(info.save_dir, None);
+        // And a toolbar patch likewise leaves gear fields alone.
+        let patch: SettingsPatch = serde_json::from_str(r#"{"fps":10}"#).unwrap();
+        patch.apply_to(&mut info);
+        assert_eq!(info.fps, 10);
+        assert!(info.ask_first);
+    }
+
+    #[test]
+    fn closing_webview_preserves_frame_countdown() {
+        // Countdown lives only in the frame while the controller
+        // is Idle/Result: the show-only path must push nothing
+        // there (Idle would clear the countdown and kill its
+        // timer), while mid-take phases still push their morph.
+        assert_eq!(show_only_toolbar_state(Phase::Idle), None);
+        assert_eq!(show_only_toolbar_state(Phase::Result), None);
+        assert_eq!(
+            show_only_toolbar_state(Phase::Recording),
+            Some(ToolbarState::Recording)
+        );
+        assert_eq!(
+            show_only_toolbar_state(Phase::Paused),
+            Some(ToolbarState::Paused)
+        );
+        assert_eq!(
+            show_only_toolbar_state(Phase::Encoding),
+            Some(ToolbarState::Encoding)
         );
     }
 }
