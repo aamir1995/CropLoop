@@ -385,27 +385,29 @@ pub fn encode_spool_file(
     // metadata (all frames, before thinning, so a thinned-away
     // click frame still rings inside the kept frame covering
     // its moment); with no clicks recorded this is a pass-through.
-    let mut selected: Vec<(u64, u32, Vec<u8>)> = Vec::new();
-    if thin && contents.frames.len() > 1 {
-        let mut i = 0;
-        while i < contents.frames.len() {
-            let mut delay = delays[i];
-            if i + 1 < contents.frames.len() {
-                delay += delays[i + 1];
-            }
-            selected.push((
-                contents.frames[i].pts_cs,
-                delay,
-                contents.frames[i].bgra.clone(),
-            ));
-            i += 2;
-        }
-    } else {
-        for (frame, &delay) in contents.frames.iter().zip(&delays) {
-            selected.push((frame.pts_cs, delay, frame.bgra.clone()));
-        }
-    }
+    // Frame buffers are moved out of the spool contents, never
+    // cloned: holding the spool and a copy of every selected
+    // frame at once would double the encode peak for nothing.
     let clicks = click_highlight::collect_clicks(&contents.frames);
+    let frame_count = contents.frames.len();
+    let thinning = thin && frame_count > 1;
+    let mut selected: Vec<(u64, u32, Vec<u8>)> = Vec::with_capacity(if thinning {
+        frame_count.div_ceil(2)
+    } else {
+        frame_count
+    });
+    for (i, frame) in contents.frames.into_iter().enumerate() {
+        if thinning && i % 2 == 1 {
+            // Thinned away; its delay was merged into the kept
+            // frame before it, and its buffer drops here.
+            continue;
+        }
+        let mut delay = delays[i];
+        if thinning && i + 1 < frame_count {
+            delay += delays[i + 1];
+        }
+        selected.push((frame.pts_cs, delay, frame.bgra));
+    }
     let encode_frames = click_highlight::composite_frames(selected, &clicks, width, height);
     let frames_total = encode_frames.len() as u64;
 

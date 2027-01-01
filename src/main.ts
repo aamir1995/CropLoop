@@ -282,8 +282,29 @@ let deleteConfirmOpen = false;
 // Make-smaller choices expanded in the card, plus any extra
 // one-step re-exports still owed by a two-step choice (the
 // backend re-exports one step at a time; see startMakeSmaller).
+// The baseline is the result the in-flight step started from: a
+// step only earns the next one if it actually advanced that
+// result (see handleSmallerTransition), because the backend
+// keeps the current GIF unchanged when a re-export would not
+// shrink it — chaining blindly would just repeat the same step.
+interface SmallerBaseline {
+  gifPath: string;
+  spoolPath: string;
+  quality: Quality;
+  sizeBytes: number;
+  frames: number;
+  width: number;
+  height: number;
+  encodeStatus: EncodeStatus;
+}
 let smallerOpen = false;
 let pendingSmallerSteps = 0;
+let smallerBaseline: SmallerBaseline | null = null;
+let smallerSawEncoding = false;
+// Result signature for which no smaller option remains (a step
+// kept the GIF unchanged, or frames were already thinned):
+// estimates for it would promise a shrink that cannot happen.
+let smallerExhaustedSignature: string | null = null;
 let smallerSignature: string | null = null;
 let previewSrc = "";
 
@@ -435,7 +456,8 @@ function applyState(next: UiState): void {
   appliedStateSeq = Math.max(appliedStateSeq, next.stateSeq);
   const firstLoad = !loaded;
   const previousSeq = appliedViewSeq;
-  const wasEncoding = ui?.encoding ?? false;
+  const previous = ui;
+  const wasEncoding = previous?.encoding ?? false;
   ui = next;
   loaded = true;
   // Seed the acknowledged settings once; afterwards the fields
@@ -479,23 +501,27 @@ function applyState(next: UiState): void {
   for (const recovery of next.recovery) paintRecoveryItem(recovery.spoolPath);
   renderRecentErrors();
   el<HTMLInputElement>("#show-welcome").checked = !next.settings.onboardingSeen;
-  // A two-step Make smaller choice: when the first re-export
-  // settles ready, run the remaining step. Cancelling or failing
-  // drops the rest of the chain — the GIF on disk is whatever the
-  // last finished step made, and the card says so.
-  if (pendingSmallerSteps > 0) {
-    if (next.encodeStatus === "cancelled" || next.encodeStatus === "failed") {
-      pendingSmallerSteps = 0;
-    } else if (
+  // Make-smaller chain + result status follow state transitions,
+  // not just clicks: the persistent "Making a smaller GIF…"
+  // status must not outlive the encode it describes, and a
+  // status about a previous take must not greet the next one.
+  if (!handleSmallerTransition(next)) {
+    const settled =
       wasEncoding &&
       !next.encoding &&
-      next.encodeStatus === "ready" &&
-      next.result
-    ) {
-      const remaining = pendingSmallerSteps;
-      pendingSmallerSteps = 0;
-      startMakeSmaller(remaining);
-    }
+      (next.encodeStatus === "ready" ||
+        next.encodeStatus === "cancelled" ||
+        next.encodeStatus === "failed");
+    const recordingStarted =
+      (next.phase === "recording" || next.phase === "paused") &&
+      previous?.phase !== "recording" &&
+      previous?.phase !== "paused";
+    const takeReplaced =
+      !!previous?.result &&
+      !!next.result &&
+      previous.result.spoolPath !== next.result.spoolPath &&
+      !next.encoding;
+    if (settled || recordingStarted || takeReplaced) setResultStatus("");
   }
   // The welcome "don't show again" checkbox keeps its own state
   // (default ticked); it is persisted on toggle / Get started.
@@ -574,17 +600,89 @@ function smallestEstimate(result: ResultInfo): number {
   return result.sizeBytes * choices[choices.length - 1].factor;
 }
 
+/** Identity of one exact result, for the exhausted check: a new
+ * take (different spool) never inherits it, even at the same
+ * size and quality. */
+function resultSignature(result: ResultInfo): string {
+  return JSON.stringify([
+    result.gifPath,
+    result.spoolPath,
+    result.quality,
+    result.sizeBytes,
+    result.frames,
+    result.width,
+    result.height,
+  ]);
+}
+
+function smallerExhausted(result: ResultInfo | null): boolean {
+  return !!result && smallerExhaustedSignature === resultSignature(result);
+}
+
+function qualityRank(quality: Quality): number {
+  return quality === "Sharp" ? 2 : quality === "Balanced" ? 1 : 0;
+}
+
+/**
+ * Did a re-export step actually advance the result it started
+ * from? Progress is a quality step down, fewer frames (the
+ * thinning step), or a smaller picture — at no larger a file
+ * size. An unchanged result (the backend kept the current GIF
+ * because the re-export would not shrink it) and a larger file
+ * are both no progress: chaining the next step then would
+ * repeat the same step or compound a worse file. Equal size
+ * with a quality step down still counts — the next step is a
+ * different, stronger encode, not a repeat.
+ */
+function smallerStepProgressed(base: SmallerBaseline, result: ResultInfo): boolean {
+  return (
+    result.gifPath === base.gifPath &&
+    result.spoolPath === base.spoolPath &&
+    result.sizeBytes <= base.sizeBytes &&
+    (qualityRank(result.quality) < qualityRank(base.quality) ||
+      result.frames < base.frames ||
+      result.width < base.width ||
+      result.height < base.height)
+  );
+}
+
+/** The step returned the result it started from, untouched. */
+function smallerStepUnchanged(base: SmallerBaseline, result: ResultInfo): boolean {
+  return (
+    result.gifPath === base.gifPath &&
+    result.spoolPath === base.spoolPath &&
+    result.quality === base.quality &&
+    result.sizeBytes === base.sizeBytes &&
+    result.frames === base.frames &&
+    result.width === base.width &&
+    result.height === base.height
+  );
+}
+
+/** Drop any in-flight / owed Make smaller step without touching
+ * the status line (callers set the message that fits). */
+function abandonSmallerChain(): void {
+  pendingSmallerSteps = 0;
+  smallerBaseline = null;
+  smallerSawEncoding = false;
+}
+
 /** Rebuild the choice buttons only when what they show changes,
- * so state refreshes cannot drop keyboard focus mid-card. */
+ * so state refreshes cannot drop keyboard focus mid-card. The
+ * signature covers the whole result and the exhausted flag, so
+ * estimates are rebuilt — or removed — when either changes,
+ * not just when quality or size does. */
 function renderSmallerChoices(result: ResultInfo | null, disabled: boolean): void {
+  const exhausted = smallerExhausted(result);
   const signature = result
-    ? `${result.quality}|${result.sizeBytes}|${disabled}`
+    ? `${resultSignature(result)}|${disabled}|${exhausted}`
     : "none";
   if (signature === smallerSignature) return;
   smallerSignature = signature;
   const wrap = el<HTMLDivElement>("#smaller-choices");
   wrap.replaceChildren();
-  if (!result) return;
+  // No choices (and no estimates) when none can shrink this GIF.
+  if (!result || exhausted) return;
   for (const choice of smallerChoices(result.quality)) {
     const btn = document.createElement("button");
     btn.type = "button";
@@ -607,21 +705,137 @@ function renderSmallerChoices(result: ResultInfo | null, disabled: boolean): voi
 
 /**
  * Start making the GIF smaller by `steps` backend steps. The
- * first runs now; any extra step is owed when it settles ready
- * (applyState). Progress + Cancel show in this same panel.
+ * first runs now; any extra step is owed only if this one
+ * actually advances the result (handleSmallerTransition).
+ * Progress + Cancel show in this same panel. The baseline also
+ * guards the gap before the encoding snapshot arrives, when
+ * `ui.encoding` is still false and a second click could
+ * otherwise dispatch a duplicate step.
  */
 function startMakeSmaller(steps: number): void {
-  if (resultBusy || ui?.encoding || !ui?.result) return;
+  if (resultBusy || ui?.encoding || !ui?.result || smallerBaseline) return;
+  if (steps < 1 || smallerExhausted(ui.result)) return;
+  const { result } = ui;
+  const baseline: SmallerBaseline = {
+    gifPath: result.gifPath,
+    spoolPath: result.spoolPath,
+    quality: result.quality,
+    sizeBytes: result.sizeBytes,
+    frames: result.frames,
+    width: result.width,
+    height: result.height,
+    encodeStatus: ui.encodeStatus,
+  };
+  smallerBaseline = baseline;
+  smallerSawEncoding = false;
   smallerOpen = false;
   deleteConfirmOpen = false;
   pendingSmallerSteps = Math.max(0, steps - 1);
   setResultStatus("Making a smaller GIF…", "info", true);
   renderResult();
   void invoke("reexport_smaller").catch((err) => {
-    pendingSmallerSteps = 0;
+    // Only clear our own step; a newer one is not ours to drop.
+    if (smallerBaseline !== baseline) return;
+    abandonSmallerChain();
     setResultStatus(errorText(err), "error", true);
     renderResult();
   });
+}
+
+/**
+ * Follow an in-flight Make smaller step through backend state
+ * transitions. Returns true when it owned the result status
+ * (set or cleared it), so applyState's generic clearing stays
+ * out of the way.
+ *
+ * A step settles on a terminal status with real evidence it ran:
+ * encoding was seen, the result advanced past the baseline, or
+ * the terminal status differs from the one at dispatch. A ready
+ * snapshot with the unchanged result and none of that evidence
+ * may predate the dispatch, so it is not mistaken for a
+ * no-progress settle. Cancelling or failing drops the rest of
+ * the chain — the GIF on disk is whatever the last finished
+ * step made, and the cancelled / error sections say so, so the
+ * persistent "Making…" status is simply cleared.
+ */
+function handleSmallerTransition(next: UiState): boolean {
+  const base = smallerBaseline;
+  if (!base) return false;
+  if (next.encoding) smallerSawEncoding = true;
+
+  // A different take (or a new recording) means this chain is
+  // obsolete: never chain a step onto a GIF it did not start
+  // from, and do not leave its status behind for the new take.
+  const result = next.result;
+  if (
+    next.phase === "recording" ||
+    next.phase === "paused" ||
+    (result && (result.gifPath !== base.gifPath || result.spoolPath !== base.spoolPath))
+  ) {
+    abandonSmallerChain();
+    setResultStatus("");
+    return true;
+  }
+
+  const terminal =
+    !next.encoding &&
+    (next.encodeStatus === "ready" ||
+      next.encodeStatus === "cancelled" ||
+      next.encodeStatus === "failed");
+  if (!terminal) return false;
+  const progressed = !!result && smallerStepProgressed(base, result);
+  const evidence =
+    smallerSawEncoding || progressed || next.encodeStatus !== base.encodeStatus;
+  // Still owned: keep the "Making…" status until the step's own
+  // settle arrives, rather than letting generic clearing take it.
+  if (!evidence) return true;
+
+  const remaining = pendingSmallerSteps;
+  abandonSmallerChain();
+
+  if (next.encodeStatus !== "ready" || !result) {
+    setResultStatus("");
+    renderResult();
+    return true;
+  }
+
+  if (!progressed) {
+    // Same or larger: stop here rather than loop the same step.
+    // An unchanged result also proves the estimates wrong for
+    // this GIF, so they are removed and the choice disabled; a
+    // larger file at a lower quality may still shrink on a
+    // manual retry, so only the chain stops.
+    if (smallerStepUnchanged(base, result)) {
+      smallerExhaustedSignature = resultSignature(result);
+      setResultStatus(
+        `That didn't make it smaller, so your GIF was kept as it was (${formatBytes(result.sizeBytes)}).`,
+        "info",
+        true,
+      );
+    } else {
+      setResultStatus(
+        `That step made the file larger (${formatBytes(result.sizeBytes)}), so no further step was taken.`,
+        "info",
+        true,
+      );
+    }
+    renderResult();
+    return true;
+  }
+
+  // A thinning step (already the bottom quality) is the last
+  // one there is: repeating it would remake the same file, so
+  // its estimates come off the card with this result.
+  if (base.quality === "Small") {
+    smallerExhaustedSignature = resultSignature(result);
+  }
+  if (remaining > 0 && !smallerExhausted(result)) {
+    startMakeSmaller(remaining);
+  } else {
+    setResultStatus(`Smaller GIF ready — now ${formatBytes(result.sizeBytes)}.`, "success");
+    renderResult();
+  }
+  return true;
 }
 
 function renderResult(): void {
@@ -641,6 +855,10 @@ function renderResult(): void {
   const cancelledSection = el<HTMLElement>("#cancelled-section");
   const errorSection = el<HTMLElement>("#error-section");
   const hasTake = !!result || encodeStatus === "cancelled" || encodeStatus === "failed";
+  // No smaller option can shrink this exact GIF (see
+  // smallerExhaustedSignature): estimates come off the card and
+  // Make smaller disables instead of offering a futile re-export.
+  const exhausted = smallerExhausted(result);
 
   // Route back to the retained take from the gear panel:
   // collapsing the result panel keeps the take, so "Last
@@ -736,14 +954,21 @@ function renderResult(): void {
     // not an alarm, and Copy GIF stays right there either way.
     sizeBadge.hidden = false;
     sizeBadge.className = "badge badge-warning";
-    const estimate = `about ~${formatBytes(smallestEstimate(result))}`;
+    // The estimate is only shown while a smaller option exists;
+    // once exhausted the warning stands without promising one.
+    const estimate = exhausted
+      ? null
+      : `about ~${formatBytes(smallestEstimate(result))}`;
     sizeBadge.textContent =
       result.sizeBytes > 10 * MB
         ? `This is a very large GIF for sharing — many apps and sites ` +
-          `won't accept ${formatBytes(result.sizeBytes)}. Making it ` +
-          `smaller could bring it to ${estimate}.`
-        : `That's fairly large for sharing. If where it's going has a ` +
-          `size limit, making it smaller could bring it to ${estimate}.`;
+          `won't accept ${formatBytes(result.sizeBytes)}.` +
+          (estimate ? ` Making it smaller could bring it to ${estimate}.` : "")
+        : `That's fairly large for sharing.` +
+          (estimate
+            ? ` If where it's going has a size limit, making it ` +
+              `smaller could bring it to ${estimate}.`
+            : "");
   } else {
     sizeBadge.hidden = true;
     sizeBadge.textContent = "";
@@ -785,16 +1010,21 @@ function renderResult(): void {
   const fileActionDisabled = resultBusy || encoding;
   // Sub-sections belong to a settled result; encoding (or losing
   // the take) closes them rather than leaving them stale.
-  if (!result || encoding) {
+  if (!result || encoding || exhausted) {
     smallerOpen = false;
-    deleteConfirmOpen = false;
+    if (!result || encoding) deleteConfirmOpen = false;
   }
   const reexport = el<HTMLButtonElement>("#reexport");
   reexport.hidden = !result;
-  reexport.disabled = fileActionDisabled;
+  // Also disabled while a step is in flight but its encoding
+  // snapshot has not arrived yet (smallerBaseline), and when no
+  // smaller option remains for this GIF.
+  reexport.disabled = fileActionDisabled || !!smallerBaseline || exhausted;
+  if (exhausted) reexport.title = "No smaller option for this GIF";
+  else reexport.removeAttribute("title");
   reexport.setAttribute("aria-expanded", String(smallerOpen));
   el<HTMLElement>("#smaller-section").hidden = !smallerOpen || !result || encoding;
-  renderSmallerChoices(result, fileActionDisabled);
+  renderSmallerChoices(result, fileActionDisabled || !!smallerBaseline);
   for (const id of ["#copy-file", "#open-folder"]) {
     const btn = el<HTMLButtonElement>(id);
     btn.hidden = !result;
@@ -1095,7 +1325,7 @@ async function runResultAction(command: string, successMessage: string): Promise
   deleteConfirmOpen = false;
   smallerOpen = false;
   // Any other card action abandons a chained Make smaller.
-  pendingSmallerSteps = 0;
+  abandonSmallerChain();
   resultBusy = true;
   renderResult();
   try {
@@ -1198,7 +1428,8 @@ function wireEvents(): void {
   );
   el<HTMLButtonElement>("#cancel-encode").addEventListener("click", () => {
     if (cancelBusy) return;
-    // Cancelling also drops any chained Make smaller step.
+    // Cancelling drops any chained Make smaller step, but keeps
+    // the baseline so the cancelled settle clears the status.
     pendingSmallerSteps = 0;
     cancelBusy = true;
     renderResult();
@@ -1538,6 +1769,9 @@ async function init(): Promise<void> {
       listen<UiState>("ui-state-changed", (event) => applyState(event.payload)),
       listen<EncodeProgress>("encode-progress", (event) => {
         if (!ui) return;
+        // Progress is evidence a Make smaller step really ran,
+        // even if no full encoding snapshot was seen.
+        if (smallerBaseline) smallerSawEncoding = true;
         ui = {
           ...ui,
           encoding: true,

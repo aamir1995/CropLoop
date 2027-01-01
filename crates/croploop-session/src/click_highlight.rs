@@ -11,6 +11,14 @@
 //! split at 100 ms ring steps — total duration is preserved and
 //! the extra frames differ only in the ring, so the dirty-rect
 //! encoder writes them as small sub-rectangles.
+//!
+//! Clicks are bounded before compositing (see
+//! [`collect_clicks`]): the pending queue is capped while
+//! recording, but a long take — or a crafted spool — could
+//! otherwise carry an unbounded total, and every extra ring
+//! step in a split frame costs a full-frame buffer. Frames
+//! with no live ring, and the clean segment of a split frame,
+//! are moved into the output rather than cloned.
 
 use croploop_core::MIN_DELAY_CS;
 use croploop_encode::EncodeFrame;
@@ -20,6 +28,29 @@ use croploop_spool::SpoolFrame;
 pub(crate) const RING_LIFE_CS: u64 = 30;
 /// Ring redraw step when a long frame delay is split.
 const RING_STEP_CS: u64 = 10;
+/// Most clicks kept for one take. At the live-ring cap below a
+/// take gains at most ~27 rings a second, so this covers well
+/// past the default two-minute safety stop; beyond it, later
+/// clicks are dropped rather than growing without bound.
+const MAX_CLICKS: usize = 4096;
+/// Most rings alive at once. Eight simultaneous rings is
+/// already clutter; the cap also bounds the boundaries (hence
+/// split segments) any one moment can create.
+const MAX_LIVE_RINGS: usize = 8;
+/// Clicks this close in time (one ring step) and within
+/// [`COALESCE_RADIUS_PX`] of a kept click coalesce into it:
+/// their rings would overlap almost exactly, and click spam
+/// at one spot must not mint a ring step per click. A real
+/// double-click lands later than this and keeps its ring.
+const COALESCE_WINDOW_CS: u64 = RING_STEP_CS;
+const COALESCE_RADIUS_PX: i64 = 16;
+/// Kept clicks examined per new click when coalescing. In
+/// timestamp order the live-ring cap keeps the relevant
+/// suffix far shorter than this; the bound only bites on a
+/// spool whose timestamps run backwards, where missing a
+/// coalesce is harmless but scanning every kept click for
+/// every spammed click would not be.
+const CLICK_LOOKBACK: usize = 64;
 
 /// One recorded click: presentation time and region-relative
 /// point, as stored in spool overlay metadata.
@@ -30,21 +61,86 @@ pub(crate) struct ClickMark {
     pub y: i32,
 }
 
-/// Clicks carried by a spool's frames, in spool order. A click
-/// flag without a point (never written by this app) is ignored:
-/// there is nowhere to draw it.
+/// Clicks carried by a spool's frames, in timestamp order. A
+/// click flag without a point (never written by this app) is
+/// ignored: there is nowhere to draw it. The result is
+/// bounded and coalesced (see the `MAX_*`/`COALESCE_*`
+/// constants), however many click chunks the spool carries.
 pub(crate) fn collect_clicks(frames: &[SpoolFrame]) -> Vec<ClickMark> {
-    frames
-        .iter()
-        .filter_map(|frame| match (frame.overlay.click, frame.overlay.cursor) {
-            (true, Some((x, y))) => Some(ClickMark {
-                pts_cs: frame.pts_cs,
-                x,
-                y,
-            }),
-            _ => None,
-        })
-        .collect()
+    let mut kept = Vec::new();
+    for frame in frames {
+        if kept.len() >= MAX_CLICKS {
+            break;
+        }
+        if let (true, Some((x, y))) = (frame.overlay.click, frame.overlay.cursor) {
+            push_bounded_click(
+                &mut kept,
+                ClickMark {
+                    pts_cs: frame.pts_cs,
+                    x,
+                    y,
+                },
+            );
+        }
+    }
+    kept.sort_by_key(|click| click.pts_cs);
+    kept
+}
+
+/// The same bound applied to clicks handed straight to
+/// [`composite_frames`], so its segment count is bounded no
+/// matter where the clicks came from. Added memory is at
+/// most [`MAX_CLICKS`] marks, however long the input slice.
+fn bounded_clicks(clicks: &[ClickMark]) -> Vec<ClickMark> {
+    let mut kept = Vec::with_capacity(clicks.len().min(MAX_CLICKS));
+    for &click in clicks {
+        if kept.len() >= MAX_CLICKS {
+            break;
+        }
+        push_bounded_click(&mut kept, click);
+    }
+    kept.sort_by_key(|click| click.pts_cs);
+    kept
+}
+
+/// Keep `click` unless the total cap is reached, it coalesces
+/// into a recent nearby click, or [`MAX_LIVE_RINGS`] rings
+/// are already alive at its timestamp. Assumes clicks arrive
+/// in roughly timestamp order (spool order); a backwards
+/// spool can evade the live cap here, but [`bounded_clicks`]
+/// re-applies the bound in timestamp order before drawing.
+fn push_bounded_click(kept: &mut Vec<ClickMark>, click: ClickMark) {
+    if kept.len() >= MAX_CLICKS {
+        return;
+    }
+    let mut live = 0;
+    for prev in kept.iter().rev().take(CLICK_LOOKBACK) {
+        if prev.pts_cs > click.pts_cs {
+            continue;
+        }
+        let age_cs = click.pts_cs - prev.pts_cs;
+        if age_cs >= RING_LIFE_CS {
+            // In timestamp order every earlier click is older
+            // still, so none of them is live or coalescable.
+            break;
+        }
+        live += 1;
+        if age_cs < COALESCE_WINDOW_CS {
+            // i64 so crafted extreme coordinates cannot
+            // overflow the subtraction.
+            let dx = i64::from(click.x) - i64::from(prev.x);
+            let dy = i64::from(click.y) - i64::from(prev.y);
+            if dx.abs() <= COALESCE_RADIUS_PX
+                && dy.abs() <= COALESCE_RADIUS_PX
+                && dx * dx + dy * dy <= COALESCE_RADIUS_PX * COALESCE_RADIUS_PX
+            {
+                return;
+            }
+        }
+    }
+    if live < MAX_LIVE_RINGS {
+        kept.push(click);
+    }
 }
 
 /// Turn selected spool frames `(pts_cs, delay_cs, bgra)` into
@@ -52,12 +148,22 @@ pub(crate) fn collect_clicks(frames: &[SpoolFrame]) -> Vec<ClickMark> {
 /// this is a pass-through (no pixel copies). Delays always sum
 /// to the input delays, and no output delay is below
 /// [`MIN_DELAY_CS`] unless the input already was.
+///
+/// Pixel copies are kept to the minimum a split frame needs:
+/// an unsplit frame is drawn on in place and moved (ring or
+/// not), and a split frame moves its buffer into one segment
+/// — the first clean one when there is one — cloning only
+/// the extra segments each split creates. Clicks are
+/// bounded/coalesced first (see [`bounded_clicks`]), so the
+/// click list, and the segments any one click can mint, stay
+/// bounded however many clicks were recorded.
 pub(crate) fn composite_frames(
     selected: Vec<(u64, u32, Vec<u8>)>,
     clicks: &[ClickMark],
     width: u32,
     height: u32,
 ) -> Vec<EncodeFrame> {
+    let clicks = bounded_clicks(clicks);
     if clicks.is_empty() {
         return selected
             .into_iter()
@@ -70,27 +176,38 @@ pub(crate) fn composite_frames(
             .collect();
     }
     let mut out = Vec::with_capacity(selected.len());
-    for (start_cs, delay_cs, bgra) in selected {
-        let end_cs = start_cs + u64::from(delay_cs);
+    for (start_cs, delay_cs, mut bgra) in selected {
+        let end_cs = start_cs.saturating_add(u64::from(delay_cs));
+        // Only clicks live somewhere inside this frame can
+        // affect it; the sorted list makes that a window, so
+        // a frame far from every click costs no scan and no
+        // copy, however many clicks the take carries.
+        let relevant = relevant_clicks(&clicks, start_cs, end_cs);
+        if relevant.is_empty() {
+            out.push(EncodeFrame {
+                width,
+                height,
+                delay_cs,
+                bgra,
+            });
+            continue;
+        }
         // Split points inside this frame where the ring picture
         // changes: a click starting mid-frame (its own frame was
         // thinned away) and each 100 ms step of a live ring.
         let mut boundaries: Vec<u64> = Vec::new();
-        for click in clicks {
-            if click.pts_cs + RING_LIFE_CS <= start_cs || click.pts_cs >= end_cs {
-                continue;
-            }
+        for click in relevant {
+            let expiry = click.pts_cs.saturating_add(RING_LIFE_CS);
             let mut t = click.pts_cs;
-            while t < click.pts_cs + RING_LIFE_CS {
+            while t < expiry {
                 if t > start_cs && t < end_cs {
                     boundaries.push(t - start_cs);
                 }
-                t += RING_STEP_CS;
+                t = t.saturating_add(RING_STEP_CS);
             }
             // Ring expiry inside the frame also needs a boundary,
             // or the last ring step would be held for the whole
             // remaining delay (a frozen ring on a static tail).
-            let expiry = click.pts_cs + RING_LIFE_CS;
             if expiry > start_cs && expiry < end_cs {
                 boundaries.push(expiry - start_cs);
             }
@@ -110,24 +227,64 @@ pub(crate) fn composite_frames(
             }
         }
 
-        for (index, &offset) in offsets.iter().enumerate() {
-            let segment_end = offsets
-                .get(index + 1)
-                .copied()
-                .unwrap_or(u64::from(delay_cs));
-            let segment_delay = (segment_end - offset) as u32;
-            let segment_start = start_cs + offset;
-            let live: Vec<&ClickMark> = clicks
-                .iter()
-                .filter(|click| {
-                    segment_start >= click.pts_cs && segment_start - click.pts_cs < RING_LIFE_CS
-                })
-                .collect();
-            // Each segment owns its pixels (the ring differs per
-            // segment); the no-click pass-through above is the
-            // only path that moves frames without copying.
-            let mut pixels = bgra.clone();
-            for click in live {
+        if offsets.len() == 1 {
+            // No split: draw any live rings in place and move
+            // the buffer, clean or ringed.
+            for click in live_clicks(relevant, start_cs) {
+                draw_click_ring(
+                    &mut bgra,
+                    width,
+                    height,
+                    click.x,
+                    click.y,
+                    start_cs - click.pts_cs,
+                );
+            }
+            out.push(EncodeFrame {
+                width,
+                height,
+                delay_cs,
+                bgra,
+            });
+            continue;
+        }
+
+        // Split frame: each segment needs its own buffer, but
+        // the original can serve one of them. Prefer the first
+        // clean segment for the move (a clean segment should
+        // never need a copy made for it while the untouched
+        // original is at hand); with no clean segment the last
+        // ring segment is drawn in place instead. Segments
+        // after the moved clean one clone from it (it holds
+        // the untouched base pixels).
+        let segments: Vec<(u64, u32, std::ops::Range<usize>)> = offsets
+            .iter()
+            .enumerate()
+            .map(|(index, &offset)| {
+                let segment_end = offsets
+                    .get(index + 1)
+                    .copied()
+                    .unwrap_or(u64::from(delay_cs));
+                let live = live_range(relevant, start_cs.saturating_add(offset));
+                (offset, (segment_end - offset) as u32, live)
+            })
+            .collect();
+        let move_index = segments
+            .iter()
+            .position(|(_, _, live)| live.is_empty())
+            .unwrap_or(segments.len() - 1);
+        let out_start = out.len();
+        let mut base = Some(bgra);
+        for (index, (offset, segment_delay, live)) in segments.into_iter().enumerate() {
+            let segment_start = start_cs.saturating_add(offset);
+            let mut pixels = if index == move_index {
+                base.take().expect("base buffer moved exactly once")
+            } else if let Some(base) = &base {
+                base.clone()
+            } else {
+                out[out_start + move_index].bgra.clone()
+            };
+            for click in &relevant[live] {
                 draw_click_ring(
                     &mut pixels,
                     width,
@@ -146,6 +303,30 @@ pub(crate) fn composite_frames(
         }
     }
     out
+}
+
+/// Clicks live somewhere in `[start_cs, end_cs)`, from a
+/// timestamp-sorted list. A click expiring exactly at
+/// `start_cs` is already gone and excluded.
+fn relevant_clicks(clicks: &[ClickMark], start_cs: u64, end_cs: u64) -> &[ClickMark] {
+    let lo = clicks.partition_point(|click| click.pts_cs.saturating_add(RING_LIFE_CS) <= start_cs);
+    let hi = clicks.partition_point(|click| click.pts_cs < end_cs);
+    // `hi` can only fall behind `lo` when saturating addition
+    // pins an expiry at u64::MAX; that window is empty.
+    &clicks[lo..hi.max(lo)]
+}
+
+/// Range of `relevant` (timestamp-sorted) live at
+/// `segment_start`: started, and not yet expired.
+fn live_range(relevant: &[ClickMark], segment_start: u64) -> std::ops::Range<usize> {
+    let lo = relevant
+        .partition_point(|click| click.pts_cs.saturating_add(RING_LIFE_CS) <= segment_start);
+    let hi = relevant.partition_point(|click| click.pts_cs <= segment_start);
+    lo..hi
+}
+
+fn live_clicks(relevant: &[ClickMark], segment_start: u64) -> &[ClickMark] {
+    &relevant[live_range(relevant, segment_start)]
 }
 
 /// Blend one BGRA pixel toward an RGB colour by `alpha` (0..=1).
@@ -386,5 +567,192 @@ mod tests {
                 y: 40
             }]
         );
+    }
+
+    fn click_frame(pts_cs: u64, x: i32, y: i32) -> SpoolFrame {
+        SpoolFrame {
+            pts_cs,
+            bgra: Vec::new(),
+            overlay: OverlayMetadata {
+                cursor: Some((x, y)),
+                click: true,
+            },
+        }
+    }
+
+    #[test]
+    fn frames_are_moved_not_cloned_unless_a_ring_segment_needs_a_copy() {
+        // Pointer identity proves the move: a cloned buffer
+        // cannot share the still-live input allocation.
+        let (w, h) = (320, 180);
+        let base = solid(w, h, (40, 40, 40));
+        let clicks = [ClickMark {
+            pts_cs: 100,
+            x: 160,
+            y: 90,
+        }];
+
+        // Before the click, on it (unsplit: drawn in place),
+        // and exactly at expiry (already gone): all moved.
+        let before = base.clone();
+        let before_ptr = before.as_ptr();
+        let on_click = base.clone();
+        let on_click_ptr = on_click.as_ptr();
+        let at_expiry = base.clone();
+        let at_expiry_ptr = at_expiry.as_ptr();
+        let frames = composite_frames(
+            vec![
+                (0, 10, before),
+                (100, 10, on_click),
+                (100 + RING_LIFE_CS, 10, at_expiry),
+            ],
+            &clicks,
+            w,
+            h,
+        );
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0].bgra.as_ptr(), before_ptr);
+        assert_eq!(frames[0].bgra, base);
+        assert_eq!(frames[1].bgra.as_ptr(), on_click_ptr);
+        assert_ne!(frames[1].bgra, base, "ring drawn in place");
+        assert_eq!(frames[2].bgra.as_ptr(), at_expiry_ptr);
+        assert_eq!(frames[2].bgra, base, "expired ring is clean");
+
+        // Split static tail: the clean tail segment is the
+        // moved original; only the ring segments are clones.
+        let tail = base.clone();
+        let tail_ptr = tail.as_ptr();
+        let frames = composite_frames(vec![(100, 200, tail)], &clicks, w, h);
+        assert_eq!(frames.len(), 4);
+        for frame in &frames[..3] {
+            assert_ne!(frame.bgra.as_ptr(), tail_ptr);
+            assert_ne!(frame.bgra, base);
+        }
+        assert_eq!(frames[3].bgra.as_ptr(), tail_ptr);
+        assert_eq!(frames[3].bgra, base);
+
+        // Split with the clean segment first (click lands
+        // mid-frame): the clean segment is moved, the ring
+        // segment cloned — never the other way round.
+        let head = base.clone();
+        let head_ptr = head.as_ptr();
+        let inside = [ClickMark {
+            pts_cs: 10,
+            x: 160,
+            y: 90,
+        }];
+        let frames = composite_frames(vec![(0, 20, head)], &inside, w, h);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].bgra.as_ptr(), head_ptr);
+        assert_eq!(frames[0].bgra, base);
+        assert_ne!(frames[1].bgra.as_ptr(), head_ptr);
+        assert_ne!(frames[1].bgra, base);
+    }
+
+    #[test]
+    fn click_spam_coalesces_and_is_capped() {
+        // Same spot every centisecond: one ring per ring step,
+        // not one per click.
+        let frames: Vec<SpoolFrame> = (0..1000).map(|pts| click_frame(pts, 50, 50)).collect();
+        let clicks = collect_clicks(&frames);
+        assert_eq!(clicks.len(), 100);
+        assert!(clicks
+            .windows(2)
+            .all(|pair| pair[1].pts_cs - pair[0].pts_cs == RING_STEP_CS));
+
+        // Nearby within the window coalesces; far away, or
+        // after the window, does not.
+        let frames = vec![
+            click_frame(0, 100, 100),
+            click_frame(1, 105, 103),
+            click_frame(2, 300, 100),
+            click_frame(12, 102, 100),
+        ];
+        assert_eq!(
+            collect_clicks(&frames),
+            vec![
+                ClickMark {
+                    pts_cs: 0,
+                    x: 100,
+                    y: 100
+                },
+                ClickMark {
+                    pts_cs: 2,
+                    x: 300,
+                    y: 100
+                },
+                ClickMark {
+                    pts_cs: 12,
+                    x: 102,
+                    y: 100
+                },
+            ]
+        );
+
+        // Simultaneous clicks at distinct spots stop at the
+        // live-ring cap, however many arrive.
+        let frames: Vec<SpoolFrame> = (0..1000)
+            .map(|i| click_frame(10, (i % 50) * 32, (i / 50) * 32))
+            .collect();
+        assert_eq!(collect_clicks(&frames).len(), MAX_LIVE_RINGS);
+
+        // And the total is capped even when every click is
+        // legitimately spaced (one ring life apart, same spot).
+        let frames: Vec<SpoolFrame> = (0..(MAX_CLICKS as u64 + 500))
+            .map(|i| click_frame(i * RING_LIFE_CS, 50, 50))
+            .collect();
+        let clicks = collect_clicks(&frames);
+        assert_eq!(clicks.len(), MAX_CLICKS);
+        assert_eq!(
+            clicks[clicks.len() - 1].pts_cs,
+            (MAX_CLICKS as u64 - 1) * RING_LIFE_CS
+        );
+    }
+
+    #[test]
+    fn composite_bounds_spam_segments() {
+        // A click every centisecond inside one long static
+        // frame must not mint a segment per click: coalescing
+        // leaves one ring step per 100 ms, duration intact.
+        let (w, h) = (64, 48);
+        let base = solid(w, h, (40, 40, 40));
+        let clicks: Vec<ClickMark> = (0..10_000)
+            .map(|pts_cs| ClickMark {
+                pts_cs,
+                x: 32,
+                y: 24,
+            })
+            .collect();
+        let frames = composite_frames(vec![(0, 10_000, base)], &clicks, w, h);
+        assert_eq!(frames.len(), 1000);
+        assert!(frames.iter().all(|frame| frame.delay_cs == 10));
+        assert_eq!(
+            frames.iter().map(|frame| frame.delay_cs).sum::<u32>(),
+            10_000
+        );
+    }
+
+    #[test]
+    fn extreme_click_values_do_not_overflow() {
+        // Crafted coordinates at the i32 extremes must not
+        // overflow the coalesce distance, and a timestamp at
+        // the u64 edge must not overflow ring expiry.
+        let frames = vec![
+            click_frame(0, i32::MIN, i32::MIN),
+            click_frame(1, i32::MAX, i32::MAX),
+        ];
+        assert_eq!(collect_clicks(&frames).len(), 2);
+
+        let (w, h) = (64, 48);
+        let base = solid(w, h, (40, 40, 40));
+        let start = u64::MAX - 5;
+        let clicks = [ClickMark {
+            pts_cs: start,
+            x: 32,
+            y: 24,
+        }];
+        let frames = composite_frames(vec![(start, 10, base)], &clicks, w, h);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].delay_cs, 10);
     }
 }
