@@ -533,8 +533,11 @@ fn encode_spool_file_thin_preserves_duration() {
     )
     .unwrap();
     assert_eq!(full.duration, thin.duration);
-    assert_eq!(thin.frames, 20); // spool frame count
-                                 // Small scales 160x90 by 1/2.
+    assert_eq!(full.frames, 20);
+    // Thinning reports the frames actually selected, so the
+    // result card can recognise the step as progress.
+    assert_eq!(thin.frames, 10);
+    // Small scales 160x90 by 1/2.
     assert_eq!((thin.width, thin.height), (80, 45));
     assert_eq!(gif_dims(&thin.gif_path), (80, 45));
     s.discard_take().unwrap();
@@ -770,4 +773,66 @@ fn click_highlights_disabled_records_no_clicks() {
     let contents = read_spool_file(s.spool_path().unwrap()).unwrap();
     assert!(contents.frames.iter().all(|f| !f.overlay.click));
     assert_eq!(contents.frames.len(), 10);
+}
+
+#[test]
+fn overlay_chunks_do_not_shift_timing_or_thinning() {
+    // Click overlays between pixel frames are metadata only:
+    // encode duration and frame counts match the same take
+    // without clicks, thinned or not.
+    let dir = TempDir::new("overlay-timing");
+    let (mut s, _log) = session(&dir, synthetic(100, None), |_| {});
+    s.start(Region::new(0, 0, 160, 90)).unwrap();
+    for _ in 0..10 {
+        pump_n(&mut s, 1);
+        s.note_click(80, 45);
+    }
+    pump_n(&mut s, 10);
+    s.stop().unwrap();
+    let spool = s.spool_path().unwrap().to_path_buf();
+    let contents = read_spool_file(&spool).unwrap();
+    assert!(contents.frames.iter().any(|f| f.overlay_only));
+    let full = encode_spool_file(
+        &spool,
+        &dir.path().join("full.gif"),
+        Quality::Small,
+        false,
+        &mut |_, _| true,
+    )
+    .unwrap();
+    let thin = encode_spool_file(
+        &spool,
+        &dir.path().join("thin.gif"),
+        Quality::Small,
+        true,
+        &mut |_, _| true,
+    )
+    .unwrap();
+    assert_eq!(full.frames, 20);
+    assert_eq!(thin.frames, 10);
+    assert_eq!(full.duration, thin.duration);
+    s.discard_take().unwrap();
+}
+
+#[test]
+fn overlay_write_failure_stops_capture_and_saves_take() {
+    let dir = TempDir::new("overlay-write-fail");
+    let (mut s, log) = session(&dir, synthetic(100, None), |_| {});
+    s.start(Region::new(0, 0, 160, 90)).unwrap();
+    pump_n(&mut s, 5);
+    s.note_click(80, 45);
+    s.fail_overlay_write = Some("disk full".to_string());
+    // The pump that flushes the click stops capture instead of
+    // erroring repeatedly while recording continues.
+    s.pump(Duration::from_millis(50)).unwrap();
+    assert_eq!(s.state(), SessionState::Encoding);
+    assert!(has_event(&log, |e| matches!(
+        e,
+        SessionEvent::SpoolStop(m) if m.contains("disk full")
+    )));
+    // Further pumps are no-ops and the take so far encodes.
+    s.pump(Duration::from_millis(50)).unwrap();
+    let result = s.encode(&mut |_, _| true).unwrap();
+    assert!(result.frames >= 5);
+    assert_eq!(result.stop_reason, "spool_error");
 }

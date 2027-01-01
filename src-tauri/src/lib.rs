@@ -3239,6 +3239,14 @@ impl Controller {
                     self.begin_encode();
                 }
             }
+            SessionEvent::SpoolStop(message) => {
+                self.report_error(&format!(
+                    "recording stopped ({message}); saving the take so far"
+                ));
+                if matches!(self.phase, Phase::Recording | Phase::Paused) {
+                    self.begin_encode();
+                }
+            }
             SessionEvent::EncodeProgress {
                 frames_done,
                 frames_total,

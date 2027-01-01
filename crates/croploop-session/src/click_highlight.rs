@@ -553,6 +553,7 @@ mod tests {
             pts_cs,
             bgra: Vec::new(),
             overlay: OverlayMetadata { cursor, click },
+            overlay_only: true,
         };
         let frames = vec![
             frame(0, Some((1, 2)), false),
@@ -577,6 +578,7 @@ mod tests {
                 cursor: Some((x, y)),
                 click: true,
             },
+            overlay_only: true,
         }
     }
 

@@ -393,6 +393,10 @@ pub struct SpoolFrame {
     pub pts_cs: u64,
     pub bgra: Vec<u8>,
     pub overlay: OverlayMetadata,
+    /// True for an overlay chunk surfaced as a canvas copy: it
+    /// carries metadata only and must not count as a pixel frame
+    /// for timing, thinning or frame counts at encode time.
+    pub overlay_only: bool,
 }
 
 /// Result of reading (possibly recovering) a spool.
@@ -465,6 +469,7 @@ pub fn read_spool_bytes(data: &[u8]) -> Result<SpoolContents, SpoolError> {
                     pts_cs: chunk.pts_cs,
                     bgra: canvas.clone(),
                     overlay,
+                    overlay_only: true,
                 });
             }
             ChunkKind::Keyframe | ChunkKind::DirtyRect => {
@@ -528,6 +533,7 @@ pub fn read_spool_bytes(data: &[u8]) -> Result<SpoolContents, SpoolError> {
                     pts_cs: chunk.pts_cs,
                     bgra: canvas.clone(),
                     overlay,
+                    overlay_only: false,
                 });
             }
         }
