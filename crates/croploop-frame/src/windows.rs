@@ -61,12 +61,13 @@ use crate::{
     drag_region, elapsed_tag_rect, finalise_drag_region, format_elapsed, format_size_readout,
     fullscreen_warning, handle_hit_rects, handle_rects, hit_zone, intersect_region,
     normalise_delay, nudge_region, pick_window_candidate, place_toolbar, preset_menu_label,
-    quality_menu_label, resize_region_clamped, size_readout_rect, toolbar_layout,
-    toolbar_row_position, toolbar_top_strip_height, toolbar_window_height, toolbar_window_position,
-    transition, window_pick_region, window_rect, CaptureMode, CountdownTick, CountdownTimer, Edge,
-    FrameCallback, FrameConfig, FrameError, FrameEvent, FrameIntent, FrameMetrics, FrameState,
-    QualityChoice, ToolbarControl, ToolbarDisplay, ToolbarSettings, ToolbarState, Zone,
-    DELAY_OPTIONS, FPS_OPTIONS, MIN_REGION, PRESETS, WM_APP_SHOW,
+    quality_menu_label, resize_region_clamped, select_toolbar_work_area, size_readout_rect,
+    toolbar_anchor_point, toolbar_layout, toolbar_row_position, toolbar_top_strip_height,
+    toolbar_window_height, toolbar_window_position, transition, window_pick_region, window_rect,
+    CaptureMode, CountdownTick, CountdownTimer, Edge, FrameCallback, FrameConfig, FrameError,
+    FrameEvent, FrameIntent, FrameMetrics, FrameState, QualityChoice, ToolbarControl,
+    ToolbarDisplay, ToolbarSettings, ToolbarState, Zone, DELAY_OPTIONS, FPS_OPTIONS, MIN_REGION,
+    PRESETS, WM_APP_SHOW,
 };
 
 const WM_APP_APPLY_SIZE: u32 = WM_APP + 1;
@@ -366,6 +367,19 @@ struct Inner {
     /// it shifted down once the strip expires. Only explicit
     /// placement (launch, dragging) changes this.
     toolbar_row: (i32, i32),
+    /// Work area the toolbar is anchored to, tracked
+    /// explicitly rather than re-derived from the row on
+    /// every sync: an oversized toolbar (wider than its
+    /// monitor at high scaling) is centred on the anchor, so
+    /// its displayed top-left sits on a neighbour, and
+    /// re-deriving the anchor from the row or window could
+    /// flip placement to that neighbour and bounce between
+    /// monitors as the width morphs or DPI rescales. Only
+    /// explicit placement (launch, dragging across monitors)
+    /// changes this; sync re-derives it only if it no longer
+    /// matches an enumerated work area (monitor removed,
+    /// taskbar resized).
+    toolbar_anchor_work: Option<Region>,
     has_region: bool,
     selection_visible: bool,
     dark: bool,
@@ -984,22 +998,32 @@ fn sync_toolbar(inner: &mut Inner) {
     // the work area, so a toast clamped at the top edge pushes
     // the displayed row down temporarily without moving the
     // intended row it returns to when the toast expires.
-    // The owning work area is selected from the row anchor
-    // alone, not the window centre: morphing between narrow
+    // The owning work area is the tracked anchor, not the
+    // window centre or size: morphing between narrow
     // (countdown) and wide (idle) widths, or rescaling on a
     // mixed-DPI monitor, must not move the computed centre
     // across a monitor boundary and bounce the toolbar
-    // between work areas. Dragging still crosses monitors —
-    // it adopts the clamped row on the destination monitor,
-    // which then anchors placement there.
+    // between work areas. That matters most when the toolbar
+    // is wider than the anchor monitor (centred on it, spill
+    // split both sides): re-deriving the anchor from the
+    // displayed window could flip to a neighbour. Dragging
+    // still crosses monitors — it moves the anchor to the
+    // destination monitor. The anchor is re-derived from the
+    // row only when it no longer matches an enumerated work
+    // area (launch, monitor removed, taskbar resized).
     let work_areas = monitor_work_areas();
+    let anchor = match inner.toolbar_anchor_work {
+        Some(work) if work_areas.contains(&work) => Some(work),
+        _ => select_toolbar_work_area(inner.toolbar_row, &work_areas),
+    };
+    inner.toolbar_anchor_work = anchor;
     inner.toolbar_pos = place_toolbar(
         inner.toolbar_row,
         inner.toolbar_metrics,
         inner.toast.is_some(),
         inner.welcome,
         (width, height),
-        &work_areas,
+        anchor.as_slice(),
     )
     .unwrap_or_else(|| {
         // Enumeration returned nothing (should not happen):
@@ -3056,11 +3080,19 @@ extern "system" fn toolbar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
                     // Dragging is explicit placement: adopt the
                     // clamped row as the intended row, so a
                     // strip expiring afterwards keeps the row
-                    // where it was dragged to. A move message
+                    // where it was dragged to, and move the
+                    // anchor to the monitor under the centre.
+                    // The adopted point is clamped inside that
+                    // work area: an oversized toolbar centred
+                    // on it displays with its top-left on a
+                    // neighbour, and adopting that point would
+                    // re-anchor placement there. A move message
                     // with no cursor movement yet (a click) does
                     // not adopt a clamp-displaced row.
                     if inner.toolbar_drag.is_some_and(|drag| drag.2) {
-                        inner.toolbar_row = inner.displayed_row_position();
+                        inner.toolbar_anchor_work = Some(work);
+                        inner.toolbar_row =
+                            toolbar_anchor_point(inner.displayed_row_position(), work);
                     }
                     sync_toolbar(inner);
                 } else {
@@ -3097,7 +3129,18 @@ extern "system" fn toolbar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
                     // at the grab row still adopts that row.
                     if moved {
                         let intended_before = inner.row_position();
-                        inner.toolbar_row = inner.displayed_row_position();
+                        // Clamp the adopted point inside the
+                        // anchor work area (see the drag-move
+                        // adoption): the persisted position must
+                        // re-select the same anchor next launch
+                        // even when an oversized toolbar displays
+                        // centred with its top-left on a neighbour.
+                        inner.toolbar_row = match inner.toolbar_anchor_work {
+                            Some(work) => {
+                                toolbar_anchor_point(inner.displayed_row_position(), work)
+                            }
+                            None => inner.displayed_row_position(),
+                        };
                         if inner.row_position() != start_row
                             || inner.row_position() != intended_before
                         {
@@ -3463,6 +3506,7 @@ impl FrameWindow {
                 // position before the first sync.
                 toolbar_pos: config.toolbar_position.unwrap_or((0, 0)),
                 toolbar_row: config.toolbar_position.unwrap_or((0, 0)),
+                toolbar_anchor_work: None,
                 has_region: config.restored_region,
                 selection_visible: true,
                 dark: false,
@@ -3608,6 +3652,11 @@ impl FrameWindow {
             refresh_theme(inner_ref);
             if config.toolbar_position.is_none() {
                 let work = monitor_areas(inner_ref.hwnd_selection).1;
+                // First placement anchors to the selection
+                // monitor's work area, even if an oversized
+                // toolbar centred on it displays with its
+                // top-left on a neighbour.
+                inner_ref.toolbar_anchor_work = Some(work);
                 let size = inner_ref.toolbar_size();
                 inner_ref.toolbar_pos =
                     default_toolbar_position(work, size, inner_ref.toolbar_metrics);
@@ -3646,8 +3695,15 @@ impl FrameWindow {
             }
             // Settle the intended row from the launch placement
             // above; from here syncs clamp only the placed
-            // window position, never this row.
-            inner_ref.toolbar_row = inner_ref.displayed_row_position();
+            // window position, never this row. With a launch
+            // anchor set, clamp the settled point inside it so
+            // an oversized toolbar centred on the anchor does
+            // not settle (or later persist) a row point on a
+            // neighbour.
+            inner_ref.toolbar_row = match inner_ref.toolbar_anchor_work {
+                Some(work) => toolbar_anchor_point(inner_ref.displayed_row_position(), work),
+                None => inner_ref.displayed_row_position(),
+            };
             sync_all(inner_ref);
             Ok(Self {
                 inner,

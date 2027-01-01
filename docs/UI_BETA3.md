@@ -119,8 +119,12 @@ control, and a drag handle at the left end. Idle layout:
   handles where it can. It can be dragged across monitors:
   while dragging, the clamp switches to the work area of
   whichever monitor the toolbar's centre is over, so it ends
-  up wholly inside that monitor. Outside a drag, placement is
-  anchored on the row's top-left, so morphing between narrow
+  up wholly inside that monitor — unless the toolbar is wider
+  than that work area (small monitor, high scaling), when it
+  is centred on the work area instead, spilling equally on
+  both sides so the anchor monitor keeps the largest share
+  of the window. Outside a drag, placement is anchored on
+  the tracked anchor work area, so morphing between narrow
   and wide layouts (countdown vs idle) or rescaling on a
   mixed-DPI monitor re-clamps within the same work area
   instead of bouncing between monitors. It stays always on
@@ -173,9 +177,11 @@ dialogue releases the controls and keeps the offer.
 
 ## Keyboard and accessibility
 
-- Native surfaces (toolbar, rectangle, selection overlay): R
-  record, P pause/resume, S stop, and Esc first closes the
-  custom-size entry if that is open — even with the toolbar or
+- Native toolbar and rectangle: R record, P pause/resume,
+  S stop. While the selection overlay is open those keys do
+  nothing — the overlay takes Esc only (cancelling the
+  selection). Esc first closes the custom-size
+  entry if that is open — even with the toolbar or
   rectangle focused and no selection or countdown running, Esc
   then closes the entry instead of quitting. Otherwise Esc
   cancels the selection or countdown; when idle (toolbar or
@@ -220,8 +226,9 @@ the new shell:
 
 - Record is rejected while an unsaved spool-only take exists
   in the current process, however the intent was queued
-  (toolbar, hotkey, relaunch while running); explicit Record
-  again / Delete are the discard paths. After a full restart
+  (toolbar button or R key); explicit Record again / Delete
+  are the discard paths. Relaunching while running only
+  raises the shell — it never queues a Record. After a full restart
   the spool is a recovery offer and does not block recording.
 - The toolbar stays locked while a save dialogue is open,
   including Retry and recovery dialogues; cancelling never deletes

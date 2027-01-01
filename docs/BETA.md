@@ -166,7 +166,9 @@ blocked — recover or discard the offer when you are ready.
 | Esc | First press leaves a focused input, or cancels an armed Delete/recovery-discard confirmation, without closing; otherwise close the gear sheet or result card only — except while encoding, when it goes to (or stays on) the result card, and when the shell was already closed with the card open, when closing the card quits CropLoop (see note below) | Webview surface focused |
 | Arrow keys | Nudge rectangle 1 px (Shift: 10 px) | Rectangle focused |
 
-The pause/stop hotkeys are registered only while a recording is in
+While the selection overlay is open, R/P/S do nothing; the
+overlay takes Esc only, cancelling the selection. The
+pause/stop hotkeys are registered only while a recording is in
 progress and released when it stops, so they do not clash with your
 other apps the rest of the time. Both are configurable in the gear
 sheet. Esc behaves differently by surface: on the native toolbar,
@@ -401,7 +403,11 @@ version/build and display setup:
       clamp switches to that monitor's work area and the toolbar
       ends up wholly inside it (it does not straddle the edge,
       and it is not confined to the monitor where the drag
-      started). Its last position is remembered as a single
+      started). Exception: a toolbar wider than that work area
+      (small monitor, high scaling) cannot fit, so it is
+      centred on the work area instead, spilling equally on
+      both sides; it should stay centred on that monitor as it
+      morphs narrow/wide, not jump to a neighbour. Its last position is remembered as a single
       position, not one per monitor, and on relaunch it is
       restored clamped into the work area of the monitor
       containing (or nearest) that position,
@@ -442,12 +448,15 @@ version/build and display setup:
       sheet open during a recording, Esc closes the sheet only and
       the recording continues (it is not cancelled or discarded).
 - [ ] **Unsaved-take guard:** with an unsaved take present in
-      the current session, Record (toolbar, hotkey, and
-      relaunching while CropLoop is still running) is refused
-      until Retry, Done, Record again or Discard resolves it
-      (merely closing the card does not); cancelling a save
-      dialogue keeps the take and unlocks the toolbar. After
-      fully quitting and restarting, Record is not refused:
+      the current session, Record (toolbar button or R key)
+      is refused until Retry, Done, Record again or Discard
+      resolves it (merely closing the card does not);
+      cancelling a save dialogue keeps the take and unlocks
+      the toolbar. Relaunching while CropLoop is still
+      running only raises the toolbar and rectangle — it does
+      not start (or attempt) a recording, so there is no
+      relaunch Record to refuse. After fully
+      quitting and restarting, Record is not refused:
       the kept recording appears as a recovery offer in the
       gear sheet instead.
 - [ ] **File size unchanged:** a 1920×1080 recording of similar

@@ -981,10 +981,51 @@ pub fn default_toolbar_position(work: Region, size: (i32, i32), m: FrameMetrics)
 }
 
 /// Keep the toolbar fully inside the work area where it fits.
+/// On an axis where it does not fit (a wide toolbar at high
+/// scaling on a small monitor), centre it on the work area so
+/// the spill is split equally on both sides instead of all
+/// landing on one neighbour: aligning to the start edge puts
+/// more than half the window on the neighbouring monitor once
+/// the toolbar is over twice the work area's width, and the
+/// OS then treats that neighbour as the window's monitor
+/// (rescaling it for that monitor's DPI), which can bounce
+/// placement between monitors as the width morphs. Centred,
+/// the anchor work area stays fully covered and no single
+/// neighbour holds more of the window than the anchor until
+/// the toolbar is over three times the work area's width.
 pub fn clamp_toolbar_position(pos: (i32, i32), size: (i32, i32), work: Region) -> (i32, i32) {
-    let max_x = work.x + (work.width as i32 - size.0).max(0);
-    let max_y = work.y + (work.height as i32 - size.1).max(0);
-    (pos.0.clamp(work.x, max_x), pos.1.clamp(work.y, max_y))
+    let axis = |value: i32, extent: i32, start: i32, span: u32| -> i32 {
+        let span = span as i32;
+        if extent >= span {
+            // Oversized on this axis: centre on the work area,
+            // ignoring the requested position, so placement is
+            // a fixed point however the size morphs.
+            start + (span - extent) / 2
+        } else {
+            value.clamp(start, start + span - extent)
+        }
+    };
+    (
+        axis(pos.0, size.0, work.x, work.width),
+        axis(pos.1, size.1, work.y, work.height),
+    )
+}
+
+/// Row anchor point to adopt/persist for a displayed row in
+/// `work`: the point clamped inside the work area. An
+/// oversized toolbar is centred on its anchor work area, so
+/// its displayed top-left sits outside that area (on a
+/// neighbour); adopting or persisting that point verbatim
+/// would re-anchor placement to the neighbour on the next
+/// sync or launch. The clamped point keeps selecting `work`,
+/// and placement re-centres the oversized axis from it.
+pub fn toolbar_anchor_point(row_position: (i32, i32), work: Region) -> (i32, i32) {
+    (
+        row_position.0.clamp(work.x, work.x + work.width as i32 - 1),
+        row_position
+            .1
+            .clamp(work.y, work.y + work.height as i32 - 1),
+    )
 }
 
 /// Toolbar window height including the optional strips: toast
@@ -1075,7 +1116,12 @@ pub fn select_toolbar_work_area(row_position: (i32, i32), work_areas: &[Region])
 /// the row anchor selects. Size changes (state morphs, DPI
 /// rescale) re-clamp within that same work area instead of
 /// re-selecting a monitor, so they cannot bounce the toolbar
-/// between mixed-DPI monitors.
+/// between mixed-DPI monitors. A toolbar wider than the work
+/// area is centred on it (see [`clamp_toolbar_position`]), so
+/// even at over twice the work area's width the anchor keeps
+/// the largest share of the window; callers that track the
+/// anchor work area explicitly (rather than re-deriving it
+/// from the row) keep that anchor across morphs regardless.
 pub fn place_toolbar(
     row_position: (i32, i32),
     m: FrameMetrics,
@@ -2146,6 +2192,68 @@ mod tests {
             Some(left)
         );
         assert_eq!(select_toolbar_work_area(row, &[]), None);
+    }
+
+    #[test]
+    fn toolbar_wider_than_twice_anchor_stays_centred_on_anchor() {
+        // Small anchor monitor between two neighbours; at high
+        // scaling the idle toolbar is 2.5x the anchor's width.
+        // Aligning to the anchor's left edge (the old clamp)
+        // would put 960 px on the right neighbour against
+        // 640 px on the anchor, so the OS would treat the
+        // neighbour as the window's monitor and rescale for
+        // its DPI — and the narrower countdown width could
+        // then flip the majority back, bouncing placement.
+        let left = Region::new(-1920, 0, 1920, 1040);
+        let anchor = Region::new(0, 0, 640, 1040);
+        let right = Region::new(640, 0, 1920, 1040);
+        let work_areas = [left, anchor, right];
+        let row = (100, 900);
+        let m = FrameMetrics::default();
+        assert_eq!(select_toolbar_work_area(row, &work_areas), Some(anchor));
+        // Centred on the anchor: spill split equally, anchor
+        // fully covered, no neighbour holds more than it.
+        let wide = place_toolbar(row, m, false, false, (1600, 48), &work_areas);
+        assert_eq!(wide, Some((-480, 900)));
+        let overlap = |work: Region| -> i32 {
+            let x = wide.unwrap().0;
+            (x + 1600).min(work.x + work.width as i32) - x.max(work.x)
+        };
+        assert_eq!(overlap(anchor), 640);
+        assert!(overlap(left) <= overlap(anchor));
+        assert!(overlap(right) <= overlap(anchor));
+        // Fixed point across morphs: narrow countdown width
+        // clamps inside the anchor, wide idle width re-centres
+        // on it, and repeating either placement is stable.
+        assert_eq!(
+            place_toolbar(row, m, false, false, (300, 48), &work_areas),
+            Some((100, 900))
+        );
+        assert_eq!(
+            place_toolbar(row, m, false, false, (1600, 48), &work_areas),
+            wide
+        );
+        // The displayed top-left of the centred window sits on
+        // the left neighbour; the anchor point adopted from it
+        // (drag end, persistence) must still select the anchor,
+        // and placing from that point re-centres identically.
+        let adopted = toolbar_anchor_point(wide.unwrap(), anchor);
+        assert_eq!(adopted, (0, 900));
+        assert_eq!(select_toolbar_work_area(adopted, &work_areas), Some(anchor));
+        assert_eq!(
+            place_toolbar(adopted, m, false, false, (1600, 48), &work_areas),
+            wide
+        );
+        // Oversized on the vertical axis centres the same way;
+        // a fitting axis still clamps to the requested spot.
+        assert_eq!(
+            clamp_toolbar_position((100, 900), (300, 2600), anchor),
+            (100, -780)
+        );
+        assert_eq!(
+            clamp_toolbar_position((-50, 5000), (720, 48), Region::new(0, 0, 1920, 1040)),
+            (0, 992)
+        );
     }
 
     #[test]
