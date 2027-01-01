@@ -1839,6 +1839,7 @@ mod stub {
         pub fn overlay_raw_handle(&self) -> isize {
             0
         }
+        pub fn poll_countdown(&mut self) {}
         pub fn run_message_loop(&mut self) {}
     }
 }
@@ -2452,6 +2453,43 @@ mod tests {
         assert_eq!(timer.ms_until_next_change(3_999), Some(1));
         assert_eq!(timer.ms_until_next_change(4_000), Some(0));
         assert_eq!(timer.ms_until_next_change(9_000), Some(0));
+    }
+
+    #[test]
+    fn countdown_loop_polling_without_timer_messages_reaches_start() {
+        // Regression (CI frame_selftest): a message pump that
+        // only dispatched messages never delivered WM_TIMER,
+        // so the countdown held before the deadline and never
+        // reached recording. Simulate both host loops polling
+        // the deadline with no timer messages at all: the
+        // product loop's capped wait-timeout cadence and a
+        // coarse external pump cadence. Each must start the
+        // take at the deadline, exactly once, never before.
+        for cadence_ms in [250_u64, 25, 1_000] {
+            let mut timer = CountdownTimer::new();
+            timer.start_at(3, 10_000);
+            let mut now = 10_000_u64;
+            let mut starts = 0;
+            // Bounded iterations: a stalled countdown fails
+            // here instead of hanging the test.
+            for _ in 0..1_000 {
+                match timer.poll(FrameState::Countdown, now) {
+                    Some(CountdownTick::Start) => {
+                        starts += 1;
+                        assert!(now >= 13_000, "started early at {now}");
+                        break;
+                    }
+                    _ => assert!(now < 13_000 + cadence_ms, "stalled past deadline"),
+                }
+                let wait = timer
+                    .ms_until_next_change(now)
+                    .expect("live countdown has a next change")
+                    .clamp(1, cadence_ms);
+                now += wait;
+            }
+            assert_eq!(starts, 1, "cadence {cadence_ms} ms");
+            assert_eq!(timer.poll(FrameState::Countdown, now + 5_000), None);
+        }
     }
 
     #[test]

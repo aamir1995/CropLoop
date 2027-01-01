@@ -428,7 +428,12 @@ impl Inner {
             return None;
         }
         let wait = self.countdown.ms_until_next_change(self.now_ms())?;
-        Some(u32::try_from(wait).unwrap_or(u32::MAX).max(1))
+        // Cap the wait well below the displayed-second
+        // boundary: the loop must re-poll the deadline several
+        // times a second even if every wakeup source (WM_TIMER
+        // delivery, the wait itself) misbehaves, so progression
+        // never hinges on one boundary-timed wakeup landing.
+        Some(u32::try_from(wait).unwrap_or(u32::MAX).clamp(1, 250))
     }
 
     /// Stable main-row top-left to report/persist: the intended
@@ -3973,6 +3978,22 @@ impl FrameWindow {
         self.inner_ref().hwnd_overlay.0 as isize
     }
 
+    /// Poll the delayed-start countdown deadline now, emitting
+    /// `Record` if it has elapsed. [`FrameWindow::run_message_loop`]
+    /// calls this internally on its wait timeouts; a host that
+    /// pumps messages itself (the frame self-test) must call it
+    /// periodically instead — `WM_TIMER` is low-priority and
+    /// can be starved indefinitely by a busy queue, so a pump
+    /// that only dispatches messages can leave the countdown
+    /// stuck on its first second forever (reproduced in CI).
+    /// A no-op when no countdown is live.
+    pub fn poll_countdown(&mut self) {
+        if self.inner_ref().countdown.is_active() || self.inner_ref().state == FrameState::Countdown
+        {
+            countdown_poll(self.inner_mut());
+        }
+    }
+
     /// Blocking message loop; returns when the shell is closed.
     ///
     /// While a delayed-start countdown is live the wait is
@@ -4034,7 +4055,9 @@ impl FrameWindow {
                     // spinning until the next boundary.
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
-                if self.inner_ref().countdown.is_active() {
+                if self.inner_ref().countdown.is_active()
+                    || self.inner_ref().state == FrameState::Countdown
+                {
                     countdown_poll(self.inner_mut());
                 }
             }

@@ -426,12 +426,36 @@ mod win {
             // merely "some time later".
             let record_click_ms = now_ms();
             click(record_point.0, record_point.1, false);
-            pump(500);
+            // Diagnostic split: if the click missed Record the
+            // shell never enters Countdown, which must not be
+            // confused with a countdown that entered but never
+            // reached recording (the CI failure this phase
+            // guards: held=true, reached=false, elapsed=0).
+            let countdown_entered = frame.state() == FrameState::Countdown;
+            // Pump in short slices and poll the countdown
+            // deadline directly, mirroring run_message_loop's
+            // wait-timeout poll. Dispatching messages alone is
+            // not enough: WM_TIMER is low-priority and can be
+            // starved by a busy queue, which left this phase
+            // stuck at "Recording in 3…" in CI even though the
+            // deadline had long elapsed.
+            let pump_countdown = |frame: &mut FrameWindow, ms: u64| {
+                let deadline = Instant::now() + Duration::from_millis(ms);
+                loop {
+                    frame.poll_countdown();
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    pump(25);
+                }
+                frame.poll_countdown();
+            };
+            pump_countdown(&mut frame, 500);
             let countdown_held = RECORD_INTENTS.load(Ordering::SeqCst) == 0;
             let countdown_deadline = Instant::now() + Duration::from_secs(8);
             while RECORD_INTENTS.load(Ordering::SeqCst) == 0 && Instant::now() < countdown_deadline
             {
-                pump(250);
+                pump_countdown(&mut frame, 250);
             }
             let countdown_started = RECORD_INTENTS.load(Ordering::SeqCst) == 1;
             let record_at_ms = RECORD_AT_MS.load(Ordering::SeqCst);
@@ -447,13 +471,14 @@ mod win {
                 && interior_received == 100
                 && border_received == 10
                 && toolbar_received == 10
+                && countdown_entered
                 && countdown_held
                 && countdown_started
                 && countdown_full_delay
                 && memory_mb <= 60.0
                 && cold_start_ms <= 1000;
             println!(
-                "{{\n  \"test\": \"m2-frame-selftest\",\n  \"platform\": \"windows\",\n  \"passed\": {passed},\n  \"interior_clicks_sent\": 100,\n  \"interior_points_clear_of_frame\": {interior_points},\n  \"interior_clicks_received_by_target\": {interior_received},\n  \"border_clicks_received_by_frame\": {border_received},\n  \"toolbar_clicks_received_by_frame\": {toolbar_received},\n  \"countdown_held_before_deadline\": {countdown_held},\n  \"countdown_reached_recording\": {countdown_started},\n  \"countdown_elapsed_ms_at_record\": {countdown_elapsed_ms},\n  \"countdown_full_delay_elapsed\": {countdown_full_delay},\n  \"hit_test_interior_is_target\": {hit_interior},\n  \"hit_test_border_is_frame\": {hit_border},\n  \"hit_test_toolbar_is_frame\": {hit_toolbar},\n  \"peak_working_set_mb\": {memory_mb:.2},\n  \"memory_budget_mb\": 60,\n  \"cold_start_ms\": {cold_start_ms},\n  \"cold_start_budget_ms\": 1000\n}}"
+                "{{\n  \"test\": \"m2-frame-selftest\",\n  \"platform\": \"windows\",\n  \"passed\": {passed},\n  \"interior_clicks_sent\": 100,\n  \"interior_points_clear_of_frame\": {interior_points},\n  \"interior_clicks_received_by_target\": {interior_received},\n  \"border_clicks_received_by_frame\": {border_received},\n  \"toolbar_clicks_received_by_frame\": {toolbar_received},\n  \"countdown_entered\": {countdown_entered},\n  \"countdown_held_before_deadline\": {countdown_held},\n  \"countdown_reached_recording\": {countdown_started},\n  \"countdown_elapsed_ms_at_record\": {countdown_elapsed_ms},\n  \"countdown_full_delay_elapsed\": {countdown_full_delay},\n  \"hit_test_interior_is_target\": {hit_interior},\n  \"hit_test_border_is_frame\": {hit_border},\n  \"hit_test_toolbar_is_frame\": {hit_toolbar},\n  \"peak_working_set_mb\": {memory_mb:.2},\n  \"memory_budget_mb\": 60,\n  \"cold_start_ms\": {cold_start_ms},\n  \"cold_start_budget_ms\": 1000\n}}"
             );
             eprintln!("[frame_selftest] done, passed={passed}");
             frame.close();
