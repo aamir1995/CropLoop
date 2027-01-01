@@ -5,7 +5,7 @@ drag a dotted rectangle over what you want to show, press record on
 the small floating toolbar, get a small, sharp GIF. No account, no
 watermark, no upload, and no video formats — GIF only, done well.
 
-This guide covers the Windows beta, **0.2.0-beta.3**, which is
+This guide covers the Windows beta, **0.2.0-beta.4**, which is
 **Windows only**. Beta.3 is a shell redesign: a resizable dotted
 selection rectangle and one compact floating toolbar, with no main
 window during capture, plus Region / Window / Full screen modes
@@ -32,7 +32,7 @@ the things we most need verified on real machines.
 ## Installing
 
 1. Go to the project's **GitHub Releases** page and find the
-   `0.2.0-beta.3` release. (If you are reading this before that
+   `0.2.0-beta.4` release. (If you are reading this before that
    release is published, the installer will appear there once it is;
    check the Releases page rather than downloading CropLoop from
    anywhere else.)
@@ -123,7 +123,7 @@ toolbar are the whole product during capture.
    Retry or Discard. Errors appear as a small toast above the
    toolbar, never as a blocking dialogue (except the save dialogue
    if ask-before-saving is on).
-8. A small **result card** shows the preview and one facts line
+8. The toolbar expands in place into a **result panel** showing the preview and one facts line
    (file size, duration, dimensions, plus dropped-frame count when
    non-zero and any soft size warnings). From there: **Copy**,
    **Open folder**, **Smaller** (re-export at lower quality
@@ -225,7 +225,7 @@ By default, recordings auto-save to **`Pictures/CropLoop/`** with
 timestamped names like `CropLoop_20261230_171300.gif`.
 
 Everyday controls live on the floating toolbar: capture mode,
-resolution preset, frame rate (5/10/12/15/20 fps, default 10),
+resolution preset, frame rate (5/10/12/15/20/24/30 fps, default 10),
 quality preset (Small / Balanced / Sharp), delayed start and
 cursor visibility. Quick settings apply immediately, persist
 across restarts, and take effect from the next recording; they
@@ -300,7 +300,7 @@ screenshots.
 
 ## Known limitations
 
-Honest list for 0.2.0-beta.3:
+Honest list for 0.2.0-beta.4:
 
 - **Windows only.** No macOS or Linux build yet; they are later
   stages. Agent mode (CLI/MCP/headless) is also planned for a later
@@ -353,7 +353,7 @@ Honest list for 0.2.0-beta.3:
 Please report bugs as **GitHub issues** on the project repository
 (use the bug report template). A useful report includes:
 
-- CropLoop version (e.g. 0.2.0-beta.3) and where you downloaded it.
+- CropLoop version (e.g. 0.2.0-beta.4) and where you downloaded it.
 - Windows version and build (Settings → System → About, or run
   `winver`).
 - The output of **Copy diagnostics** in the gear sheet (review it
@@ -443,7 +443,7 @@ version/build and display setup:
       10 seconds) mid-recording; the tag and clock freeze in amber,
       and the GIF's duration and motion exclude the paused time
       with no jump or freeze.
-- [ ] **Result card and gear sheet:** preview and facts line
+- [ ] **Expanded result/gear panel:** expands from the toolbar, same width, Esc collapses; preview and facts line
       correct; Copy, Open folder, Smaller, Record again (previous
       region restored), Delete (confirmation, then GIF gone) and
       Done all behave; Done/Record again keep the saved file but

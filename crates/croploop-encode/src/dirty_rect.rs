@@ -534,7 +534,7 @@ mod tests {
 
     #[test]
     fn change_threshold_suppresses_near_identical_frames() {
-        // A 4-level shift is within Balanced's threshold (8): the
+        // A 4-level shift is within Balanced's threshold (4): the
         // frame coalesces. A 60-level shift redraws.
         let frames = vec![
             solid(32, 32, [100, 100, 100], 5),
@@ -545,29 +545,30 @@ mod tests {
         assert_eq!(stats.frames_written, 2);
         assert_eq!(enc.coalesced, 1);
 
-        // An 8/4-level R/G shift is within Balanced's max-channel
-        // threshold (8) but exceeds Sharp's perceptual threshold
-        // (weighted RMS ~5.3 > 5): Balanced coalesces, Sharp
-        // redraws.
+        // A 4-level R/G shift is within Balanced's max-channel
+        // threshold (4), so Balanced coalesces; Sharp has no
+        // change threshold and redraws any changed pixel.
         let frames = vec![
             solid(32, 32, [100, 100, 100], 5),
-            solid(32, 32, [110, 106, 100], 5),
+            solid(32, 32, [106, 104, 100], 5),
         ];
         let (_, stats, _) = encode(frames.clone(), Quality::Balanced);
         assert_eq!(stats.frames_written, 1);
         let (_, stats, _) = encode(frames, Quality::Sharp);
         assert_eq!(stats.frames_written, 2);
 
-        // A blue-only shift of 12 levels is within Sharp's
-        // perceptual threshold (weighted RMS ~5.7 > 5 redraws;
-        // 8 levels is ~3.8 and coalesces), where a max-channel
-        // threshold of 5 would redraw both.
+        // A blue-only shift of 12 levels is within Small's
+        // perceptual threshold (weighted RMS ~5.7 <= 8), where a
+        // max-channel threshold of 8 would redraw; Sharp still
+        // redraws it.
         let frames = vec![
             solid(32, 32, [100, 100, 100], 5),
-            solid(32, 32, [100, 100, 108], 5),
+            solid(32, 32, [100, 100, 112], 5),
         ];
-        let (_, stats, _) = encode(frames, Quality::Sharp);
+        let (_, stats, _) = encode(frames.clone(), Quality::Small);
         assert_eq!(stats.frames_written, 1);
+        let (_, stats, _) = encode(frames, Quality::Sharp);
+        assert_eq!(stats.frames_written, 2);
     }
 
     #[test]
@@ -733,5 +734,212 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, EncodeError::InvalidInput(_)));
+    }
+    /// Minimal GIF reader for regression tests: composites every
+    /// image frame (honouring the transparent index, disposal 1)
+    /// and returns the displayed canvas after each frame.
+    fn decode_composited(gif: &[u8]) -> Vec<Vec<[u8; 3]>> {
+        assert_eq!(&gif[0..6], b"GIF89a");
+        let width = usize::from(u16::from_le_bytes([gif[6], gif[7]]));
+        let height = usize::from(u16::from_le_bytes([gif[8], gif[9]]));
+        let gct_entries = 1usize << ((gif[10] & 0x07) + 1);
+        let palette: Vec<[u8; 3]> = gif[13..13 + gct_entries * 3].as_chunks::<3>().0.to_vec();
+        let mut pos = 13 + gct_entries * 3;
+        let mut canvas = vec![[0u8; 3]; width * height];
+        let mut frames = Vec::new();
+        let mut transparent: Option<u8> = None;
+        let read_sub_blocks = |gif: &[u8], pos: &mut usize| -> Vec<u8> {
+            let mut data = Vec::new();
+            loop {
+                let len = usize::from(gif[*pos]);
+                *pos += 1;
+                if len == 0 {
+                    break;
+                }
+                data.extend_from_slice(&gif[*pos..*pos + len]);
+                *pos += len;
+            }
+            data
+        };
+        while pos < gif.len() {
+            match gif[pos] {
+                0x3b => break,
+                0x21 => {
+                    let label = gif[pos + 1];
+                    pos += 2;
+                    if label == 0xf9 {
+                        // Graphic control: size, packed, delay,
+                        // transparent index, terminator.
+                        let packed = gif[pos + 1];
+                        transparent = (packed & 1 != 0).then_some(gif[pos + 4]);
+                        pos += 6;
+                    } else {
+                        // Application / comment / plain-text:
+                        // fixed-size block, then sub-blocks.
+                        let len = usize::from(gif[pos]);
+                        pos += 1 + len;
+                        read_sub_blocks(gif, &mut pos);
+                    }
+                }
+                0x2c => {
+                    let x = usize::from(u16::from_le_bytes([gif[pos + 1], gif[pos + 2]]));
+                    let y = usize::from(u16::from_le_bytes([gif[pos + 3], gif[pos + 4]]));
+                    let fw = usize::from(u16::from_le_bytes([gif[pos + 5], gif[pos + 6]]));
+                    let fh = usize::from(u16::from_le_bytes([gif[pos + 7], gif[pos + 8]]));
+                    assert_eq!(gif[pos + 9] & 0x80, 0, "no local colour table expected");
+                    let min_code = gif[pos + 10];
+                    pos += 11;
+                    let data = read_sub_blocks(gif, &mut pos);
+                    let indices = lzw_decode(min_code, &data, fw * fh);
+                    for (i, &idx) in indices.iter().enumerate() {
+                        if Some(idx) != transparent {
+                            canvas[(y + i / fw) * width + x + i % fw] = palette[idx as usize];
+                        }
+                    }
+                    frames.push(canvas.clone());
+                }
+                other => panic!("unexpected GIF block {other:#04x} at {pos}"),
+            }
+        }
+        frames
+    }
+
+    /// Reference LZW decoder (dictionary lags the encoder's by
+    /// one entry, so codes widen one entry earlier).
+    fn lzw_decode(min_code: u8, data: &[u8], expected: usize) -> Vec<u8> {
+        let clear = 1u32 << min_code;
+        let eoi = clear + 1;
+        let mut prefix = vec![0u32; 4096];
+        let mut suffix = vec![0u8; 4096];
+        let mut out = Vec::with_capacity(expected);
+        let mut bitpos = 0usize;
+        let mut read_code = |size: u32| -> Option<u32> {
+            let mut val = 0u32;
+            for i in 0..size {
+                let p = bitpos + i as usize;
+                if p / 8 >= data.len() {
+                    return None;
+                }
+                val |= u32::from((data[p / 8] >> (p % 8)) & 1) << i;
+            }
+            bitpos += size as usize;
+            Some(val)
+        };
+        let mut code_size = u32::from(min_code) + 1;
+        let mut next = eoi + 1;
+        let mut prev: Option<u32> = None;
+        let mut stack: Vec<u8> = Vec::new();
+        while let Some(code) = read_code(code_size) {
+            if code == clear {
+                code_size = u32::from(min_code) + 1;
+                next = eoi + 1;
+                prev = None;
+                continue;
+            }
+            if code == eoi {
+                break;
+            }
+            let first;
+            if code < next {
+                let mut c = code;
+                while c >= clear {
+                    stack.push(suffix[c as usize]);
+                    c = prefix[c as usize];
+                }
+                first = c as u8;
+                stack.push(first);
+                stack.reverse();
+            } else if let Some(p) = prev {
+                let mut c = p;
+                while c >= clear {
+                    stack.push(suffix[c as usize]);
+                    c = prefix[c as usize];
+                }
+                first = c as u8;
+                stack.push(first);
+                stack.reverse();
+                stack.push(first);
+            } else {
+                break;
+            }
+            out.extend_from_slice(&stack);
+            stack.clear();
+            if let Some(p) = prev {
+                if next < 4096 {
+                    prefix[next as usize] = p;
+                    suffix[next as usize] = first;
+                    next += 1;
+                    if next == (1 << code_size) && code_size < 12 {
+                        code_size += 1;
+                    }
+                }
+            }
+            prev = Some(code);
+            if out.len() >= expected {
+                break;
+            }
+        }
+        out.truncate(expected);
+        out
+    }
+
+    #[test]
+    fn sharp_moving_content_leaves_no_stale_pixels() {
+        // Regression (beta.4 hardware test): shading/ghosting in
+        // every preset. A low-contrast block (4 levels above the
+        // background, inside the old Sharp change threshold)
+        // moves across a flat field while a high-contrast marker
+        // keeps every frame written. Threshold suppression used
+        // to leave the block's trail behind as stale pixels;
+        // Sharp must redraw every changed pixel, so each decoded
+        // frame matches the quantised source exactly.
+        let (w, h) = (64u32, 32u32);
+        let bg = [102u8, 102, 102];
+        let block = [106u8, 106, 106];
+        let marker = [254u8, 2, 2];
+        let mut sources: Vec<Vec<[u8; 3]>> = Vec::new();
+        let mut frames = Vec::new();
+        for n in 0..12u32 {
+            let mut px = vec![bg; (w * h) as usize];
+            let bx = 2 + n * 4;
+            for y in 8..24 {
+                for x in bx..bx + 16 {
+                    px[(y * w + x) as usize] = block;
+                }
+            }
+            let mx = 60 - n * 4;
+            for y in 2..6 {
+                for x in mx..mx + 4 {
+                    px[(y * w + x) as usize] = marker;
+                }
+            }
+            sources.push(px.clone());
+            let mut bgra = Vec::new();
+            for rgb in &px {
+                bgra.extend_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
+            }
+            frames.push(EncodeFrame {
+                width: w,
+                height: h,
+                delay_cs: 4,
+                bgra,
+            });
+        }
+        let (out, stats, _) = encode(frames, Quality::Sharp);
+        assert_eq!(stats.frames_written, sources.len() as u64);
+        let grid = QuantGrid::new(Quality::Sharp.settings().quant_step).unwrap();
+        let decoded = decode_composited(&out);
+        assert_eq!(decoded.len(), sources.len());
+        for (n, (shown, source)) in decoded.iter().zip(&sources).enumerate() {
+            for (i, (&shown_px, &source_px)) in shown.iter().zip(source).enumerate() {
+                assert_eq!(
+                    shown_px,
+                    grid.quantize(source_px),
+                    "frame {n} pixel {i} (x={}, y={}) is stale",
+                    i % w as usize,
+                    i / w as usize
+                );
+            }
+        }
     }
 }

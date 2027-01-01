@@ -32,11 +32,12 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use croploop_core::Region;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmGetColorizationColor, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED,
@@ -57,18 +58,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::{
-    apply_preset, clamp_region, clamp_toolbar_position, custom_entry_layout_fitted,
-    default_toolbar_position, delay_menu_label, drag_region, elapsed_tag_rect,
-    finalise_drag_region, format_elapsed, format_size_readout, fullscreen_warning,
-    handle_hit_rects, handle_rects, hit_zone, intersect_region, normalise_delay, nudge_region,
-    pick_window_candidate, place_toolbar, preset_menu_label, quality_menu_label,
-    resize_region_clamped, select_toolbar_work_area, size_readout_rect, toolbar_anchor_point,
-    toolbar_layout_fitted, toolbar_row_position, toolbar_top_strip_height, toolbar_window_height,
-    toolbar_window_position, transition, welcome_layout_fitted, window_pick_region, window_rect,
-    CaptureMode, CountdownTick, CountdownTimer, Edge, FrameCallback, FrameConfig, FrameError,
-    FrameEvent, FrameIntent, FrameMetrics, FrameState, QualityChoice, ToolbarControl,
-    ToolbarDisplay, ToolbarSettings, ToolbarState, Zone, DELAY_OPTIONS, FPS_OPTIONS, MIN_REGION,
-    PRESETS, WM_APP_SHOW,
+    apply_preset, clamp_region, clamp_toolbar_position, countdown_survives_state_push,
+    custom_entry_layout_fitted, default_toolbar_position, delay_menu_label, drag_region,
+    elapsed_tag_rect, finalise_drag_region, format_elapsed, format_size_readout, fps_menu_label,
+    fullscreen_warning, handle_hit_rects, handle_rects, hit_zone, intersect_region,
+    normalise_delay, nudge_region, pick_window_candidate, place_toolbar, preset_menu_label,
+    quality_menu_label, resize_region_clamped, select_toolbar_work_area, size_readout_rect,
+    toolbar_anchor_point, toolbar_layout_fitted, toolbar_row_position, toolbar_top_strip_height,
+    toolbar_window_height, toolbar_window_position, transition, welcome_layout_fitted,
+    window_pick_region, window_rect, CaptureMode, CountdownTick, CountdownTimer, Edge,
+    FrameCallback, FrameConfig, FrameError, FrameEvent, FrameIntent, FrameMetrics, FrameState,
+    QualityChoice, ToolbarControl, ToolbarDisplay, ToolbarSettings, ToolbarState, Zone,
+    DELAY_OPTIONS, FPS_OPTIONS, MIN_REGION, PRESETS, WM_APP_SHOW,
 };
 
 const WM_APP_APPLY_SIZE: u32 = WM_APP + 1;
@@ -85,9 +86,18 @@ const WM_APP_SET_REGION_SIZE: u32 = WM_APP + 4;
 /// Drain the cross-thread command queue (newer setters).
 const WM_APP_COMMAND: u32 = WM_APP + 8;
 
-const TIMER_COUNTDOWN: usize = 1;
-const TIMER_TOAST: usize = 2;
-const TIMER_WINDOW_PICK: usize = 3;
+/// Timer IDs are per-window, but the toolbar/selection windows
+/// are subclassed by the tooltip control and host child edits,
+/// and common controls use small IDs (1, 2, 3, …) for their own
+/// internal timers. Use IDs far from that range so an internal
+/// `SetTimer`/`KillTimer` on a shell window can never replace
+/// or kill one of ours (a replaced/killed countdown timer was
+/// one candidate for the beta.3 stuck-at-3 report; the
+/// deadline poll in `countdown_poll` makes delivery robust
+/// regardless).
+const TIMER_COUNTDOWN: usize = 0xC001;
+const TIMER_TOAST: usize = 0xC002;
+const TIMER_WINDOW_PICK: usize = 0xC003;
 
 const EDIT_WIDTH_ID: usize = 101;
 const EDIT_HEIGHT_ID: usize = 102;
@@ -326,6 +336,9 @@ struct Inner {
     /// Delayed-start countdown; `display.countdown_secs`
     /// mirrors its remaining seconds for painting.
     countdown: CountdownTimer,
+    /// Monotonic epoch for the countdown deadline clock
+    /// ([`Inner::now_ms`]).
+    epoch: Instant,
     metrics: FrameMetrics,
     toolbar_metrics: FrameMetrics,
     callback: FrameCallback,
@@ -399,6 +412,25 @@ struct Inner {
 }
 
 impl Inner {
+    /// Milliseconds on the shell's monotonic clock, for the
+    /// countdown deadline.
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Message-loop wait timeout while a countdown is live:
+    /// wake by the next displayed-second boundary at the
+    /// latest, so the countdown advances even if no `WM_TIMER`
+    /// is ever delivered. `None` when no countdown is running
+    /// (the loop blocks in `GetMessageW` as before).
+    fn countdown_wait_ms(&self) -> Option<u32> {
+        if !self.countdown.is_active() {
+            return None;
+        }
+        let wait = self.countdown.ms_until_next_change(self.now_ms())?;
+        Some(u32::try_from(wait).unwrap_or(u32::MAX).max(1))
+    }
+
     /// Stable main-row top-left to report/persist: the intended
     /// row, excluding any temporary strip above it and any
     /// clamping of the window into the work area, so quitting
@@ -618,6 +650,13 @@ struct Palette {
     muted: COLORREF,
     separator: COLORREF,
     outline: COLORREF,
+    /// Toolbar edge while it has keyboard focus: a strengthened
+    /// neutral outline, never the system accent. The toolbar
+    /// takes focus on every click, so an accent-coloured focus
+    /// ring reads as a permanent blue edge around it (beta.3
+    /// hardware photo); focus stays visible as a darker/lighter
+    /// grey edge instead.
+    focus_outline: COLORREF,
 }
 
 fn palette(inner: &Inner) -> Palette {
@@ -630,6 +669,7 @@ fn palette(inner: &Inner) -> Palette {
                 muted: COLORREF(GetSysColor(COLOR_GRAYTEXT)),
                 separator: COLORREF(GetSysColor(COLOR_WINDOWTEXT)),
                 outline: COLORREF(GetSysColor(COLOR_WINDOWTEXT)),
+                focus_outline: COLORREF(GetSysColor(COLOR_WINDOWTEXT)),
             };
         }
     }
@@ -641,6 +681,7 @@ fn palette(inner: &Inner) -> Palette {
             muted: rgb(184, 184, 184),
             separator: rgb(69, 69, 69),
             outline: rgb(80, 80, 80),
+            focus_outline: rgb(128, 128, 128),
         }
     } else {
         Palette {
@@ -650,6 +691,7 @@ fn palette(inner: &Inner) -> Palette {
             muted: rgb(93, 93, 93),
             separator: rgb(214, 214, 214),
             outline: rgb(200, 200, 200),
+            focus_outline: rgb(140, 140, 140),
         }
     }
 }
@@ -1546,6 +1588,16 @@ fn update_window_hover(inner: &mut Inner, point: (i32, i32)) {
 }
 
 fn apply_state(inner: &mut Inner, state: FrameState) {
+    if countdown_survives_state_push(inner.state, state, inner.countdown.is_active()) {
+        // The countdown is frame-local and emitted nothing, so
+        // the app is still Idle throughout it: an Idle push
+        // landing now is stale/uninformed (show/re-show settle,
+        // delayed answer) and must not cancel the countdown or
+        // kill its timer. Informed states (Recording/Encoding/…)
+        // still supersede below; user cancel is toolbar
+        // Cancel/Esc, which settle locally.
+        return;
+    }
     inner.state = state;
     if state != FrameState::Countdown {
         // No stale countdown: invalidate and kill the timer on
@@ -1614,10 +1666,19 @@ fn start_record(inner: &mut Inner) {
     let delay = normalise_delay(inner.settings.delay_secs);
     if delay > 0 {
         inner.state = FrameState::Countdown;
-        inner.countdown.start(delay);
+        // Deadline-driven, not tick-counted: the timer below
+        // is only a wakeup, and the message loop also wakes by
+        // the deadline (`Inner::countdown_wait_ms`), so lost,
+        // coalesced or starved `WM_TIMER` delivery cannot
+        // stall the countdown on its first second.
+        inner.countdown.start_at(delay, inner.now_ms());
         inner.display.countdown_secs = inner.countdown.remaining();
         unsafe {
-            SetTimer(inner.hwnd_toolbar, TIMER_COUNTDOWN, 1000, None);
+            // 250 ms wakeups; `countdown_poll` decides from
+            // the deadline whether anything changed. A failed
+            // SetTimer is not fatal: the loop timeout still
+            // drives the poll.
+            let _ = SetTimer(inner.hwnd_toolbar, TIMER_COUNTDOWN, 250, None);
         }
         sync_all(inner);
     } else {
@@ -1644,8 +1705,12 @@ fn cancel_countdown(inner: &mut Inner) {
     sync_all(inner);
 }
 
-fn countdown_elapsed(inner: &mut Inner) {
-    match inner.countdown.tick(inner.state) {
+/// Poll the countdown deadline. Called from the `WM_TIMER`
+/// wakeup and from the message loop (on its wait timeout and
+/// after each dispatched batch), so progression never depends
+/// on any single wakeup being delivered.
+fn countdown_poll(inner: &mut Inner) {
+    match inner.countdown.poll(inner.state, inner.now_ms()) {
         Some(CountdownTick::Remaining(next)) => {
             inner.display.countdown_secs = Some(next);
             sync_toolbar(inner);
@@ -1660,14 +1725,24 @@ fn countdown_elapsed(inner: &mut Inner) {
             inner.intent(FrameIntent::Record);
             sync_all(inner);
         }
-        None => {
-            // Stale timer tick after the countdown was cancelled
-            // or the state moved on: disarm and never start a
-            // take from it.
+        None if !inner.countdown.is_active() => {
+            // Stale wakeup after the countdown was cancelled,
+            // superseded or finished: disarm, never start a
+            // take from it, and repaint — if the morph still
+            // reads Countdown with no live timer behind it,
+            // settle Idle rather than leaving "Recording in
+            // N…" on screen forever.
             unsafe {
                 let _ = KillTimer(inner.hwnd_toolbar, TIMER_COUNTDOWN);
             }
             inner.display.countdown_secs = None;
+            if inner.state == FrameState::Countdown {
+                inner.state = FrameState::Idle;
+            }
+            sync_all(inner);
+        }
+        None => {
+            // Live countdown, displayed second unchanged yet.
         }
     }
 }
@@ -1899,14 +1974,7 @@ fn fps_menu(inner: &mut Inner) {
     let items: Vec<(usize, String, bool)> = FPS_OPTIONS
         .iter()
         .enumerate()
-        .map(|(index, fps)| {
-            let label = if *fps >= 20 {
-                format!("{fps} fps — larger files")
-            } else {
-                format!("{fps} fps")
-            };
-            (index + 1, label, *fps == inner.settings.fps)
-        })
+        .map(|(index, fps)| (index + 1, fps_menu_label(*fps), *fps == inner.settings.fps))
         .collect();
     if let Some(chosen) = show_menu(inner, ToolbarControl::Fps, &items) {
         if let Some(fps) = FPS_OPTIONS.get(chosen - 1) {
@@ -2361,6 +2429,16 @@ fn paint_toolbar(hwnd: HWND, inner: &Inner) {
         let palette = palette(inner);
         let (width, height) = inner.toolbar_size();
         let radius = m.scaled(8.0);
+        // Neutral edge only. Keyboard focus strengthens the
+        // grey outline (`focus_outline`) instead of drawing an
+        // accent-coloured ring: the toolbar holds focus after
+        // every click, so an accent ring looked like a
+        // permanent blue border around it.
+        let outline = if GetFocus() == hwnd {
+            palette.focus_outline
+        } else {
+            palette.outline
+        };
         rounded_fill(
             hdc,
             RECT {
@@ -2371,7 +2449,7 @@ fn paint_toolbar(hwnd: HWND, inner: &Inner) {
             },
             radius,
             palette.surface,
-            Some(palette.outline),
+            Some(outline),
         );
 
         let top = toolbar_top_strip_height(m, inner.toast.is_some(), inner.welcome);
@@ -2609,18 +2687,6 @@ fn paint_toolbar(hwnd: HWND, inner: &Inner) {
                     }
                 }
             }
-        }
-
-        // Visible focus ring when the toolbar has keyboard focus.
-        if GetFocus() == hwnd {
-            let pen = CreatePen(PS_SOLID, 2, inner.accent);
-            let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
-            let null_brush = HBRUSH(GetStockObject(NULL_BRUSH).0);
-            let old_brush = SelectObject(hdc, HGDIOBJ(null_brush.0));
-            let _ = RoundRect(hdc, 1, 1, width - 1, height - 1, radius * 2, radius * 2);
-            SelectObject(hdc, old_pen);
-            SelectObject(hdc, old_brush);
-            let _ = DeleteObject(HGDIOBJ(pen.0));
         }
 
         // Custom size entry strip below the row.
@@ -3020,6 +3086,13 @@ extern "system" fn toolbar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
+            // Focus strengthens the neutral edge (see
+            // paint_toolbar); repaint so it tracks focus
+            // moving between the shell windows and the app.
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                repaint(inner);
+                LRESULT(0)
+            }
             WM_LBUTTONDOWN => {
                 let point = point_from_lparam(l);
                 let _ = SetFocus(hwnd);
@@ -3210,7 +3283,7 @@ extern "system" fn toolbar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
             }
             WM_TIMER => {
                 match w.0 {
-                    TIMER_COUNTDOWN => countdown_elapsed(inner),
+                    TIMER_COUNTDOWN => countdown_poll(inner),
                     TIMER_TOAST => {
                         let _ = KillTimer(hwnd, TIMER_TOAST);
                         inner.toast = None;
@@ -3514,6 +3587,7 @@ impl FrameWindow {
                 settings: config.settings.normalised(),
                 display: ToolbarDisplay::default(),
                 countdown: CountdownTimer::new(),
+                epoch: Instant::now(),
                 metrics: FrameMetrics::default(),
                 toolbar_metrics: FrameMetrics::default(),
                 callback,
@@ -3850,18 +3924,68 @@ impl FrameWindow {
     }
 
     /// Blocking message loop; returns when the shell is closed.
+    ///
+    /// While a delayed-start countdown is live the wait is
+    /// bounded by its next deadline boundary and the deadline
+    /// is polled on timeout and after every dispatched batch.
+    /// `WM_TIMER` alone cannot be trusted for this: it is
+    /// low-priority (delivered only when the queue is otherwise
+    /// empty), so under a busy queue — or if the timer was
+    /// replaced/killed — a tick-counted countdown stalls on
+    /// its first second (beta.3 hardware report). With no
+    /// countdown running this is the plain blocking
+    /// `GetMessageW` loop, at no idle cost.
     pub fn run_message_loop(&mut self) {
         unsafe {
-            let mut msg = MSG::default();
-            loop {
-                let result = GetMessageW(&mut msg, None, 0, 0);
-                if result.0 <= 0 {
-                    break;
-                }
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+            'outer: loop {
                 if self.inner_ref().destroyed {
                     break;
+                }
+                let Some(wait_ms) = self.inner_ref().countdown_wait_ms() else {
+                    let mut msg = MSG::default();
+                    let result = GetMessageW(&mut msg, None, 0, 0);
+                    if result.0 <= 0 {
+                        break;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                    continue;
+                };
+                let wait =
+                    MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                if wait == WAIT_TIMEOUT {
+                    countdown_poll(self.inner_mut());
+                    continue;
+                }
+                // Drain a bounded batch, then poll: a message
+                // flood must not starve the deadline either.
+                let mut dispatched = 0u32;
+                loop {
+                    let mut msg = MSG::default();
+                    if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        break;
+                    }
+                    if msg.message == WM_QUIT {
+                        break 'outer;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                    dispatched += 1;
+                    if self.inner_ref().destroyed {
+                        break 'outer;
+                    }
+                    if dispatched >= 64 {
+                        break;
+                    }
+                }
+                if dispatched == 0 {
+                    // The wait signalled for a sent/paint/timer
+                    // message already handled inside it; avoid
+                    // spinning until the next boundary.
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                if self.inner_ref().countdown.is_active() {
+                    countdown_poll(self.inner_mut());
                 }
             }
         }

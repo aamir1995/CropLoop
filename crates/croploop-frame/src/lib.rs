@@ -344,8 +344,11 @@ pub fn transition(state: FrameState, intent: FrameIntent) -> Option<FrameState> 
 /// Custom numeric entry in the menu itself.
 pub const PRESETS: [(u32, u32); 4] = [(640, 360), (800, 450), (1280, 720), (1920, 1080)];
 
-/// Frame rates offered in the toolbar.
-pub const FPS_OPTIONS: [u32; 5] = [5, 10, 12, 15, 20];
+/// Frame rates offered in the toolbar. The default stays 10
+/// (see [`ToolbarSettings::default`]); 30 is the cap, and the
+/// high rates carry large-file warnings in the menu (see
+/// [`fps_menu_label`]).
+pub const FPS_OPTIONS: [u32; 7] = [5, 10, 12, 15, 20, 24, 30];
 
 /// Delayed-start options in seconds (0 = off).
 pub const DELAY_OPTIONS: [u32; 3] = [0, 3, 5];
@@ -393,9 +396,23 @@ pub fn countdown_tick(remaining: u32) -> CountdownTick {
 /// pushed during the countdown), invalidates it, so a late
 /// timer tick can never start a take; and finishing disarms it,
 /// so `Record` is emitted exactly once.
+///
+/// The shell drives it by deadline ([`CountdownTimer::start_at`]
+/// and [`CountdownTimer::poll`]), not by counting timer messages:
+/// `WM_TIMER` is a low-priority message that Windows only
+/// delivers when the queue is otherwise empty, so a countdown
+/// that merely decrements once per delivered tick can stall at
+/// its first displayed second under a busy queue (the beta.3
+/// hardware report: stuck on "Recording in 3…"). Polling
+/// against a deadline makes coalesced, late or entirely
+/// missing timer messages harmless — the first poll at or past
+/// the deadline starts the take, however many ticks were lost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CountdownTimer {
     remaining: Option<u32>,
+    /// Deadline on the caller's monotonic millisecond clock,
+    /// when armed with [`CountdownTimer::start_at`].
+    ends_at_ms: Option<u64>,
 }
 
 impl CountdownTimer {
@@ -403,15 +420,26 @@ impl CountdownTimer {
         Self::default()
     }
 
-    /// Arm (or re-arm) the countdown for `secs` seconds.
+    /// Arm (or re-arm) the countdown for `secs` seconds,
+    /// driven by one [`CountdownTimer::tick`] per second.
     pub fn start(&mut self, secs: u32) {
         self.remaining = Some(secs);
+        self.ends_at_ms = None;
+    }
+
+    /// Arm (or re-arm) the countdown for `secs` seconds from
+    /// `now_ms` on a monotonic millisecond clock, driven by
+    /// [`CountdownTimer::poll`].
+    pub fn start_at(&mut self, secs: u32, now_ms: u64) {
+        self.remaining = Some(secs);
+        self.ends_at_ms = Some(now_ms.saturating_add(u64::from(secs) * 1_000));
     }
 
     /// Invalidate the countdown: user cancel, or the state was
-    /// settled elsewhere. Later ticks are stale.
+    /// settled elsewhere. Later ticks/polls are stale.
     pub fn cancel(&mut self) {
         self.remaining = None;
+        self.ends_at_ms = None;
     }
 
     /// Seconds left to display, or `None` when no countdown is
@@ -431,7 +459,7 @@ impl CountdownTimer {
     /// emit nothing.
     pub fn tick(&mut self, state: FrameState) -> Option<CountdownTick> {
         if state != FrameState::Countdown {
-            self.remaining = None;
+            self.cancel();
             return None;
         }
         let remaining = self.remaining?;
@@ -441,11 +469,74 @@ impl CountdownTimer {
                 Some(CountdownTick::Remaining(next))
             }
             CountdownTick::Start => {
-                self.remaining = None;
+                self.cancel();
                 Some(CountdownTick::Start)
             }
         }
     }
+
+    /// Deadline-driven check at `now_ms` in frame state
+    /// `state`. `Some(Remaining)` means the displayed second
+    /// changed, `Some(Start)` means emit `Record` now, and
+    /// `None` means nothing to do (no displayed change yet, or
+    /// a stale poll after cancel/supersede/finish). Unlike
+    /// [`CountdownTimer::tick`], lost or coalesced wakeups do
+    /// not lose seconds: a first poll seconds past the deadline
+    /// still returns `Start`, exactly once.
+    pub fn poll(&mut self, state: FrameState, now_ms: u64) -> Option<CountdownTick> {
+        if state != FrameState::Countdown {
+            self.cancel();
+            return None;
+        }
+        let ends_at_ms = self.ends_at_ms?;
+        if now_ms >= ends_at_ms {
+            self.cancel();
+            return Some(CountdownTick::Start);
+        }
+        // Whole seconds still to display, rounding up: 2.5 s
+        // left displays as 3 until the 2.0 s boundary.
+        let left_ms = ends_at_ms - now_ms;
+        let secs_left = u32::try_from(left_ms.div_ceil(1_000)).unwrap_or(u32::MAX);
+        if self.remaining == Some(secs_left) {
+            None
+        } else {
+            self.remaining = Some(secs_left);
+            Some(CountdownTick::Remaining(secs_left))
+        }
+    }
+
+    /// Milliseconds from `now_ms` until the next displayed
+    /// second changes or the deadline lands, for arming a
+    /// message-loop wait timeout. `None` when no deadline is
+    /// armed; `Some(0)` when the deadline is already due.
+    pub fn ms_until_next_change(&self, now_ms: u64) -> Option<u64> {
+        let ends_at_ms = self.ends_at_ms?;
+        if now_ms >= ends_at_ms {
+            return Some(0);
+        }
+        let left_ms = ends_at_ms - now_ms;
+        let secs_left = left_ms.div_ceil(1_000);
+        Some(left_ms - (secs_left - 1) * 1_000)
+    }
+}
+
+/// Whether a state pushed by the app must be ignored because a
+/// frame-local countdown is live. The countdown is owned by
+/// the frame and emits nothing when it starts, so the app is
+/// still Idle throughout it: an `Idle` push landing during the
+/// countdown is necessarily stale/uninformed (a show/re-show
+/// settle, a delayed answer to an earlier intent) and applying
+/// it would cancel the countdown and kill its timer. Any other
+/// pushed state (a take started or settled elsewhere, e.g.
+/// `Recording`/`Encoding`) is informed and supersedes the
+/// countdown as before. Cancelling stays with the toolbar
+/// Cancel control and Esc, which settle locally.
+pub fn countdown_survives_state_push(
+    current: FrameState,
+    pushed: FrameState,
+    countdown_active: bool,
+) -> bool {
+    countdown_active && current == FrameState::Countdown && pushed == FrameState::Idle
 }
 
 /// `00:07`, or `1:02:03` past an hour.
@@ -537,6 +628,27 @@ pub fn fullscreen_warning(region: Region) -> Option<&'static str> {
         Some("Full screen makes large files — consider Small quality or fewer fps")
     } else {
         None
+    }
+}
+
+/// File-size warning for a frame rate, shown in the menu item
+/// text. Higher rates capture more frames per second, so the
+/// GIF grows roughly in step; 24/30 carry the large-file
+/// warning the beta.4 spec asks for.
+pub fn fps_warning(fps: u32) -> Option<&'static str> {
+    match fps {
+        30.. => Some("very large files"),
+        24..=29 => Some("large files"),
+        20..=23 => Some("larger files"),
+        _ => None,
+    }
+}
+
+/// Frame-rate dropdown item text, warning included.
+pub fn fps_menu_label(fps: u32) -> String {
+    match fps_warning(fps) {
+        Some(warning) => format!("{fps} fps — {warning}"),
+        None => format!("{fps} fps"),
     }
 }
 
@@ -2164,6 +2276,16 @@ mod tests {
         assert_eq!(fullscreen_warning(small), None);
         assert_eq!(delay_menu_label(0), "Off");
         assert_eq!(delay_menu_label(3), "3 s");
+        // Frame rates: no warning at the everyday rates, a
+        // large-file warning at 24/30 (beta.4), escalating.
+        assert_eq!(fps_menu_label(5), "5 fps");
+        assert_eq!(fps_menu_label(10), "10 fps");
+        assert_eq!(fps_menu_label(15), "15 fps");
+        assert_eq!(fps_menu_label(20), "20 fps — larger files");
+        assert_eq!(fps_menu_label(24), "24 fps — large files");
+        assert_eq!(fps_menu_label(30), "30 fps — very large files");
+        assert_eq!(FPS_OPTIONS, [5, 10, 12, 15, 20, 24, 30]);
+        assert_eq!(ToolbarSettings::default().fps, 10);
     }
 
     #[test]
@@ -2180,7 +2302,12 @@ mod tests {
             "1280 × 720"
         );
         assert_eq!(normalise_fps(12), 12);
-        assert_eq!(normalise_fps(24), 10);
+        assert_eq!(normalise_fps(24), 24);
+        assert_eq!(normalise_fps(30), 30);
+        // 30 is the cap: anything above (or unlisted) falls
+        // back to the 10 fps default.
+        assert_eq!(normalise_fps(31), 10);
+        assert_eq!(normalise_fps(60), 10);
         assert_eq!(normalise_delay(5), 5);
         assert_eq!(normalise_delay(4), 0);
         assert_eq!(countdown_tick(3), CountdownTick::Remaining(2));
@@ -2274,6 +2401,116 @@ mod tests {
         assert_eq!(timer.tick(FrameState::Encoding), None);
         assert!(!timer.is_active());
         assert_eq!(timer.tick(FrameState::Countdown), None);
+    }
+
+    #[test]
+    fn countdown_poll_reaches_recording_despite_lost_ticks() {
+        // Regression (beta.3 hardware): the countdown stuck on
+        // "Recording in 3…" when timer wakeups did not arrive
+        // once per second. Deadline polling must still count
+        // down and start, however the wakeups coalesce.
+        let mut timer = CountdownTimer::new();
+        timer.start_at(3, 1_000);
+        assert_eq!(timer.remaining(), Some(3));
+        // No displayed change before the first boundary.
+        assert_eq!(timer.poll(FrameState::Countdown, 1_999), None);
+        assert_eq!(
+            timer.poll(FrameState::Countdown, 2_000),
+            Some(CountdownTick::Remaining(2))
+        );
+        // Repeated polls inside the same second are quiet.
+        assert_eq!(timer.poll(FrameState::Countdown, 2_500), None);
+        assert_eq!(
+            timer.poll(FrameState::Countdown, 3_000),
+            Some(CountdownTick::Remaining(1))
+        );
+        assert_eq!(
+            timer.poll(FrameState::Countdown, 4_000),
+            Some(CountdownTick::Start)
+        );
+        assert!(!timer.is_active());
+        assert_eq!(timer.poll(FrameState::Countdown, 5_000), None);
+
+        // Every wakeup lost until well past the deadline: the
+        // first poll still starts the take, exactly once,
+        // instead of replaying the missed seconds.
+        let mut timer = CountdownTimer::new();
+        timer.start_at(3, 0);
+        assert_eq!(
+            timer.poll(FrameState::Countdown, 30_000),
+            Some(CountdownTick::Start)
+        );
+        assert_eq!(timer.poll(FrameState::Countdown, 31_000), None);
+
+        // Wakeup timeouts land on the displayed-second
+        // boundaries and then on the deadline itself.
+        let mut timer = CountdownTimer::new();
+        assert_eq!(timer.ms_until_next_change(0), None);
+        timer.start_at(3, 1_000);
+        assert_eq!(timer.ms_until_next_change(1_000), Some(1_000));
+        assert_eq!(timer.ms_until_next_change(1_400), Some(600));
+        assert_eq!(timer.ms_until_next_change(3_999), Some(1));
+        assert_eq!(timer.ms_until_next_change(4_000), Some(0));
+        assert_eq!(timer.ms_until_next_change(9_000), Some(0));
+    }
+
+    #[test]
+    fn countdown_poll_cancel_and_supersede_still_disarm() {
+        // Cancel before the deadline: a poll at/past it must
+        // not start a take.
+        let mut timer = CountdownTimer::new();
+        timer.start_at(3, 0);
+        timer.cancel();
+        assert_eq!(timer.poll(FrameState::Countdown, 3_000), None);
+        assert_eq!(timer.ms_until_next_change(3_000), None);
+        // State settled elsewhere (Encoding pushed): the poll
+        // is stale and disarms, even past the deadline.
+        let mut timer = CountdownTimer::new();
+        timer.start_at(3, 0);
+        assert_eq!(timer.poll(FrameState::Encoding, 3_000), None);
+        assert!(!timer.is_active());
+        assert_eq!(timer.poll(FrameState::Countdown, 3_000), None);
+    }
+
+    #[test]
+    fn stale_idle_push_does_not_kill_live_countdown() {
+        // The app is Idle throughout the frame-local countdown,
+        // so an Idle push during it is stale and ignored; any
+        // informed state still supersedes.
+        assert!(countdown_survives_state_push(
+            FrameState::Countdown,
+            FrameState::Idle,
+            true
+        ));
+        for pushed in [
+            FrameState::Countdown,
+            FrameState::Recording,
+            FrameState::Paused,
+            FrameState::Encoding,
+        ] {
+            assert!(!countdown_survives_state_push(
+                FrameState::Countdown,
+                pushed,
+                true
+            ));
+        }
+        // No live countdown (or not in Countdown): Idle pushes
+        // apply as before, e.g. correcting a rejected Record.
+        assert!(!countdown_survives_state_push(
+            FrameState::Countdown,
+            FrameState::Idle,
+            false
+        ));
+        assert!(!countdown_survives_state_push(
+            FrameState::Recording,
+            FrameState::Idle,
+            true
+        ));
+        assert!(!countdown_survives_state_push(
+            FrameState::Idle,
+            FrameState::Idle,
+            false
+        ));
     }
 
     #[test]

@@ -2,8 +2,11 @@
 //! frame. A click-counting target window sits under the frame;
 //! 100 interior clicks (50 normal + 50 fast-entry teleport+click)
 //! must all reach the target, border/toolbar clicks must land on
-//! the frame, peak working set ≤60 MB, cold start to frame ≤1 s.
-//! Prints a JSON verdict; exit 0 pass, 1 fail, 2 unsupported.
+//! the frame, a 3 s delayed start must count down and emit
+//! `Record` (beta.3 hardware regression: it stuck on
+//! "Recording in 3…"), peak working set ≤60 MB, cold start to
+//! frame ≤1 s. Prints a JSON verdict; exit 0 pass, 1 fail,
+//! 2 unsupported.
 //!
 //! The test must never hang CI: a watchdog thread force-exits
 //! the process if the run exceeds its budget (e.g. a synthetic
@@ -51,6 +54,7 @@ mod win {
 
     static TARGET_CLICKS: AtomicU32 = AtomicU32::new(0);
     static FRAME_CLICKS: AtomicU32 = AtomicU32::new(0);
+    static RECORD_INTENTS: AtomicU32 = AtomicU32::new(0);
 
     // Target 800x600 at (100,100); selection region 484x384 at
     // (214,214), so the selection window (region plus border
@@ -240,12 +244,22 @@ mod win {
                 FrameConfig {
                     region: REGION,
                     state: FrameState::Idle,
+                    // Delayed start armed for the countdown
+                    // phase at the end of the run.
+                    settings: ToolbarSettings {
+                        delay_secs: 3,
+                        ..ToolbarSettings::default()
+                    },
                     ..FrameConfig::default()
                 },
-                Box::new(|event| {
-                    if event.intent == FrameIntent::FrameClicked {
+                Box::new(|event| match event.intent {
+                    FrameIntent::FrameClicked => {
                         FRAME_CLICKS.fetch_add(1, Ordering::SeqCst);
                     }
+                    FrameIntent::Record => {
+                        RECORD_INTENTS.fetch_add(1, Ordering::SeqCst);
+                    }
+                    _ => {}
                 }),
             )
             .expect("product frame");
@@ -341,15 +355,42 @@ mod win {
             pump(100);
             let toolbar_received = FRAME_CLICKS.load(Ordering::SeqCst) - before;
 
+            // Delayed start: click Record with the 3 s delay
+            // armed; no Record intent may fire immediately, and
+            // exactly one must arrive once the countdown
+            // elapses (generous ceiling for a loaded CI box).
+            eprintln!("[frame_selftest] delayed-start countdown");
+            let mut toolbar_rect = windows::Win32::Foundation::RECT::default();
+            let _ = GetWindowRect(toolbar_hwnd, &mut toolbar_rect);
+            let record = layout
+                .item(ToolbarControl::Record)
+                .expect("record control")
+                .rect;
+            let record_point = (
+                toolbar_rect.left + record.x + record.width as i32 / 2,
+                toolbar_rect.top + record.y + record.height as i32 / 2,
+            );
+            click(record_point.0, record_point.1, false);
+            pump(500);
+            let countdown_held = RECORD_INTENTS.load(Ordering::SeqCst) == 0;
+            let countdown_deadline = Instant::now() + Duration::from_secs(8);
+            while RECORD_INTENTS.load(Ordering::SeqCst) == 0 && Instant::now() < countdown_deadline
+            {
+                pump(250);
+            }
+            let countdown_started = RECORD_INTENTS.load(Ordering::SeqCst) == 1;
+
             let memory_mb = peak_working_set_mb();
             let passed = interior_points == 100
                 && interior_received == 100
                 && border_received == 10
                 && toolbar_received == 10
+                && countdown_held
+                && countdown_started
                 && memory_mb <= 60.0
                 && cold_start_ms <= 1000;
             println!(
-                "{{\n  \"test\": \"m2-frame-selftest\",\n  \"platform\": \"windows\",\n  \"passed\": {passed},\n  \"interior_clicks_sent\": 100,\n  \"interior_points_clear_of_frame\": {interior_points},\n  \"interior_clicks_received_by_target\": {interior_received},\n  \"border_clicks_received_by_frame\": {border_received},\n  \"toolbar_clicks_received_by_frame\": {toolbar_received},\n  \"hit_test_interior_is_target\": {hit_interior},\n  \"hit_test_border_is_frame\": {hit_border},\n  \"hit_test_toolbar_is_frame\": {hit_toolbar},\n  \"peak_working_set_mb\": {memory_mb:.2},\n  \"memory_budget_mb\": 60,\n  \"cold_start_ms\": {cold_start_ms},\n  \"cold_start_budget_ms\": 1000\n}}"
+                "{{\n  \"test\": \"m2-frame-selftest\",\n  \"platform\": \"windows\",\n  \"passed\": {passed},\n  \"interior_clicks_sent\": 100,\n  \"interior_points_clear_of_frame\": {interior_points},\n  \"interior_clicks_received_by_target\": {interior_received},\n  \"border_clicks_received_by_frame\": {border_received},\n  \"toolbar_clicks_received_by_frame\": {toolbar_received},\n  \"countdown_held_before_deadline\": {countdown_held},\n  \"countdown_reached_recording\": {countdown_started},\n  \"hit_test_interior_is_target\": {hit_interior},\n  \"hit_test_border_is_frame\": {hit_border},\n  \"hit_test_toolbar_is_frame\": {hit_toolbar},\n  \"peak_working_set_mb\": {memory_mb:.2},\n  \"memory_budget_mb\": 60,\n  \"cold_start_ms\": {cold_start_ms},\n  \"cold_start_budget_ms\": 1000\n}}"
             );
             eprintln!("[frame_selftest] done, passed={passed}");
             frame.close();

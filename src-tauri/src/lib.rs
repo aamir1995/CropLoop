@@ -1,5 +1,5 @@
-//! CropLoop app shell (beta.3: floating toolbar + selection
-//! rectangle, result card / gear sheet webview).
+//! CropLoop app shell (beta.4: floating toolbar + selection
+//! rectangle, result / gear expanded from the toolbar).
 //!
 //! Architecture: capture is native — the selection rectangle and
 //! floating toolbar come from the frame crate and no webview
@@ -7,11 +7,17 @@
 //! rectangle + toolbar (restored region, or the dimmed
 //! drag-select overlay when there is none; the first-run welcome
 //! is a prompt strip above the toolbar, not a window). Tauri is
-//! used only for one lazy window (label `main`) hosting the
-//! result card after Stop and the gear sheet (settings / help /
-//! diagnostics / recovery), created on demand at card/sheet size
-//! and destroyed on close, never hidden, so closing it returns
-//! its RAM. `RunEvent::ExitRequested` is prevented while the
+//! used only for one lazy borderless panel (label `main`)
+//! hosting the result after Stop and the gear sections
+//! (settings / help / diagnostics / recovery). The panel is
+//! attached to the floating toolbar — same width as the full
+//! toolbar row, anchored to its position, growing upward (or
+//! downward near the top edge) with a short height animation —
+//! and destroyed on collapse, never hidden, so collapsing it
+//! returns its RAM. True embedding in the native toolbar window
+//! would need the frame crate to host a webview as a child
+//! window; an attached borderless panel keeps the capture path
+//! webview-free and the installer/RAM budgets unchanged. `RunEvent::ExitRequested` is prevented while the
 //! frame is alive, so destroying the webview never kills the
 //! recorder; the toolbar close (or Esc at startup) quits,
 //! preserving every take guard below.
@@ -73,15 +79,15 @@
 //! posts `croploop_frame::WM_APP_SHOW` to the `CropLoopFrame`
 //! window and exits, raising the rectangle + toolbar (also while
 //! recording, where the toolbar is the stop UI); relaunch with
-//! `--settings` additionally opens the gear sheet.
+//! `--settings` additionally expands the gear panel.
 //!
 //! Recovery: at startup the spool cache dir is scanned; leftover
 //! spools are announced by a toolbar toast and offered in the
-//! gear sheet (`get_recovery` / `recover_take` /
+//! gear panel (`get_recovery` / `recover_take` /
 //! `discard_recovery`) instead of being silently deleted.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -90,8 +96,9 @@ use croploop_capture::{BorderStatus, CaptureBackend};
 use croploop_core::Region;
 use croploop_encode::Quality;
 use croploop_frame::{
-    CaptureMode, FrameConfig, FrameEvent, FrameHandle, FrameIntent, FrameState, QualityChoice,
-    ToolbarSettings, ToolbarState,
+    clamp_toolbar_position, select_toolbar_work_area, toolbar_layout_fitted, CaptureMode,
+    FrameConfig, FrameEvent, FrameHandle, FrameIntent, FrameMetrics, FrameState, QualityChoice,
+    ToolbarDisplay, ToolbarSettings, ToolbarState,
 };
 use croploop_session::{
     auto_save_path, config_dir, default_save_dir, encode_spool_file, parse_hotkey,
@@ -99,11 +106,14 @@ use croploop_session::{
     SessionEvent, SessionState, Settings, TakeResult,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, State, WebviewUrl,
+    WebviewWindowBuilder,
+};
 
 /// Capture backend for the controller's session. Windows uses
 /// Windows Graphics Capture; other platforms get the synthetic
-/// backend so the app (result card, gear sheet, recovery) still
+/// backend so the app (result / gear panel, recovery) still
 /// compiles and runs — recording intents never arrive there because
 /// there is no native frame yet.
 #[cfg(windows)]
@@ -169,8 +179,8 @@ pub struct EncodeStateInfo {
     pub can_retry: bool,
 }
 
-/// Views hosted by the single lazy webview window (result
-/// card / gear sheet). The backend requests a
+/// Views hosted by the single lazy expanded panel (result /
+/// gear sections). The backend requests a
 /// view (with a sequence number, so a fresh webview applies the
 /// latest request from its initial state fetch); the frontend
 /// reports the view the user actually navigated to.
@@ -265,9 +275,9 @@ fn same_spool_path(a: &Path, b: &Path) -> bool {
 /// Which view a startup window (if any) should show. With a
 /// frame, launch goes straight to the rectangle + toolbar: the
 /// welcome is the toolbar prompt strip and recovery offers wait
-/// in the gear sheet (announced by a toolbar toast), so no
+/// in the gear panel (announced by a toolbar toast), so no
 /// webview exists at startup. Only `--settings` / no-frame
-/// opens the gear sheet.
+/// opens the gear panel.
 fn startup_view(want_frame: bool) -> Option<UiView> {
     if want_frame {
         None
@@ -474,11 +484,13 @@ fn encode_progress_fraction(frames_done: u64, frames_total: u64) -> Option<f32> 
     }
 }
 
-/// What closing the webview means. Encoding keeps the window
-/// (progress + cancel also live on the toolbar); with a frame
-/// to fall back to,
-/// closing only destroys the webview and the take stays available
-/// on reopen; with no frame, closing quits.
+/// What collapsing the panel (Esc / collapse button) means.
+/// Encoding keeps the panel expanded on the result view, so
+/// progress + Cancel stay in front of the user (they also live
+/// on the toolbar); with a frame to fall back to, collapsing
+/// only destroys the webview and the take stays available on
+/// reopen; with no frame, collapsing quits. Collapsing never
+/// discards a take in any branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CloseAction {
     KeepForEncoding,
@@ -496,7 +508,7 @@ fn close_action(encoding: bool, frame_alive: bool, quit_after_close: bool) -> Cl
     }
 }
 
-/// Full UI state: everything the single window renders from.
+/// Full UI state: everything the expanded panel renders from.
 /// Sent on load (`get_ui_state`) and on every change
 /// (`ui-state-changed`), so events are an optimisation, never
 /// the only copy of a state.
@@ -610,7 +622,7 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
-/// The gear sheet's view of a settings patch: only the fields
+/// The gear panel's view of a settings patch: only the fields
 /// that surface owns (save folder, ask-first, hotkeys). The
 /// toolbar's fps/quality/cursor are not deserialisable here at
 /// all (`deny_unknown_fields`), so a gear-sheet save built on a
@@ -938,7 +950,7 @@ enum Phase {
 /// preserved (resize lock, pause/stop controls) whenever the
 /// frame is re-shown, e.g. when the webview is closed mid-take;
 /// encoding keeps its progress morph; result/idle show the idle
-/// toolbar behind any result card.
+/// toolbar behind any expanded result panel.
 fn toolbar_state_for_phase(phase: Phase) -> ToolbarState {
     match phase {
         Phase::Recording => ToolbarState::Recording,
@@ -953,7 +965,7 @@ fn toolbar_state_for_phase(phase: Phase) -> ToolbarState {
 /// untouched. A delayed-start countdown lives only in the frame
 /// while the controller is still Idle/Result, so pushing Idle
 /// there would clear the countdown and kill its timer — closing
-/// the gear sheet mid-countdown must not cancel the recording
+/// the gear panel mid-countdown must not cancel the recording
 /// that is about to start. Recording/paused/encoding still push
 /// their morph, so closing the webview mid-take keeps the
 /// pause/stop/progress controls (and the resize lock).
@@ -1037,8 +1049,231 @@ fn allow_gif_asset(app: &AppHandle, gif_path: &Path) {
     }
 }
 
-/// Show the single lazy webview on `view`, creating it at
-/// result-card / gear-sheet size.
+/// Expanded-panel height in logical px (all views share it, so
+/// switching result <-> gear sections never resizes the panel;
+/// taller content scrolls inside). Clamped to the space on the
+/// side the panel grows towards.
+const PANEL_HEIGHT_LOGICAL: f64 = 540.0;
+/// Fallback panel width in logical px when there is no toolbar
+/// to match (`--settings` / no frame): close to the full
+/// toolbar row's natural width.
+const PANEL_FALLBACK_WIDTH_LOGICAL: f64 = 720.0;
+
+/// Where the expanded panel attaches: the toolbar main row's
+/// intended top-left (physical px, as reported by frame events
+/// / persisted in the shell sidecar), plus the quick settings
+/// and region the toolbar layout is computed from. `row` is
+/// `None` when no live toolbar exists to expand from.
+#[derive(Debug, Clone, Copy)]
+struct PanelAnchor {
+    row: Option<(i32, i32)>,
+    settings: ToolbarSettings,
+    region: Region,
+}
+
+/// Placed expanded panel in physical px.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PanelPlacement {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    /// True when the panel sits above the toolbar row (its
+    /// bottom edge is the anchored edge); false when it hangs
+    /// below the row or is a centred fallback.
+    grows_up: bool,
+    /// True when anchored to a live toolbar (always-on-top,
+    /// no taskbar entry); false for the centred fallback.
+    anchored: bool,
+}
+
+/// Place the panel against the toolbar row: same width as the
+/// row, left edges aligned (both clamped into the work area
+/// exactly as the frame clamps the row itself), growing upward
+/// unless the row is near the top edge, where it grows
+/// downward instead. Height is the desired height clamped to
+/// the space on the chosen side, so the panel never covers
+/// the toolbar row or leaves the work area. Pure, so the
+/// edge cases are unit-tested without a display.
+fn panel_placement(
+    row: (i32, i32),
+    toolbar_width: i32,
+    toolbar_height: i32,
+    work: Region,
+    desired_height: i32,
+    gap: i32,
+) -> PanelPlacement {
+    let (row_x, row_y) = clamp_toolbar_position(row, (toolbar_width, toolbar_height), work);
+    let space_above = row_y - work.y - gap;
+    let space_below = work.y + work.height as i32 - (row_y + toolbar_height) - gap;
+    // Upward is the default expansion; downward only when the
+    // space above cannot hold the panel and below holds more.
+    let grows_up = space_above >= desired_height || space_above >= space_below;
+    let space = if grows_up { space_above } else { space_below };
+    let height = desired_height.min(space).max(1);
+    let y = if grows_up {
+        row_y - gap - height
+    } else {
+        row_y + toolbar_height + gap
+    };
+    PanelPlacement {
+        x: row_x,
+        y,
+        width: toolbar_width.max(1),
+        height,
+        grows_up,
+        anchored: true,
+    }
+}
+
+/// Centred fallback placement (`--settings` / no frame): a
+/// borderless panel in the middle of the work area.
+fn panel_fallback_placement(work: Region, scale: f64) -> PanelPlacement {
+    let width = ((PANEL_FALLBACK_WIDTH_LOGICAL * scale).round() as i32)
+        .min(work.width as i32)
+        .max(1);
+    let height = ((PANEL_HEIGHT_LOGICAL * scale).round() as i32)
+        .min(work.height as i32)
+        .max(1);
+    PanelPlacement {
+        x: work.x + (work.width as i32 - width) / 2,
+        y: work.y + (work.height as i32 - height) / 2,
+        width,
+        height,
+        grows_up: false,
+        anchored: false,
+    }
+}
+
+/// Resolve an anchor to a placement using the live monitors.
+/// The work area is selected from the row anchor with the same
+/// rule the frame uses, and the panel width is the full
+/// (idle) toolbar row width fitted to that work area — stable
+/// across the recording/encoding morphs, so the panel never
+/// resizes under the user when a take starts or an encode
+/// settles; during those morphs the narrower row shares the
+/// panel's left edge. Runs on the main thread.
+fn resolve_panel_placement(app: &AppHandle, anchor: PanelAnchor) -> PanelPlacement {
+    let monitors = app.available_monitors().unwrap_or_default();
+    let work_of = |monitor: &tauri::Monitor| {
+        let area = monitor.work_area();
+        Region::new(
+            area.position.x,
+            area.position.y,
+            area.size.width,
+            area.size.height,
+        )
+    };
+    if let Some(row) = anchor.row {
+        let works: Vec<Region> = monitors.iter().map(work_of).collect();
+        if let Some(work) = select_toolbar_work_area(row, &works) {
+            let scale = monitors
+                .iter()
+                .find(|monitor| work_of(monitor) == work)
+                .map(|monitor| monitor.scale_factor())
+                .unwrap_or(1.0);
+            let metrics = FrameMetrics::for_dpi((96.0 * scale).round().max(48.0) as u32);
+            let layout = toolbar_layout_fitted(
+                ToolbarState::Idle,
+                &anchor.settings,
+                anchor.region,
+                &ToolbarDisplay::default(),
+                metrics,
+                Some(work.width as i32),
+            );
+            return panel_placement(
+                row,
+                layout.width,
+                metrics.toolbar,
+                work,
+                (PANEL_HEIGHT_LOGICAL * scale).round() as i32,
+                metrics.scaled(6.0),
+            );
+        }
+    }
+    // No live toolbar (or no monitors enumerated): centred
+    // fallback on the primary monitor, or a plain default rect
+    // when even that is unknown.
+    if let Ok(Some(monitor)) = app.primary_monitor() {
+        return panel_fallback_placement(work_of(&monitor), monitor.scale_factor());
+    }
+    if let Some(monitor) = monitors.first() {
+        return panel_fallback_placement(work_of(monitor), monitor.scale_factor());
+    }
+    PanelPlacement {
+        x: 0,
+        y: 0,
+        width: PANEL_FALLBACK_WIDTH_LOGICAL as i32,
+        height: PANEL_HEIGHT_LOGICAL as i32,
+        grows_up: false,
+        anchored: false,
+    }
+}
+
+/// Panel animation generation: every show / reposition /
+/// destroy bumps it, so a stale animation thread can never
+/// resize a panel that has since moved or collapsed.
+static PANEL_ANIMATION_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Animate the panel from its current rect to `target` over
+/// ~160 ms (ease-out), keeping the anchored edge fixed: a
+/// panel growing upward keeps its bottom edge against the
+/// toolbar while its top edge rises. Runs on its own thread
+/// stepping the window size/position; the main thread and the
+/// controller never block on it. A newer show/reposition/
+/// destroy (generation bump) stops it mid-flight.
+fn animate_panel(app: AppHandle, target: PanelPlacement, generation: u64) {
+    std::thread::Builder::new()
+        .name("croploop-panel-anim".into())
+        .spawn(move || {
+            let Some(window) = app.get_webview_window("main") else {
+                return;
+            };
+            let (Ok(start_pos), Ok(start_size)) = (window.outer_position(), window.inner_size())
+            else {
+                return;
+            };
+            let (sx, sy) = (start_pos.x, start_pos.y);
+            let (sw, sh) = (start_size.width as i32, start_size.height as i32);
+            if (sx, sy, sw, sh) == (target.x, target.y, target.width, target.height) {
+                return;
+            }
+            const STEPS: u32 = 14;
+            for step in 1..=STEPS {
+                if PANEL_ANIMATION_GEN.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(12));
+                let t = step as f64 / f64::from(STEPS);
+                let eased = 1.0 - (1.0 - t).powi(3);
+                let lerp =
+                    |from: i32, to: i32| from + ((f64::from(to - from)) * eased).round() as i32;
+                let width = lerp(sw, target.width).max(1);
+                let height = lerp(sh, target.height).max(1);
+                // The anchored edge stays put: bottom edge when
+                // growing up, top edge otherwise. X follows the
+                // width so the left edge stays aligned with the
+                // toolbar row throughout.
+                let x = lerp(sx, target.x);
+                let y = if target.grows_up {
+                    target.y + target.height - height
+                } else {
+                    lerp(sy, target.y)
+                };
+                let _ = window.set_size(PhysicalSize::new(width as u32, height as u32));
+                let _ = window.set_position(PhysicalPosition::new(x, y));
+            }
+            if PANEL_ANIMATION_GEN.load(Ordering::SeqCst) == generation {
+                let _ =
+                    window.set_size(PhysicalSize::new(target.width as u32, target.height as u32));
+                let _ = window.set_position(PhysicalPosition::new(target.x, target.y));
+            }
+        })
+        .expect("spawn panel animation thread");
+}
+
+/// Show the expanded panel on `view`, creating the borderless
+/// webview if needed and expanding it from the toolbar anchor.
 ///
 /// The requested view + sequence are recorded in the snapshot
 /// *before* creation is queued, so a fresh webview's initial
@@ -1050,7 +1285,12 @@ fn allow_gif_asset(app: &AppHandle, gif_path: &Path) {
 /// first and this creates a fresh window, instead of showing a
 /// window that is about to be destroyed and queueing nothing —
 /// one of the beta.1 dead-window races.
-fn show_main_window(app: &AppHandle, snapshot: &Arc<Mutex<Snapshot>>, view: UiView) {
+fn show_main_window(
+    app: &AppHandle,
+    snapshot: &Arc<Mutex<Snapshot>>,
+    view: UiView,
+    anchor: PanelAnchor,
+) {
     {
         let mut snap = snapshot.lock().expect("snapshot lock");
         snap.requested_view = view;
@@ -1058,49 +1298,90 @@ fn show_main_window(app: &AppHandle, snapshot: &Arc<Mutex<Snapshot>>, view: UiVi
         snap.window_open = true;
     }
     publish_ui_state(app, snapshot);
+    let generation = PANEL_ANIMATION_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let app = app.clone();
     let _ = app.clone().run_on_main_thread(move || {
+        let placement = resolve_panel_placement(&app, anchor);
         if let Some(window) = app.get_webview_window("main") {
             exclude_main_from_capture(&window);
+            let _ = window.set_always_on_top(placement.anchored);
+            let _ = window.set_skip_taskbar(placement.anchored);
             let _ = window.show();
             let _ = window.set_focus();
+            animate_panel(app.clone(), placement, generation);
             return;
         }
-        // Card/sheet size, not a workspace: the result card is
-        // the smaller surface, the gear sheet a little taller.
-        // An existing window keeps whatever size the user left
-        // it at; only creation picks a size.
-        let (width, height) = match view {
-            UiView::Result | UiView::Welcome => (480.0, 580.0),
-            UiView::Settings | UiView::Help | UiView::Diagnostics | UiView::Recovery => {
-                (560.0, 640.0)
-            }
+        // Borderless, non-resizable, no taskbar entry while
+        // anchored: the panel reads as the toolbar expanded,
+        // not as a separate window. Created hidden at a
+        // collapsed height against the anchored edge, then
+        // shown and animated open.
+        let collapsed_height = 48.min(placement.height);
+        let collapsed_y = if placement.grows_up {
+            placement.y + placement.height - collapsed_height
+        } else {
+            placement.y
         };
         match WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
             .title("CropLoop")
-            .inner_size(width, height)
-            .min_inner_size(380.0, 420.0)
+            .decorations(false)
+            .resizable(false)
+            .always_on_top(placement.anchored)
+            .skip_taskbar(placement.anchored)
+            .shadow(true)
+            .visible(false)
             .build()
         {
             Ok(window) => {
                 exclude_main_from_capture(&window);
+                let _ = window.set_size(PhysicalSize::new(
+                    placement.width as u32,
+                    collapsed_height as u32,
+                ));
+                let _ = window.set_position(PhysicalPosition::new(placement.x, collapsed_y));
+                let _ = window.show();
                 let _ = window.set_focus();
+                animate_panel(app.clone(), placement, generation);
             }
-            Err(e) => eprintln!("croploop: creating main window failed: {e}"),
+            Err(e) => eprintln!("croploop: creating panel failed: {e}"),
         }
     });
 }
 
-/// Keep CropLoop's own window out of the capture, like the frame:
-/// a result card / gear sheet overlapping the region must not
-/// appear in the GIF. Idempotent; failure only logs.
+/// Re-anchor an open panel after the toolbar moved (drag end):
+/// snap to the new placement without touching the view, so
+/// local navigation (help/diagnostics/…) is never overridden.
+/// No-op when the panel is collapsed; queued on the main
+/// thread in controller order like show/destroy, and the
+/// existence check inside the closure means a destroy queued
+/// earlier still wins.
+fn reposition_main_window(app: &AppHandle, anchor: PanelAnchor) {
+    PANEL_ANIMATION_GEN.fetch_add(1, Ordering::SeqCst);
+    let app = app.clone();
+    let _ = app.clone().run_on_main_thread(move || {
+        if let Some(window) = app.get_webview_window("main") {
+            let placement = resolve_panel_placement(&app, anchor);
+            let _ = window.set_always_on_top(placement.anchored);
+            let _ = window.set_skip_taskbar(placement.anchored);
+            let _ = window.set_size(PhysicalSize::new(
+                placement.width as u32,
+                placement.height as u32,
+            ));
+            let _ = window.set_position(PhysicalPosition::new(placement.x, placement.y));
+        }
+    });
+}
+
+/// Keep CropLoop's own panel out of the capture, like the frame:
+/// a panel overlapping the region must not appear in the GIF.
+/// Idempotent; failure only logs.
 fn exclude_main_from_capture(window: &tauri::WebviewWindow) {
     #[cfg(windows)]
     {
         if let Ok(hwnd) = window.hwnd() {
             // SAFETY: hwnd belongs to this live window.
             if let Err(e) = unsafe { croploop_capture::exclude_window_from_capture(hwnd.0) } {
-                eprintln!("croploop: excluding webview from capture failed: {e}");
+                eprintln!("croploop: excluding panel from capture failed: {e}");
             }
         }
     }
@@ -1110,16 +1391,17 @@ fn exclude_main_from_capture(window: &tauri::WebviewWindow) {
     }
 }
 
-/// Destroy the webview (never hide it: a hidden webview would
-/// keep its RAM in the idle budget). Queued on the main thread
-/// like creation, preserving operation order.
+/// Destroy the panel webview (never hide it: a hidden webview
+/// would keep its RAM in the idle budget). Queued on the main
+/// thread like creation, preserving operation order.
 fn destroy_main_window(app: &AppHandle, snapshot: &Arc<Mutex<Snapshot>>) {
     snapshot.lock().expect("snapshot lock").window_open = false;
+    PANEL_ANIMATION_GEN.fetch_add(1, Ordering::SeqCst);
     let app = app.clone();
     let _ = app.clone().run_on_main_thread(move || {
         if let Some(window) = app.get_webview_window("main") {
             if let Err(e) = window.destroy() {
-                eprintln!("croploop: destroying webview failed: {e}");
+                eprintln!("croploop: destroying panel failed: {e}");
             }
         }
     });
@@ -1242,9 +1524,28 @@ struct Controller {
 }
 
 impl Controller {
-    /// Show the lazy webview on `view` (creating it if needed).
+    /// Expand the panel on `view` (creating the webview if
+    /// needed), anchored to the live toolbar row when there is
+    /// one. The row position is the last frame-reported /
+    /// persisted one; with no live frame the panel falls back
+    /// to a centred borderless sheet.
     fn show_view(&self, view: UiView) {
-        show_main_window(&self.app, &self.snapshot, view);
+        show_main_window(&self.app, &self.snapshot, view, self.panel_anchor());
+    }
+
+    fn panel_anchor(&self) -> PanelAnchor {
+        PanelAnchor {
+            row: if self.frame_alive && !self.frame_closing {
+                self.shell.toolbar_position
+            } else {
+                None
+            },
+            settings: toolbar_settings(&self.settings, &self.shell),
+            region: self
+                .last_region
+                .or(self.shell.region)
+                .unwrap_or_else(|| Region::new(200, 200, 800, 450)),
+        }
     }
 
     /// Mirror controller-owned state into the snapshot and push
@@ -1358,9 +1659,9 @@ impl Controller {
         self.note_shell_in_snapshot();
         // Startup goes straight to the rectangle + toolbar: no
         // webview at all in the normal path (welcome is the
-        // toolbar prompt, recovery waits in the gear sheet and
+        // toolbar prompt, recovery waits in the gear panel and
         // is announced by toast). Only --settings / no-frame
-        // opens the gear sheet.
+        // opens the gear panel.
         if let Some(view) = startup_view(self.want_frame) {
             self.show_view(view);
         }
@@ -1965,6 +2266,12 @@ impl Controller {
             FrameIntent::ToolbarMoved { x, y } => {
                 self.shell.toolbar_position = Some((x, y));
                 self.persist_shell();
+                // An expanded panel follows the toolbar it is
+                // attached to (reported at drag end, so it snaps
+                // to the dropped position).
+                if self.snapshot.lock().expect("snapshot lock").window_open {
+                    reposition_main_window(&self.app, self.panel_anchor());
+                }
             }
             FrameIntent::FrameClicked => {}
         }
@@ -1974,7 +2281,7 @@ impl Controller {
     /// Cancel means different things by phase: countdown cancel
     /// (frame already back to Idle), encoding cancel (not
     /// optimistic — the toolbar stays in Encoding until the
-    /// encode settles and the result card offers Retry/Discard),
+    /// encode settles and the result panel offers Retry/Discard),
     /// or discard a recording in progress.
     fn on_cancel_intent(&mut self, frame_state: FrameState) {
         if frame_state == FrameState::Countdown {
@@ -2010,7 +2317,7 @@ impl Controller {
                 true
             }
             Phase::Encoding | Phase::Result => {
-                // Quit when the main window closes; if it is not
+                // Quit when the panel collapses; if it is not
                 // open (result retained after closing it), quit
                 // now rather than lingering invisibly.
                 if self.phase == Phase::Encoding
@@ -2025,7 +2332,7 @@ impl Controller {
             }
             Phase::Idle => {
                 // A cancelled/failed take may still be showing in
-                // the main window; let the user finish with it,
+                // the panel; let the user finish with it,
                 // then quit on window close.
                 let window_open = self.snapshot.lock().expect("snapshot lock").window_open;
                 if window_open && (self.last_spool.is_some() || self.last_result.is_some()) {
@@ -2039,8 +2346,8 @@ impl Controller {
         }
     }
 
-    /// Webview X / Esc close. Returns false
-    /// when the app should quit. Closing the window never deletes
+    /// Panel collapse (Esc / collapse button). Returns false
+    /// when the app should quit. Collapsing never deletes
     /// a take: the spool/result stay in the snapshot and are
     /// shown again on reopen (and offered for recovery after a
     /// restart). "Done" / Record again / Delete are the explicit
@@ -2053,7 +2360,7 @@ impl Controller {
         ) {
             CloseAction::KeepForEncoding => {
                 // Progress + cancel live on the toolbar and in
-                // the result view; keep the card reachable.
+                // the expanded result panel; keep it expanded.
                 self.show_view(UiView::Result);
                 true
             }
@@ -2175,7 +2482,7 @@ impl Controller {
         }
         // The toolbar/rectangle are the recording surface (live
         // seconds + size estimate there). Close the webview if
-        // it was showing the take/welcome; leave the gear sheet
+        // it was showing the take/welcome; leave the gear panel
         // if the user is in settings/help/diagnostics/recovery
         // so unsaved edits are not thrown away.
         {
@@ -2457,7 +2764,7 @@ impl Controller {
         // closed. Cancelling keeps the spool; the result view
         // shows the cancelled state with Retry (which asks again).
         // The cancelled state is stored in the snapshot before the
-        // window is shown, so a fresh webview renders it from its
+        // panel is shown, so a fresh webview renders it from its
         // first fetch (beta.1 lost this as a one-shot event).
         if self.settings.ask_first {
             match self.choose_output_path() {
@@ -2531,12 +2838,10 @@ impl Controller {
 
     /// Mark encoding active, reset progress, publish the cancel
     /// flag, and put the toolbar in its Encoding morph (progress
-    /// and Cancel there; rectangle hidden). No webview is created
-    /// for encoding: the result card opens when the encode
-    /// settles. A card/sheet already open on the result or
-    /// recovery view switches to the result view so its progress
-    /// and cancel stay reachable; a gear sheet elsewhere is left
-    /// alone.
+    /// and Cancel there; rectangle hidden). The panel expands
+    /// on the result view so encoding progress + Cancel are in
+    /// the expanded toolbar too, and the finished result lands
+    /// in the same panel when the encode settles.
     fn begin_encoding(&mut self) -> Arc<AtomicBool> {
         self.encoding = true;
         {
@@ -2552,13 +2857,7 @@ impl Controller {
             frame.set_encoding_progress(None);
             frame.set_selection_visible(false);
         }
-        let (window_open, current_view) = {
-            let snap = self.snapshot.lock().expect("snapshot lock");
-            (snap.window_open, snap.current_view)
-        };
-        if window_open && matches!(current_view, UiView::Result | UiView::Recovery) {
-            self.show_view(UiView::Result);
-        }
+        self.show_view(UiView::Result);
         let cancel = Arc::new(AtomicBool::new(false));
         *self.cancel_slot.lock().expect("cancel slot lock") = Some(cancel.clone());
         cancel
@@ -2573,7 +2872,7 @@ impl Controller {
         *self.cancel_slot.lock().expect("cancel slot lock") = None;
         // Settle the non-optimistic encoding Cancel / Stop: the
         // toolbar returns to Idle and the rectangle reappears
-        // behind the result card (frame_show_idle below).
+        // behind the result panel (frame_show_idle below).
         if let Some(frame) = &self.frame {
             frame.set_encoding_progress(None);
         }
@@ -2596,12 +2895,12 @@ impl Controller {
                 self.set_encode_status(EncodeStatus::Ready, None);
                 self.show_view(UiView::Result);
                 emit_to_main(&self.app, "encode-finished", info);
-                // Toolbar idle, rectangle visible behind the result card.
+                // Toolbar idle, rectangle visible behind the result panel.
                 self.frame_show_idle();
             }
             EncodeOutcome::Cancelled => {
                 // Spool is kept; retry_encode / re-export still work.
-                // Status is snapshot state, and the window is shown
+                // Status is snapshot state, and the panel is shown
                 // even if the user had closed it mid-encode path.
                 self.snapshot.lock().expect("snapshot lock").encoding = false;
                 self.phase = if self.last_result.is_some() {
@@ -2855,7 +3154,7 @@ impl Controller {
             let mut snap = self.snapshot.lock().expect("snapshot lock");
             snap.result = None;
             // The take is gone; its frozen clock must not linger
-            // on the result card (discard_result_spool does the
+            // on the result panel (discard_result_spool does the
             // same for Done / Record again).
             snap.elapsed_ms = 0;
         }
@@ -3107,7 +3406,7 @@ impl Controller {
     /// settings and persist the result. The merge happens here,
     /// serialised with every other settings writer on the
     /// controller thread, so a patch built from a stale snapshot
-    /// (gear sheet opened before a toolbar change) still cannot
+    /// (gear panel opened before a toolbar change) still cannot
     /// overwrite fields it does not own.
     fn save_settings_patch(&mut self, patch: SettingsPatch) -> Result<(), String> {
         let mut info = SettingsInfo::from(&self.settings);
@@ -3778,14 +4077,14 @@ fn app_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// Full UI state for the result card / gear sheet.
+/// Full UI state for the expanded result / gear panel.
 #[tauri::command]
 fn get_ui_state(shared: State<'_, Shared>) -> UiStateInfo {
     ui_state(&shared.snapshot)
 }
 
 /// Frontend reports the view it is showing (user navigation), so
-/// backend decisions (e.g. closing the window when recording
+/// backend decisions (e.g. collapsing the panel when recording
 /// starts) respect unsaved settings edits.
 #[tauri::command]
 fn report_view(view: String, shared: State<'_, Shared>) {
@@ -3898,7 +4197,7 @@ fn record_again(shared: State<'_, Shared>) {
 
 /// "Done" with this take: spool deleted (so re-export is no
 /// longer possible), GIF remains in the save folder, back to the
-/// frame. Merely closing the window keeps the take available.
+/// frame. Merely collapsing the panel keeps the take available.
 #[tauri::command]
 fn close_result(shared: State<'_, Shared>) {
     shared.send(ControllerCmd::CloseResult);
@@ -4240,7 +4539,7 @@ pub fn run() {
                 last_toolbar_push: Instant::now(),
             };
             // Startup is rectangle + toolbar with no webview
-            // (gear sheet only for --settings / no frame); the
+            // (gear panel only for --settings / no frame); the
             // controller decides after its recovery scan.
             std::thread::Builder::new()
                 .name("croploop-controller".into())
@@ -4316,8 +4615,69 @@ mod tests {
         // recovery is announced by toast and waits in the gear
         // sheet).
         assert_eq!(startup_view(true), None);
-        // --settings / no frame: gear sheet.
+        // --settings / no frame: gear panel.
         assert_eq!(startup_view(false), Some(UiView::Settings));
+    }
+
+    #[test]
+    fn panel_expands_upward_from_toolbar_at_same_width() {
+        // Toolbar row near the bottom of a 1920x1040 work area:
+        // panel sits directly above it, same width, left edges
+        // aligned, bottom edge a small gap above the row.
+        let work = Region::new(0, 0, 1920, 1040);
+        let placed = panel_placement((560, 980), 770, 44, work, 540, 6);
+        assert_eq!(placed.width, 770);
+        assert_eq!(placed.x, 560);
+        assert!(placed.grows_up);
+        assert_eq!(placed.height, 540);
+        assert_eq!(placed.y + placed.height, 980 - 6);
+    }
+
+    #[test]
+    fn panel_grows_downward_near_top_edge() {
+        let work = Region::new(0, 0, 1920, 1040);
+        let placed = panel_placement((560, 12), 770, 44, work, 540, 6);
+        assert!(!placed.grows_up);
+        assert_eq!(placed.y, 12 + 44 + 6);
+        assert_eq!(placed.height, 540);
+        assert!(placed.y + placed.height <= 1040);
+    }
+
+    #[test]
+    fn panel_height_clamps_to_space_and_never_covers_toolbar() {
+        // Small work area, toolbar mid-screen: neither side
+        // holds the full height, so the panel takes the larger
+        // side and still leaves the row uncovered.
+        let work = Region::new(0, 0, 1280, 700);
+        let placed = panel_placement((200, 330), 770, 44, work, 540, 6);
+        assert!(placed.height < 540);
+        assert!(placed.y >= work.y);
+        assert!(placed.y + placed.height <= 330 - 6);
+    }
+
+    #[test]
+    fn panel_x_clamps_into_work_area_with_toolbar() {
+        // A row dragged past the right edge is clamped by the
+        // frame; the panel's left edge follows the displayed
+        // row, not the intended one.
+        let work = Region::new(0, 0, 1920, 1040);
+        let placed = panel_placement((1800, 980), 770, 44, work, 540, 6);
+        assert_eq!(placed.x, 1920 - 770);
+        assert_eq!(placed.x + placed.width, 1920);
+    }
+
+    #[test]
+    fn panel_fallback_is_centred_and_clamped() {
+        let work = Region::new(100, 50, 1000, 800);
+        let placed = panel_fallback_placement(work, 1.5);
+        assert!(!placed.anchored);
+        assert_eq!(placed.width, 1000);
+        assert_eq!(placed.height, 800);
+        assert_eq!((placed.x, placed.y), (100, 50));
+        let roomy = panel_fallback_placement(Region::new(0, 0, 3840, 2080), 2.0);
+        assert_eq!(roomy.width, 1440);
+        assert_eq!(roomy.height, 1080);
+        assert_eq!(roomy.x, (3840 - 1440) / 2);
     }
 
     #[test]
@@ -4524,7 +4884,7 @@ mod tests {
 
     #[test]
     fn gear_settings_patch_cannot_carry_toolbar_fields() {
-        // The gear sheet's patch type owns only save folder,
+        // The gear panel's patch type owns only save folder,
         // ask-first and hotkeys: a hotkey save merged into
         // current settings keeps newer toolbar choices, and a
         // patch trying to carry fps/quality/cursor (a stale

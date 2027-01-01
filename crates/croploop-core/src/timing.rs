@@ -154,7 +154,8 @@ mod tests {
         }
     }
 
-    // Ported from test_timing.py (11 checks; the fps loop is five).
+    // Ported from test_timing.py (11 checks; the fps loop covers
+    // every supported rate, 24/30 included).
 
     #[test]
     fn strictly_increasing_min_delay() {
@@ -181,7 +182,7 @@ mod tests {
 
     #[test]
     fn hold_newest_single_change_then_static() {
-        for fps in [5.0, 10.0, 12.0, 15.0, 20.0] {
+        for fps in [5.0, 10.0, 12.0, 15.0, 20.0, 24.0, 30.0] {
             let mut lim = HoldNewestLimiter::new(fps);
             let mut emitted: Vec<(f64, &str)> = Vec::new();
             let change_t = 0.37;

@@ -4,7 +4,7 @@
 //! a small tolerant parser reads what [`Settings::to_json`] writes
 //! and survives hand edits — missing or mistyped fields fall back
 //! to defaults, and an fps outside the supported set
-//! (5/10/12/15/20) is clamped to 10 rather than rejected, so a
+//! (5/10/12/15/20/24/30) is clamped to 10 rather than rejected, so a
 //! corrupt settings file can never block recording.
 
 use std::path::PathBuf;
@@ -15,7 +15,7 @@ use crate::SessionError;
 
 /// Frame rates the UI offers; anything else in a settings file is
 /// clamped to 10 on load.
-pub(crate) const SUPPORTED_FPS: [u32; 5] = [5, 10, 12, 15, 20];
+pub(crate) const SUPPORTED_FPS: [u32; 7] = [5, 10, 12, 15, 20, 24, 30];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -169,7 +169,7 @@ impl Settings {
     pub fn validate(&self) -> Result<(), String> {
         if !SUPPORTED_FPS.contains(&self.fps) {
             return Err(format!(
-                "unsupported fps {} (use 5, 10, 12, 15 or 20)",
+                "unsupported fps {} (use 5, 10, 12, 15, 20, 24 or 30)",
                 self.fps
             ));
         }

@@ -1,9 +1,12 @@
-// CropLoop frontend: result card + gear sheet only (beta.3 shell).
+// CropLoop frontend: expanded result / gear panel only (beta.4).
 //
 // Capture is native — the selection rectangle and floating toolbar
 // are never a webview — so this code runs only in the single lazy
-// webview window (label "main") when it shows the result card after
-// Stop or the gear sheet (settings / help / diagnostics / recovery).
+// borderless panel (label "main") expanded from the toolbar: the
+// result after Stop (encoding progress + Cancel included) or the
+// gear sections (settings / help / diagnostics / recovery). Esc
+// collapses the panel back to the compact toolbar; the backend
+// decides what a collapse means and never discards a take for it.
 // There is no main-window capture view and no bottom control bar;
 // quick settings (preset, frame rate, quality, cursor, mode, delay)
 // live on the toolbar and are not edited here. Welcome is a minimal
@@ -311,7 +314,7 @@ const recoveryArmTimers = new Map<string, number>();
 
 // Clock interpolation between backend elapsed updates (~4/s while
 // recording): base value + when it arrived; paused freezes it. Only
-// used by the minimal recording notice on the result card — the
+// used by the minimal recording notice in the result panel — the
 // live seconds during capture are on the rectangle and toolbar.
 let clockBaseMs = 0;
 let clockBaseAt = 0;
@@ -343,8 +346,8 @@ function showView(view: View, focusHeading = false): void {
   for (const v of VIEWS) {
     el<HTMLElement>(`#view-${v}`).hidden = v !== view;
   }
-  // Section navigation belongs to the gear sheet only; the result
-  // card and welcome prompt are single-purpose surfaces.
+  // Section navigation belongs to the gear sections only; the
+  // result and welcome prompt are single-purpose surfaces.
   el<HTMLElement>("#sheet-nav").hidden = !SHEET_VIEWS.includes(view);
   document.querySelectorAll<HTMLButtonElement>(".nav-btn").forEach((btn) => {
     const active = btn.dataset.view === view;
@@ -373,20 +376,20 @@ function showView(view: View, focusHeading = false): void {
 }
 
 /**
- * Close this surface back to the rectangle + toolbar. Closing the
- * window is deliberately not Done: the backend decides what a close
- * means (keep for encoding progress, destroy the webview with the
- * take retained, or quit when nothing else is alive), so Esc/✕
- * never discards a take. Requires the window-close permission in
- * the app capability; if it is missing the user is told to use the
- * window's own close button rather than silently doing nothing.
+ * Collapse this panel back to the compact toolbar. Collapsing is
+ * deliberately not Done: the backend decides what it means (keep
+ * expanded for encoding progress, destroy the webview with the
+ * take retained, or quit when nothing else is alive), so Esc and
+ * the collapse button never discard a take. Requires the
+ * window-close permission in the app capability; if it is missing
+ * the user is told to use Esc rather than silently doing nothing.
  */
 async function closeSurface(): Promise<void> {
   if (!runningUnderTauri()) {
-    setGlobalStatus("Browser preview — there is no window to close.", "info", true);
+    setGlobalStatus("Browser preview — there is no panel to collapse.", "info", true);
     return;
   }
-  // Encoding progress + cancel live on the result card: go there
+  // Encoding progress + cancel live in the result panel: go there
   // instead of asking the backend to refuse the close. The phase
   // check also covers the ask-before-saving dialogue, when the
   // phase is "encoding" but no encode is running yet — closing
@@ -399,7 +402,7 @@ async function closeSurface(): Promise<void> {
     await getCurrentWindow().close();
   } catch {
     setGlobalStatus(
-      "Could not close from here — use the window close button instead.",
+      "Could not collapse from here — press Esc or use the collapse button instead.",
       "error",
       true,
     );
@@ -493,8 +496,9 @@ function renderResult(): void {
   const errorSection = el<HTMLElement>("#error-section");
   const hasTake = !!result || encodeStatus === "cancelled" || encodeStatus === "failed";
 
-  // Route back to the retained take from the gear sheet: closing
-  // the result card keeps the take, so "Last recording" reopens
+  // Route back to the retained take from the gear panel:
+  // collapsing the result panel keeps the take, so "Last
+  // recording" reopens
   // it (preview, Copy, Smaller, Retry). Unavailable when there is
   // no take to show; available while encoding, so progress and
   // Cancel stay reachable from the sheet too.
@@ -1181,7 +1185,7 @@ function wireEvents(): void {
       .catch((err) => setSettingsStatus(`Could not save: ${errorText(err)}`, "error", true));
   });
 
-  // Keyboard: Esc closes the topmost surface; R/P/S where relevant.
+  // Keyboard: Esc collapses the panel; R/P/S where relevant.
   // Held keys auto-repeat; transport actions fire once per press.
   const transport = (command: string): void => {
     if (!runningUnderTauri()) {
@@ -1202,7 +1206,7 @@ function wireEvents(): void {
         target.isContentEditable);
     if (event.key === "Escape") {
       // First Esc leaves the field (saving the folder, if edited);
-      // a second Esc closes the surface.
+      // a second Esc collapses the panel.
       if (typing) {
         target?.blur();
         return;
@@ -1223,13 +1227,13 @@ function wireEvents(): void {
       if (currentView === "welcome") {
         el<HTMLButtonElement>("#welcome-start").click();
       } else {
-        // Esc closes this surface only — never cancels. The gear
-        // sheet can be open while a recording runs (started from
-        // the toolbar), and closing it must preserve the take,
-        // exactly as the ✕ button does; discarding a recording
-        // is Stop, then Delete/Discard on the result card — not
+        // Esc collapses this panel only — never cancels. The gear
+        // panel can be open while a recording runs (started from
+        // the toolbar), and collapsing it must preserve the take,
+        // exactly as the collapse button does; discarding a recording
+        // is Stop, then Delete/Discard in the result panel — not
         // a side effect of dismissing a sheet. closeSurface also
-        // routes to the result card instead while encoding.
+        // routes to the result panel instead while encoding.
         void closeSurface();
       }
       return;
@@ -1245,7 +1249,7 @@ function wireEvents(): void {
     const phase = ui?.phase;
     switch (event.key.toLowerCase()) {
       case "r":
-        // On the result card R is Record again only when a
+        // In the result panel R is Record again only when a
         // finished GIF exists. A cancelled/failed encode's take
         // exists only as a spool — its sole copy — so R must not
         // invoke record_again there (which discards it without
