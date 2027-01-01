@@ -181,9 +181,11 @@ dialogue releases the controls and keeps the offer.
 
 - Native toolbar and rectangle: R record, P pause/resume,
   S stop, M cycles the capture mode (Region → Window →
-  Full screen, idle only). While the selection overlay is open those keys do
-  nothing — the overlay takes Esc only (cancelling the
-  selection). Esc first closes the custom-size
+  Full screen, idle only). While the selection overlay is open R/P/S do
+  nothing — the overlay takes Esc (cancelling the
+  selection) and M, which advances to the next mode, so
+  cycling through the Window picker can continue to Full
+  screen. Esc first closes the custom-size
   entry if that is open — even with the toolbar or
   rectangle focused and no selection or countdown running, Esc
   then closes the entry instead of quitting. Otherwise Esc

@@ -167,8 +167,11 @@ blocked — recover or discard the offer when you are ready.
 | Esc | First press leaves a focused input, or cancels an armed Delete/recovery-discard confirmation, without closing; otherwise close the gear sheet or result card only — except while encoding, when it goes to (or stays on) the result card, and when the shell was already closed with the card open, when closing the card quits CropLoop (see note below) | Webview surface focused |
 | Arrow keys | Nudge rectangle 1 px (Shift: 10 px) | Rectangle focused |
 
-While the selection overlay is open, R/P/S/M do nothing; the
-overlay takes Esc only, cancelling the selection. The
+While the selection overlay is open, R/P/S do nothing; the
+overlay takes Esc (cancelling the selection) and M, which
+advances to the next capture mode — cycling through Window
+opens its picker, and pressing M again moves on to Full
+screen instead of being trapped in the picker. The
 pause/stop hotkeys are registered only while a recording is in
 progress and released when it stops, so they do not clash with your
 other apps the rest of the time. Both are configurable in the gear

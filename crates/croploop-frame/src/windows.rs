@@ -57,13 +57,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::{
-    apply_preset, clamp_region, clamp_toolbar_position, default_toolbar_position, delay_menu_label,
-    drag_region, elapsed_tag_rect, finalise_drag_region, format_elapsed, format_size_readout,
-    fullscreen_warning, handle_hit_rects, handle_rects, hit_zone, intersect_region,
-    normalise_delay, nudge_region, pick_window_candidate, place_toolbar, preset_menu_label,
-    quality_menu_label, resize_region_clamped, select_toolbar_work_area, size_readout_rect,
-    toolbar_anchor_point, toolbar_layout_fitted, toolbar_row_position, toolbar_top_strip_height,
-    toolbar_window_height, toolbar_window_position, transition, window_pick_region, window_rect,
+    apply_preset, clamp_region, clamp_toolbar_position, custom_entry_layout_fitted,
+    default_toolbar_position, delay_menu_label, drag_region, elapsed_tag_rect,
+    finalise_drag_region, format_elapsed, format_size_readout, fullscreen_warning,
+    handle_hit_rects, handle_rects, hit_zone, intersect_region, normalise_delay, nudge_region,
+    pick_window_candidate, place_toolbar, preset_menu_label, quality_menu_label,
+    resize_region_clamped, select_toolbar_work_area, size_readout_rect, toolbar_anchor_point,
+    toolbar_layout_fitted, toolbar_row_position, toolbar_top_strip_height, toolbar_window_height,
+    toolbar_window_position, transition, welcome_layout_fitted, window_pick_region, window_rect,
     CaptureMode, CountdownTick, CountdownTimer, Edge, FrameCallback, FrameConfig, FrameError,
     FrameEvent, FrameIntent, FrameMetrics, FrameState, QualityChoice, ToolbarControl,
     ToolbarDisplay, ToolbarSettings, ToolbarState, Zone, DELAY_OPTIONS, FPS_OPTIONS, MIN_REGION,
@@ -944,24 +945,11 @@ fn sync_selection(inner: &mut Inner) {
 fn custom_entry_layout(inner: &Inner) -> (Region, Region, Region, Region) {
     let m = inner.toolbar_metrics;
     let top = toolbar_top_strip_height(m, inner.toast.is_some(), inner.welcome) + m.toolbar;
-    let y = top + m.scaled(9.0);
-    let h = m.scaled(28.0);
-    let edit_w = m.scaled(72.0);
-    let x = m.scaled(10.0);
-    let width_edit = Region::new(x, y, edit_w as u32, h as u32);
-    let height_edit = Region::new(x + edit_w + m.scaled(22.0), y, edit_w as u32, h as u32);
-    let apply = Region::new(
-        height_edit.x + edit_w + m.scaled(12.0),
-        y,
-        m.scaled(72.0) as u32,
-        h as u32,
-    );
-    let cancel = Region::new(
-        apply.x + m.scaled(72.0) + m.scaled(6.0),
-        y,
-        m.scaled(72.0) as u32,
-        h as u32,
-    );
+    // Fitted into the toolbar window width: a toolbar shrunk
+    // to a narrow work area shrinks this strip with it, so
+    // Apply/Cancel stay inside the window and reachable.
+    let [width_edit, height_edit, apply, cancel] =
+        custom_entry_layout_fitted(m, top, inner.toolbar_size().0);
     (width_edit, height_edit, apply, cancel)
 }
 
@@ -974,17 +962,10 @@ fn welcome_layout(inner: &Inner) -> (Region, Region) {
     } else {
         0
     };
-    let y = toast_h + m.scaled(36.0);
-    let h = m.scaled(24.0);
-    let checkbox = Region::new(m.scaled(12.0), y, m.scaled(190.0) as u32, h as u32);
-    let width = inner.toolbar_size().0;
-    let dismiss = Region::new(
-        width - m.scaled(96.0),
-        y - m.scaled(2.0),
-        m.scaled(84.0) as u32,
-        m.scaled(28.0) as u32,
-    );
-    (checkbox, dismiss)
+    // Fitted into the toolbar window width, so the checkbox
+    // and dismiss button cannot overlap on a narrow fitted
+    // toolbar.
+    welcome_layout_fitted(m, toast_h, inner.toolbar_size().0)
 }
 
 fn sync_toolbar(inner: &mut Inner) {
@@ -2096,7 +2077,11 @@ fn apply_command(inner: &mut Inner, command: Command) {
 }
 
 fn drain_commands(inner: &mut Inner) {
-    loop {
+    // Check before applying, not just after: the shell may
+    // already be destroyed when the drain starts (a queued
+    // Close applied by an earlier drain, Esc, WM_CLOSE), and
+    // no further command may touch the destroyed windows.
+    while !inner.destroyed {
         let command = inner
             .queue
             .lock()
@@ -2105,9 +2090,6 @@ fn drain_commands(inner: &mut Inner) {
         match command {
             Some(command) => apply_command(inner, command),
             None => break,
-        }
-        if inner.destroyed {
-            break;
         }
     }
 }
@@ -2143,21 +2125,29 @@ fn handle_key(inner: &mut Inner, vk: u16, repeat: bool) -> bool {
         // take cannot be discarded by a stray keypress.
         return true;
     }
+    if vk == VK_M {
+        // Cycle Region → Window → Full screen, so the mode
+        // stays reachable by keyboard even on a monitor too
+        // narrow for a comfortable Mode control. This must
+        // also work while a selection overlay is open:
+        // cycling into Window (or Region) starts that mode's
+        // picker overlay, and M has to advance past it to the
+        // next mode instead of being swallowed by the overlay
+        // guard below. apply_mode replaces/closes the overlay
+        // (start_overlay keeps the original Esc-restore
+        // snapshot, so Esc still restores the mode from before
+        // the cycle sequence).
+        if repeat || inner.custom_entry || inner.state != FrameState::Idle {
+            return false;
+        }
+        let previous_mode = inner.settings.mode;
+        apply_mode(inner, previous_mode.next(), previous_mode);
+        return true;
+    }
     if inner.custom_entry || inner.overlay.is_some() {
         return false;
     }
     match vk {
-        VK_M if !repeat => {
-            // Cycle Region → Window → Full screen, so the mode
-            // stays reachable by keyboard even on a monitor too
-            // narrow for a comfortable Mode control.
-            if inner.state != FrameState::Idle {
-                return false;
-            }
-            let previous_mode = inner.settings.mode;
-            apply_mode(inner, previous_mode.next(), previous_mode);
-            true
-        }
         VK_R if !repeat => {
             start_record(inner);
             true

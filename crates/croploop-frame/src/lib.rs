@@ -1060,6 +1060,99 @@ pub fn toolbar_top_strip_height(m: FrameMetrics, toast: bool, welcome: bool) -> 
     toolbar_window_height(m, toast, welcome, false) - m.toolbar
 }
 
+/// Column boundaries for a strip whose natural design segments
+/// (margins, gaps and controls, in 96-DPI units) may be wider
+/// than the fitted toolbar window: every segment shrinks by
+/// the same factor so the strip ends inside `width` instead of
+/// spilling past the window edge (or, for the welcome strip,
+/// the right-aligned dismiss button overlapping the checkbox).
+/// Boundaries come from cumulative positions, so shrunk
+/// controls can never overlap each other.
+fn fitted_strip_boundaries(m: FrameMetrics, width: i32, segments: &[f64]) -> Vec<i32> {
+    let natural: Vec<i32> = segments.iter().map(|segment| m.scaled(*segment)).collect();
+    let total: i32 = natural.iter().sum();
+    let fit = if width > 0 && total > width {
+        f64::from(width) / f64::from(total)
+    } else {
+        1.0
+    };
+    let mut boundaries = Vec::with_capacity(segments.len() + 1);
+    let mut cumulative = 0;
+    boundaries.push(0);
+    for segment in natural {
+        cumulative += segment;
+        boundaries.push((f64::from(cumulative) * fit).round() as i32);
+    }
+    boundaries
+}
+
+/// Custom-size strip controls (width edit, height edit, Apply,
+/// Cancel) in toolbar client coordinates, fitted into the
+/// toolbar window `width`: on a narrow fitted toolbar the
+/// edits and buttons shrink together instead of running past
+/// the window's right edge, where Cancel would be unreachable.
+pub fn custom_entry_layout_fitted(m: FrameMetrics, top: i32, width: i32) -> [Region; 4] {
+    // margin, edit, "×" gap, edit, gap, Apply, gap, Cancel,
+    // margin.
+    let bounds = fitted_strip_boundaries(
+        m,
+        width,
+        &[10.0, 72.0, 22.0, 72.0, 12.0, 72.0, 6.0, 72.0, 10.0],
+    );
+    let y = top + m.scaled(9.0);
+    let h = m.scaled(28.0) as u32;
+    let rect = |start: usize, end: usize| {
+        Region::new(
+            bounds[start],
+            y,
+            (bounds[end] - bounds[start]).max(1) as u32,
+            h,
+        )
+    };
+    [rect(1, 2), rect(3, 4), rect(5, 6), rect(7, 8)]
+}
+
+/// Welcome strip controls (don't-show-again checkbox, dismiss
+/// button) in toolbar client coordinates, fitted into the
+/// toolbar window `width`: on a narrow fitted toolbar the
+/// checkbox shrinks with the dismiss button instead of the
+/// two overlapping.
+pub fn welcome_layout_fitted(m: FrameMetrics, toast_h: i32, width: i32) -> (Region, Region) {
+    // margin, checkbox, gap, dismiss, margin.
+    let bounds = fitted_strip_boundaries(m, width, &[12.0, 190.0, 8.0, 84.0, 12.0]);
+    let y = toast_h + m.scaled(36.0);
+    if width > bounds[5] {
+        // Roomy toolbar: checkbox at its natural size on the
+        // left, dismiss right-aligned as before.
+        let checkbox = Region::new(
+            bounds[1],
+            y,
+            (bounds[2] - bounds[1]).max(1) as u32,
+            m.scaled(24.0) as u32,
+        );
+        let dismiss = Region::new(
+            width - m.scaled(96.0),
+            y - m.scaled(2.0),
+            m.scaled(84.0) as u32,
+            m.scaled(28.0) as u32,
+        );
+        return (checkbox, dismiss);
+    }
+    let checkbox = Region::new(
+        bounds[1],
+        y,
+        (bounds[2] - bounds[1]).max(1) as u32,
+        m.scaled(24.0) as u32,
+    );
+    let dismiss = Region::new(
+        bounds[3],
+        y - m.scaled(2.0),
+        (bounds[4] - bounds[3]).max(1) as u32,
+        m.scaled(28.0) as u32,
+    );
+    (checkbox, dismiss)
+}
+
 /// Stable toolbar position to persist: the main row's top-left,
 /// derived from the window top-left by excluding the temporary
 /// strip above the row. The window grows upward while a toast
@@ -2378,6 +2471,46 @@ mod tests {
         assert_eq!(CaptureMode::Region.next(), CaptureMode::Window);
         assert_eq!(CaptureMode::Window.next(), CaptureMode::FullScreen);
         assert_eq!(CaptureMode::FullScreen.next(), CaptureMode::Region);
+    }
+
+    #[test]
+    fn fitted_strips_stay_inside_narrow_toolbar() {
+        // At 200% scaling the natural custom-size strip is
+        // ~696 px and the welcome strip ~612 px; a toolbar
+        // fitted to a narrower work area must shrink both
+        // strips with it — Cancel reachable, welcome controls
+        // not overlapping.
+        let m = FrameMetrics::for_dpi(192);
+        for width in [500, 400, 320] {
+            let custom = custom_entry_layout_fitted(m, 0, width);
+            let mut previous_end = 0;
+            for rect in custom {
+                assert!(rect.x >= previous_end, "custom overlap at {width}");
+                assert!(rect.width >= 8, "custom too narrow at {width}");
+                assert!(
+                    rect.x + rect.width as i32 <= width,
+                    "custom spill at {width}"
+                );
+                previous_end = rect.x + rect.width as i32;
+            }
+            let (checkbox, dismiss) = welcome_layout_fitted(m, 0, width);
+            assert!(
+                checkbox.x + checkbox.width as i32 <= dismiss.x,
+                "welcome overlap at {width}"
+            );
+            assert!(dismiss.x + dismiss.width as i32 <= width);
+            assert!(checkbox.width >= 8 && dismiss.width >= 8);
+        }
+        // Roomy widths keep the natural layouts: custom strip
+        // left-aligned at natural size, welcome dismiss
+        // right-aligned.
+        let custom = custom_entry_layout_fitted(m, 0, 1600);
+        assert_eq!(custom[0].x, m.scaled(10.0));
+        assert_eq!(custom[0].width, m.scaled(72.0) as u32);
+        let (checkbox, dismiss) = welcome_layout_fitted(m, 0, 1600);
+        assert_eq!(checkbox.width, m.scaled(190.0) as u32);
+        assert_eq!(dismiss.x, 1600 - m.scaled(96.0));
+        assert_eq!(dismiss.width, m.scaled(84.0) as u32);
     }
 
     #[test]
