@@ -5,7 +5,83 @@ All notable changes to CropLoop are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.0-beta.2] - Unreleased
+## [0.2.0-beta.3] - Unreleased
+
+Shell redesign. Windows only, as beta.2. The session state
+machine, capture backends, spool, settings format and encoder are
+carried over unchanged — the beta.2 encoder is used as-is, so file
+sizes for the same content are unchanged. See
+[docs/UI_BETA3.md](docs/UI_BETA3.md).
+
+### Added
+
+- Capture modes on the toolbar: **Region** (drag-select dotted
+  rectangle), **Window** (hover highlights a window, click snaps
+  the rectangle to it, still adjustable; recording follows the
+  region, so the rectangle stays put if the window moves), and
+  **Full screen** (whole monitor, with a large-file warning in the
+  toolbar before Record).
+- Delayed start: Off / 3 s / 5 s selector, with the countdown shown
+  on the rectangle and the toolbar; Esc cancels.
+- Live elapsed-seconds tag on the rectangle corner while recording
+  (red border, `● 00:07`), updating every second alongside the
+  toolbar clock and an approximate size estimate; paused shows the
+  frozen time in amber. Paused time is excluded, matching the GIF
+  duration.
+- Drag-to-select startup on a dimmed desktop with a live size
+  readout, restored previous region instead of a forced fresh drag,
+  and a one-time first-run prompt above the toolbar with a
+  don't-show-again option.
+
+### Changed
+
+- The capture shell is now a resizable dotted selection rectangle
+  (dual-contrast border, corner and edge handles, click-through
+  interior) plus one small floating toolbar holding mode, preset,
+  Record, frame rate, quality, cursor, delay and the gear. The
+  toolbar morphs in place for recording, paused and encoding
+  states, and preset/quality warnings (large file, degraded
+  quality) are subtitles in the menus themselves. The toolbar
+  can be dragged across monitors, clamped fully inside the
+  work area of whichever monitor its centre is over (on a
+  monitor narrower than the toolbar, its controls shrink to
+  fit so Mode and every other control stay reachable, and
+  the M key cycles the capture mode), and its
+  single last position is remembered (not one per monitor);
+  the rectangle, by contrast, stays clamped to its own
+  monitor.
+- The result is a small card (preview, facts line, Copy / Open
+  folder / Smaller / Record again / Delete / Done) and rare
+  settings, help, diagnostics and recovery live in a compact
+  gear sheet. Both are views in one lazy webview window,
+  destroyed on close (except that closing while encoding keeps
+  the result card, where progress and Cancel live). Done and
+  Record again keep the saved GIF and discard the temporary
+  recording; Delete removes the GIF; merely closing the card
+  keeps the take. Closing the shell while the card is open
+  leaves CropLoop running behind it — Done or closing the card
+  then quits, Record again/Delete bring the shell back.
+  Errors are a small toast above the toolbar, never modal, except the save
+  dialogue when ask-before-saving is enabled.
+- Settings carry over unchanged from beta.2; no action is needed on
+  upgrade. Data-integrity behaviour is preserved: an unsaved
+  spool-only take blocks a new recording in the same session
+  until Retry, Done, Record again or Discard resolves it
+  (merely closing the card does not; after a full restart it
+  is a recovery offer and does not block recording), save
+  dialogues lock the toolbar without deleting the take, and
+  recovery offers keep their busy-state handling.
+- Encoder explicitly unchanged in this release; file-size work is
+  paused for the shell redesign.
+
+### Removed
+
+- The main window and its bottom control bar, along with the
+  settings and help panels during capture. There is no window to
+  manage while recording: rectangle plus toolbar is the whole
+  product during capture.
+
+## [0.2.0-beta.2] - 2026-12-31
 
 Redesign round from first tester feedback. Windows only, as beta.1.
 

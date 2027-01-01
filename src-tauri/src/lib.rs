@@ -1,25 +1,46 @@
-//! CropLoop app shell (M4 record flow wiring, single-window UI).
+//! CropLoop app shell (beta.3: floating toolbar + selection
+//! rectangle, result card / gear sheet webview).
 //!
-//! Architecture: Tauri is used only for one lazy main window
-//! (label `main`) hosting welcome (a dialog) / settings / help /
-//! diagnostics / result / recovery views above a media-player-style
-//! control bar (transport, elapsed clock, quick settings, resolution
-//! preset); the capture frame is native-drawn and
-//! no webview exists in the idle/frame path (plan §4). On Windows
-//! the app starts with **no Tauri window at all**
-//! (`app.windows: []` in tauri.conf.json) unless the first-run
-//! welcome or a recovery offer needs showing, and
-//! `RunEvent::ExitRequested` is prevented while the frame is
-//! alive, so closing/destroying the webview never kills the
-//! recorder. The window is created on demand (welcome, settings,
-//! stop/result, recovery) and destroyed on close, never hidden.
+//! Architecture: capture is native — the selection rectangle and
+//! floating toolbar come from the frame crate and no webview
+//! exists in the capture path. Launch goes straight to the
+//! rectangle + toolbar (restored region, or the dimmed
+//! drag-select overlay when there is none; the first-run welcome
+//! is a prompt strip above the toolbar, not a window). Tauri is
+//! used only for one lazy window (label `main`) hosting the
+//! result card after Stop and the gear sheet (settings / help /
+//! diagnostics / recovery), created on demand at card/sheet size
+//! and destroyed on close, never hidden, so closing it returns
+//! its RAM. `RunEvent::ExitRequested` is prevented while the
+//! frame is alive, so destroying the webview never kills the
+//! recorder; the toolbar close (or Esc at startup) quits,
+//! preserving every take guard below.
+//!
+//! Toolbar intents arrive as `FrameEvent`s: quick settings
+//! (mode/preset/fps/quality/cursor/delay) persist through the
+//! definitive save paths before they are acknowledged, and a
+//! failed save reverts the toolbar display. Delayed start is
+//! owned by the frame (countdown there, then `Record`); the app
+//! never delays again. Record/Pause/Resume are optimistic in the
+//! frame and corrected here on rejection (an unsaved spool-only
+//! take rejects Record with a toast and an Idle toolbar);
+//! Stop and encoding Cancel are not optimistic — this app
+//! answers with `set_toolbar_state(Encoding)` (or the settled
+//! state) and pushes encoding progress to the toolbar. While
+//! recording, elapsed seconds and a spool-based size estimate
+//! are pushed to the toolbar/rectangle about once a second.
+//!
+//! Persisted shell state the session settings format does not
+//! carry (region, toolbar position, capture mode, delayed
+//! start) lives in an app-side JSON sidecar next to
+//! `settings.json` (`shell-state.json`, tolerant parse, atomic
+//! write); the settings file format itself is unchanged.
 //!
 //! UI state lives in the shared snapshot (see `UiStateInfo`): the
 //! frontend renders from a full state fetch on load plus
 //! `ui-state-changed` payloads, so a terminal encode state
 //! (ready / cancelled / failed) can never be lost because an
-//! event fired before a fresh webview registered its listeners —
-//! the root cause of the beta.1 "loading… + Record again" window.
+//! event fired before a fresh webview registered its listeners.
 //! All window creation/destruction is queued on the main thread
 //! in controller order, so a destroy can never land after a
 //! later show and remove the window the show meant to present.
@@ -28,31 +49,36 @@
 //! - **Main (Tauri)** — event loop; creates the single `main`
 //!   window lazily and applies queued show/destroy operations.
 //! - **Frame thread** (Windows) — owns the `!Send` native
-//!   `FrameWindow`, forwards `FrameEvent` intents to the controller,
-//!   runs the Win32 message loop. Driven back via the `Send`
-//!   `FrameHandle` (PostMessageW).
-//! - **Controller thread** — owns `Settings`, the
-//!   `RecordSession<WgcBackend>` while a take exists, the frame
-//!   handle and hotkey registration. While recording/paused it loops
-//!   on `recv_timeout(16ms)` and calls `session.pump(16ms)`; frame
-//!   intents, hotkeys, session events and Tauri commands all arrive
-//!   on its one channel, so session state is never touched from two
-//!   threads.
-//! - **Encode worker** — on Stop the session is moved into a worker
-//!   thread for the blocking encode (progress + cancel via
-//!   `Arc<AtomicBool>`), then handed back to the controller.
-//! - **Hotkey thread** (Windows, recording only) — `RegisterHotKey`
-//!   for the configured pause/stop hotkeys; unregistered on
-//!   stop/cancel so the keys are free the rest of the time.
+//!   `FrameWindow` (rectangle, toolbar, overlay), forwards
+//!   `FrameEvent` intents to the controller, runs the Win32
+//!   message loop. Driven back via the cloneable `Send`
+//!   `FrameHandle` (PostMessageW + command queue).
+//! - **Controller thread** — owns `Settings`, the shell sidecar,
+//!   the `RecordSession<WgcBackend>` while a take exists, the
+//!   frame handle and hotkey registration. While
+//!   recording/paused it loops on `recv_timeout(16ms)` and calls
+//!   `session.pump(16ms)`; frame intents, hotkeys, session
+//!   events and Tauri commands all arrive on its one channel, so
+//!   session state is never touched from two threads.
+//! - **Encode worker** — on Stop the session is moved into a
+//!   worker thread for the blocking encode (progress + cancel
+//!   via `Arc<AtomicBool>`, progress also pushed to the
+//!   toolbar), then handed back to the controller.
+//! - **Hotkey thread** (Windows, recording only) —
+//!   `RegisterHotKey` for the configured pause/stop hotkeys;
+//!   unregistered on stop/cancel so the keys are free the rest
+//!   of the time.
 //!
-//! Single instance (Windows): a named mutex; a second process posts
-//! `croploop_frame::WM_APP_SHOW` to the `CropLoopFrame` window and
-//! exits, which also covers "relaunch while recording" (the frame
-//! comes topmost; its toolbar is the stop UI).
+//! Single instance (Windows): a named mutex; a second process
+//! posts `croploop_frame::WM_APP_SHOW` to the `CropLoopFrame`
+//! window and exits, raising the rectangle + toolbar (also while
+//! recording, where the toolbar is the stop UI); relaunch with
+//! `--settings` additionally opens the gear sheet.
 //!
 //! Recovery: at startup the spool cache dir is scanned; leftover
-//! spools are exposed via `get_recovery` / `recover_take` /
-//! `discard_recovery` instead of being silently deleted.
+//! spools are announced by a toolbar toast and offered in the
+//! gear sheet (`get_recovery` / `recover_take` /
+//! `discard_recovery`) instead of being silently deleted.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,18 +89,21 @@ use std::time::{Duration, Instant, SystemTime};
 use croploop_capture::{BorderStatus, CaptureBackend};
 use croploop_core::Region;
 use croploop_encode::Quality;
-use croploop_frame::{FrameEvent, FrameHandle, FrameIntent, FrameState};
+use croploop_frame::{
+    CaptureMode, FrameConfig, FrameEvent, FrameHandle, FrameIntent, FrameState, QualityChoice,
+    ToolbarSettings, ToolbarState,
+};
 use croploop_session::{
-    auto_save_path, default_save_dir, encode_spool_file, parse_hotkey, quality_step_down,
-    scan_recovery, settings_path, RecordSession, RecoveryOffer, SessionConfig, SessionEvent,
-    SessionState, Settings, TakeResult,
+    auto_save_path, config_dir, default_save_dir, encode_spool_file, parse_hotkey,
+    quality_step_down, scan_recovery, settings_path, RecordSession, RecoveryOffer, SessionConfig,
+    SessionEvent, SessionState, Settings, TakeResult,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 
 /// Capture backend for the controller's session. Windows uses
 /// Windows Graphics Capture; other platforms get the synthetic
-/// backend so the app (main window, recovery, re-export) still
+/// backend so the app (result card, gear sheet, recovery) still
 /// compiles and runs — recording intents never arrive there because
 /// there is no native frame yet.
 #[cfg(windows)]
@@ -140,7 +169,8 @@ pub struct EncodeStateInfo {
     pub can_retry: bool,
 }
 
-/// Views hosted by the single main window. The backend requests a
+/// Views hosted by the single lazy webview window (result
+/// card / gear sheet). The backend requests a
 /// view (with a sequence number, so a fresh webview applies the
 /// latest request from its initial state fetch); the frontend
 /// reports the view the user actually navigated to.
@@ -232,24 +262,221 @@ fn same_spool_path(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Which view a startup window (if any) should show, and whether
-/// one is needed at all. Welcome wins on first run; a recovery
-/// offer opens its view; `--settings` / no-frame opens settings;
-/// otherwise no webview exists in the idle path.
-fn startup_view(onboarding_seen: bool, has_recovery: bool, want_frame: bool) -> Option<UiView> {
-    if !onboarding_seen {
-        Some(UiView::Welcome)
-    } else if has_recovery {
-        Some(UiView::Recovery)
-    } else if !want_frame {
-        Some(UiView::Settings)
-    } else {
+/// Which view a startup window (if any) should show. With a
+/// frame, launch goes straight to the rectangle + toolbar: the
+/// welcome is the toolbar prompt strip and recovery offers wait
+/// in the gear sheet (announced by a toolbar toast), so no
+/// webview exists at startup. Only `--settings` / no-frame
+/// opens the gear sheet.
+fn startup_view(want_frame: bool) -> Option<UiView> {
+    if want_frame {
         None
+    } else {
+        Some(UiView::Settings)
     }
 }
 
-/// What closing the main window means. Encoding keeps the window
-/// (progress + cancel live there); with a frame to fall back to,
+// ---------------------------------------------------------------------------
+// Shell sidecar: region / toolbar position / capture mode / delayed
+// start. The session settings format does not carry these and must
+// stay backward-compatible, so they live in `shell-state.json` next
+// to `settings.json`. Tolerant parse (missing/corrupt/mistyped
+// fields fall back to defaults, so it can never block startup) and
+// atomic write, mirroring the settings file.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShellState {
+    /// Last frame-confirmed region, restored on launch. `None`
+    /// starts the dimmed drag-select overlay instead.
+    region: Option<Region>,
+    /// Remembered toolbar top-left (physical px).
+    toolbar_position: Option<(i32, i32)>,
+    mode: CaptureMode,
+    delay_secs: u32,
+}
+
+impl Default for ShellState {
+    fn default() -> Self {
+        Self {
+            region: None,
+            toolbar_position: None,
+            mode: CaptureMode::Region,
+            delay_secs: 0,
+        }
+    }
+}
+
+fn capture_mode_name(mode: CaptureMode) -> &'static str {
+    match mode {
+        CaptureMode::Region => "region",
+        CaptureMode::Window => "window",
+        CaptureMode::FullScreen => "fullScreen",
+    }
+}
+
+fn parse_capture_mode(text: &str) -> Option<CaptureMode> {
+    match text {
+        "region" => Some(CaptureMode::Region),
+        "window" => Some(CaptureMode::Window),
+        "fullScreen" => Some(CaptureMode::FullScreen),
+        _ => None,
+    }
+}
+
+fn quality_choice(quality: Quality) -> QualityChoice {
+    match quality {
+        Quality::Small => QualityChoice::Small,
+        Quality::Balanced => QualityChoice::Balanced,
+        Quality::Sharp => QualityChoice::Sharp,
+    }
+}
+
+fn quality_from_choice(choice: QualityChoice) -> Quality {
+    match choice {
+        QualityChoice::Small => Quality::Small,
+        QualityChoice::Balanced => Quality::Balanced,
+        QualityChoice::Sharp => Quality::Sharp,
+    }
+}
+
+/// Toolbar quick settings seeded from persisted settings + shell
+/// state. The frame normalises fps/delay to its offered options.
+fn toolbar_settings(settings: &Settings, shell: &ShellState) -> ToolbarSettings {
+    ToolbarSettings {
+        // A mode with no region to restore would strand the
+        // drag-select overlay under a misleading mode label.
+        mode: if shell.region.is_some() {
+            shell.mode
+        } else {
+            CaptureMode::Region
+        },
+        fps: settings.fps,
+        quality: quality_choice(settings.quality),
+        cursor: settings.cursor_enabled,
+        delay_secs: shell.delay_secs,
+    }
+    .normalised()
+}
+
+impl ShellState {
+    fn to_json(self) -> String {
+        let region = self.region.map(|r| {
+            serde_json::json!({
+                "x": r.x, "y": r.y, "width": r.width, "height": r.height,
+            })
+        });
+        let toolbar_position = self
+            .toolbar_position
+            .map(|(x, y)| serde_json::json!({ "x": x, "y": y }));
+        serde_json::json!({
+            "version": 1,
+            "region": region,
+            "toolbarPosition": toolbar_position,
+            "mode": capture_mode_name(self.mode),
+            "delaySecs": self.delay_secs,
+        })
+        .to_string()
+    }
+
+    /// Tolerant parse: anything unusable falls back to defaults
+    /// field by field. A region outside plausible monitor bounds
+    /// is dropped (fresh drag-select) rather than restored
+    /// off-screen; the frame clamps a restored region to its
+    /// monitor on top of this.
+    fn from_json(text: &str) -> ShellState {
+        let mut shell = ShellState::default();
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+            return shell;
+        };
+        let Some(object) = value.as_object() else {
+            return shell;
+        };
+        let int = |value: Option<&serde_json::Value>| {
+            value
+                .and_then(|v| v.as_i64())
+                .and_then(|n| i32::try_from(n).ok())
+        };
+        if let Some(region) = object.get("region").and_then(|v| v.as_object()) {
+            let parsed = (
+                int(region.get("x")),
+                int(region.get("y")),
+                int(region.get("width")),
+                int(region.get("height")),
+            );
+            if let (Some(x), Some(y), Some(width), Some(height)) = parsed {
+                if width > 0
+                    && height > 0
+                    && validate_region_size(width as u32, height as u32).is_ok()
+                    && x.unsigned_abs() <= 100_000
+                    && y.unsigned_abs() <= 100_000
+                {
+                    shell.region = Some(Region::new(x, y, width as u32, height as u32));
+                }
+            }
+        }
+        if let Some(position) = object.get("toolbarPosition").and_then(|v| v.as_object()) {
+            if let (Some(x), Some(y)) = (int(position.get("x")), int(position.get("y"))) {
+                if x.unsigned_abs() <= 100_000 && y.unsigned_abs() <= 100_000 {
+                    shell.toolbar_position = Some((x, y));
+                }
+            }
+        }
+        if let Some(mode) = object
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .and_then(parse_capture_mode)
+        {
+            shell.mode = mode;
+        }
+        if let Some(delay) = object.get("delaySecs").and_then(|v| v.as_u64()) {
+            shell.delay_secs =
+                croploop_frame::normalise_delay(delay.min(u64::from(u32::MAX)) as u32);
+        }
+        shell
+    }
+
+    fn load(path: &Path) -> ShellState {
+        std::fs::read_to_string(path)
+            .map(|text| ShellState::from_json(&text))
+            .unwrap_or_default()
+    }
+
+    /// Atomic via temp file + rename, like the settings file.
+    fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let temp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+        std::fs::write(&temp, self.to_json())?;
+        if let Err(e) = std::fs::rename(&temp, path) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+/// `config_dir()/shell-state.json`, when a config dir is known.
+fn shell_state_path() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("shell-state.json"))
+}
+
+/// Encoding progress as a 0.0–1.0 fraction for the toolbar, or
+/// `None` (indeterminate) until a frame total is known.
+fn encode_progress_fraction(frames_done: u64, frames_total: u64) -> Option<f32> {
+    if frames_total == 0 {
+        None
+    } else {
+        Some((frames_done as f32 / frames_total as f32).clamp(0.0, 1.0))
+    }
+}
+
+/// What closing the webview means. Encoding keeps the window
+/// (progress + cancel also live on the toolbar); with a frame
+/// to fall back to,
 /// closing only destroys the webview and the take stays available
 /// on reopen; with no frame, closing quits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,7 +525,7 @@ pub struct UiStateInfo {
     pub recent_errors: Vec<String>,
     /// Recorded time (paused intervals excluded), live while
     /// recording/paused and frozen at the take duration after
-    /// Stop. Drives the control-bar mm:ss clock.
+    /// Stop. Drives the result-card clock.
     pub elapsed_ms: u64,
     /// Frame-confirmed region size, for the resolution preset
     /// dropdown and size warnings. A requested preset size only
@@ -337,6 +564,110 @@ impl From<&Settings> for SettingsInfo {
             stop_hotkey: s.stop_hotkey.clone(),
             ask_first: s.ask_first,
             onboarding_seen: s.onboarding_seen,
+        }
+    }
+}
+
+/// A field-scoped settings change: only the fields present are
+/// applied, merged by the controller into its current settings
+/// at the moment the change is processed. Writers never submit a
+/// whole record built from a possibly stale base, so a gear-sheet
+/// save (save folder / ask-first / hotkeys) cannot revert a newer
+/// toolbar choice (fps / quality / cursor), or vice versa —
+/// whichever order the two writers' changes arrive in, each one
+/// touches only its own fields. `onboarding_seen` is not
+/// patchable here; `set_onboarding_seen` owns it.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsPatch {
+    #[serde(default)]
+    pub fps: Option<u32>,
+    #[serde(default)]
+    pub quality: Option<String>,
+    #[serde(default)]
+    pub cursor_enabled: Option<bool>,
+    /// Outer `None`: field absent, keep the current folder.
+    /// `Some(None)`: explicit JSON null, clear back to the
+    /// default folder. `Some(Some(dir))`: set the folder.
+    #[serde(default, deserialize_with = "deserialize_present")]
+    pub save_dir: Option<Option<String>>,
+    #[serde(default)]
+    pub pause_hotkey: Option<String>,
+    #[serde(default)]
+    pub stop_hotkey: Option<String>,
+    #[serde(default)]
+    pub ask_first: Option<bool>,
+}
+
+/// Deserialize a present field as `Some(value)`, so an explicit
+/// JSON null stays distinguishable from an absent field (which
+/// `#[serde(default)]` fills with `None`).
+fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+/// The gear sheet's view of a settings patch: only the fields
+/// that surface owns (save folder, ask-first, hotkeys). The
+/// toolbar's fps/quality/cursor are not deserialisable here at
+/// all (`deny_unknown_fields`), so a gear-sheet save built on a
+/// stale snapshot cannot carry — let alone revert — a newer
+/// toolbar choice. The native toolbar writer builds a
+/// `SettingsPatch` directly in the controller instead.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GearSettingsPatch {
+    /// As on `SettingsPatch`: absent keeps, explicit null clears.
+    #[serde(default, deserialize_with = "deserialize_present")]
+    pub save_dir: Option<Option<String>>,
+    #[serde(default)]
+    pub pause_hotkey: Option<String>,
+    #[serde(default)]
+    pub stop_hotkey: Option<String>,
+    #[serde(default)]
+    pub ask_first: Option<bool>,
+}
+
+impl From<GearSettingsPatch> for SettingsPatch {
+    fn from(patch: GearSettingsPatch) -> Self {
+        Self {
+            save_dir: patch.save_dir,
+            pause_hotkey: patch.pause_hotkey,
+            stop_hotkey: patch.stop_hotkey,
+            ask_first: patch.ask_first,
+            ..Self::default()
+        }
+    }
+}
+
+impl SettingsPatch {
+    /// Apply only the fields this patch carries onto `info`
+    /// (the controller's current settings); every other field
+    /// keeps its current value.
+    fn apply_to(&self, info: &mut SettingsInfo) {
+        if let Some(fps) = self.fps {
+            info.fps = fps;
+        }
+        if let Some(quality) = &self.quality {
+            info.quality = quality.clone();
+        }
+        if let Some(cursor_enabled) = self.cursor_enabled {
+            info.cursor_enabled = cursor_enabled;
+        }
+        if let Some(save_dir) = &self.save_dir {
+            info.save_dir = save_dir.clone();
+        }
+        if let Some(pause_hotkey) = &self.pause_hotkey {
+            info.pause_hotkey = pause_hotkey.clone();
+        }
+        if let Some(stop_hotkey) = &self.stop_hotkey {
+            info.stop_hotkey = stop_hotkey.clone();
+        }
+        if let Some(ask_first) = self.ask_first {
+            info.ask_first = ask_first;
         }
     }
 }
@@ -426,7 +757,7 @@ struct Snapshot {
     state_seq: u64,
     /// View the frontend last reported showing (user navigation).
     current_view: UiView,
-    /// Whether the main window exists or is queued to be created.
+    /// Whether the webview exists or is queued to be created.
     /// Set synchronously by show/destroy so controller decisions
     /// (e.g. quit when the frame closes) never depend on whether
     /// the queued main-thread operation has run yet.
@@ -451,6 +782,10 @@ struct Snapshot {
     elapsed_ms: u64,
     region_width: u32,
     region_height: u32,
+    /// Toolbar capture mode / delayed start (diagnostics only;
+    /// not part of the frontend state payload).
+    capture_mode: String,
+    delay_secs: u32,
 }
 
 impl Snapshot {
@@ -479,6 +814,8 @@ impl Snapshot {
             elapsed_ms: 0,
             region_width: 0,
             region_height: 0,
+            capture_mode: capture_mode_name(CaptureMode::Region).to_string(),
+            delay_secs: 0,
         }
     }
 }
@@ -519,6 +856,8 @@ enum ControllerCmd {
     FrameReady {
         handle: FrameHandle,
         hwnd: isize,
+        toolbar_hwnd: isize,
+        overlay_hwnd: isize,
         region: Region,
     },
     FrameFailed(String),
@@ -536,7 +875,7 @@ enum ControllerCmd {
     RecordAgain,
     CloseResult,
     DeleteTake(Sender<Result<(), String>>),
-    SaveSettings(SettingsInfo, Sender<Result<(), String>>),
+    SaveSettings(SettingsPatch, Sender<Result<(), String>>),
     ReexportSmaller,
     RetryEncode,
     RecoverTake(PathBuf, Sender<Result<(), String>>),
@@ -593,20 +932,39 @@ enum Phase {
     Result,
 }
 
-/// Frame border/toolbar state matching the controller phase.
-/// Encoding/result/idle all show the idle frame; recording and
-/// paused must be preserved (resize lock, pause/stop buttons)
-/// whenever the frame is re-shown, e.g. when the main window is
-/// closed mid-take.
-fn frame_state_for_phase(phase: Phase) -> FrameState {
+/// Toolbar state matching the controller phase, used to answer
+/// non-optimistic intents (Stop, encoding Cancel) and to correct
+/// optimistic ones the app rejected. Recording/paused must be
+/// preserved (resize lock, pause/stop controls) whenever the
+/// frame is re-shown, e.g. when the webview is closed mid-take;
+/// encoding keeps its progress morph; result/idle show the idle
+/// toolbar behind any result card.
+fn toolbar_state_for_phase(phase: Phase) -> ToolbarState {
     match phase {
-        Phase::Recording => FrameState::Recording,
-        Phase::Paused => FrameState::Paused,
-        Phase::Idle | Phase::Encoding | Phase::Result => FrameState::Idle,
+        Phase::Recording => ToolbarState::Recording,
+        Phase::Paused => ToolbarState::Paused,
+        Phase::Encoding => ToolbarState::Encoding,
+        Phase::Idle | Phase::Result => ToolbarState::Idle,
     }
 }
 
-/// How long a control-bar preset resize may stay unconfirmed
+/// Toolbar state to push on a show-only path (the webview closed;
+/// just re-show the frame), or `None` to leave the frame's state
+/// untouched. A delayed-start countdown lives only in the frame
+/// while the controller is still Idle/Result, so pushing Idle
+/// there would clear the countdown and kill its timer — closing
+/// the gear sheet mid-countdown must not cancel the recording
+/// that is about to start. Recording/paused/encoding still push
+/// their morph, so closing the webview mid-take keeps the
+/// pause/stop/progress controls (and the resize lock).
+fn show_only_toolbar_state(phase: Phase) -> Option<ToolbarState> {
+    match phase {
+        Phase::Recording | Phase::Paused | Phase::Encoding => Some(toolbar_state_for_phase(phase)),
+        Phase::Idle | Phase::Result => None,
+    }
+}
+
+/// How long a preset resize may stay unconfirmed
 /// before it is treated as lost. The frame normally answers with
 /// `RegionChanged` within a message-loop turn; the timeout only
 /// covers a request the frame dropped (e.g. resize became locked
@@ -625,7 +983,7 @@ fn pending_region_expired(requested_at: Instant, now: Instant) -> bool {
 
 fn emit_to_main<T: Serialize + Clone>(app: &AppHandle, event: &str, payload: T) {
     if let Err(e) = app.emit_to("main", event, payload) {
-        eprintln!("croploop: emit {event} to main window failed: {e}");
+        eprintln!("croploop: emit {event} to webview failed: {e}");
     }
 }
 
@@ -656,7 +1014,7 @@ fn ui_state(snapshot: &Arc<Mutex<Snapshot>>) -> UiStateInfo {
     }
 }
 
-/// Push the full UI state to the main window (if it exists). A
+/// Push the full UI state to the webview (if it exists). A
 /// window created afterwards fetches the same state on load, so
 /// a missed event never strands the UI.
 fn publish_ui_state(app: &AppHandle, snapshot: &Arc<Mutex<Snapshot>>) {
@@ -679,7 +1037,8 @@ fn allow_gif_asset(app: &AppHandle, gif_path: &Path) {
     }
 }
 
-/// Show the single main window on `view`, creating it lazily.
+/// Show the single lazy webview on `view`, creating it at
+/// result-card / gear-sheet size.
 ///
 /// The requested view + sequence are recorded in the snapshot
 /// *before* creation is queued, so a fresh webview's initial
@@ -707,10 +1066,20 @@ fn show_main_window(app: &AppHandle, snapshot: &Arc<Mutex<Snapshot>>, view: UiVi
             let _ = window.set_focus();
             return;
         }
+        // Card/sheet size, not a workspace: the result card is
+        // the smaller surface, the gear sheet a little taller.
+        // An existing window keeps whatever size the user left
+        // it at; only creation picks a size.
+        let (width, height) = match view {
+            UiView::Result | UiView::Welcome => (480.0, 580.0),
+            UiView::Settings | UiView::Help | UiView::Diagnostics | UiView::Recovery => {
+                (560.0, 640.0)
+            }
+        };
         match WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
             .title("CropLoop")
-            .inner_size(760.0, 660.0)
-            .min_inner_size(460.0, 480.0)
+            .inner_size(width, height)
+            .min_inner_size(380.0, 420.0)
             .build()
         {
             Ok(window) => {
@@ -723,15 +1092,15 @@ fn show_main_window(app: &AppHandle, snapshot: &Arc<Mutex<Snapshot>>, view: UiVi
 }
 
 /// Keep CropLoop's own window out of the capture, like the frame:
-/// a settings/result window overlapping the region must not appear
-/// in the GIF. Idempotent; failure only logs.
+/// a result card / gear sheet overlapping the region must not
+/// appear in the GIF. Idempotent; failure only logs.
 fn exclude_main_from_capture(window: &tauri::WebviewWindow) {
     #[cfg(windows)]
     {
         if let Ok(hwnd) = window.hwnd() {
             // SAFETY: hwnd belongs to this live window.
             if let Err(e) = unsafe { croploop_capture::exclude_window_from_capture(hwnd.0) } {
-                eprintln!("croploop: excluding main window from capture failed: {e}");
+                eprintln!("croploop: excluding webview from capture failed: {e}");
             }
         }
     }
@@ -741,7 +1110,7 @@ fn exclude_main_from_capture(window: &tauri::WebviewWindow) {
     }
 }
 
-/// Destroy the main window (never hide it: a hidden webview would
+/// Destroy the webview (never hide it: a hidden webview would
 /// keep its RAM in the idle budget). Queued on the main thread
 /// like creation, preserving operation order.
 fn destroy_main_window(app: &AppHandle, snapshot: &Arc<Mutex<Snapshot>>) {
@@ -750,7 +1119,7 @@ fn destroy_main_window(app: &AppHandle, snapshot: &Arc<Mutex<Snapshot>>) {
     let _ = app.clone().run_on_main_thread(move || {
         if let Some(window) = app.get_webview_window("main") {
             if let Err(e) = window.destroy() {
-                eprintln!("croploop: destroying main window failed: {e}");
+                eprintln!("croploop: destroying webview failed: {e}");
             }
         }
     });
@@ -760,17 +1129,20 @@ fn destroy_main_window(app: &AppHandle, snapshot: &Arc<Mutex<Snapshot>>) {
 // Frame thread
 // ---------------------------------------------------------------------------
 
-/// Spawn the native frame on its own thread. The callback forwards
-/// intents to the controller; the handle + raw HWND are sent back
-/// first so the controller can drive/exclude the window.
-fn spawn_frame_thread(tx: Sender<ControllerCmd>) {
+/// Spawn the native frame on its own thread, seeded from the
+/// persisted settings + shell state (region restored or
+/// drag-select, toolbar position, quick settings, welcome
+/// prompt). The callback forwards intents to the controller; the
+/// handle + raw HWNDs are sent back first so the controller can
+/// drive the shell and exclude all three windows from capture.
+fn spawn_frame_thread(tx: Sender<ControllerCmd>, config: FrameConfig) {
     std::thread::Builder::new()
         .name("croploop-frame".into())
         .spawn(move || {
-            use croploop_frame::{FrameConfig, FrameWindow};
+            use croploop_frame::FrameWindow;
             let intent_tx = tx.clone();
             let mut frame = match FrameWindow::new(
-                FrameConfig::default(),
+                config,
                 Box::new(move |event| {
                     let _ = intent_tx.send(ControllerCmd::Frame(event));
                 }),
@@ -784,6 +1156,8 @@ fn spawn_frame_thread(tx: Sender<ControllerCmd>) {
             let _ = tx.send(ControllerCmd::FrameReady {
                 handle: frame.handle(),
                 hwnd: frame.raw_handle(),
+                toolbar_hwnd: frame.toolbar_raw_handle(),
+                overlay_hwnd: frame.overlay_raw_handle(),
                 region: frame.region(),
             });
             frame.show();
@@ -810,6 +1184,29 @@ struct Controller {
     encoding: bool,
     frame: Option<FrameHandle>,
     frame_hwnd: isize,
+    toolbar_hwnd: isize,
+    overlay_hwnd: isize,
+    /// Toolbar Close / Esc-at-startup received: the shell windows
+    /// are being destroyed, so dialogues must not be owned by
+    /// them and setters are no-ops. Cleared when a frame is ready.
+    frame_closing: bool,
+    /// Persisted shell state (sidecar) and its write throttle:
+    /// region changes stream in during a drag, so writes are
+    /// coalesced and flushed on the next settled intent.
+    shell: ShellState,
+    shell_dirty: bool,
+    last_shell_write: Instant,
+    /// A region the frame has actually confirmed (restored,
+    /// drag-selected, preset-applied). Record rejects until this
+    /// is set, so the seed region behind the startup drag-select
+    /// can never be captured unselected.
+    region_confirmed: bool,
+    /// Welcome prompt dismissed this session (without
+    /// don't-show-again): do not reshow it on a frame respawn.
+    welcome_dismissed: bool,
+    /// Recovery offers existed at startup: announce them by
+    /// toolbar toast once the frame is ready (no startup window).
+    recovery_pending_toast: bool,
     frame_alive: bool,
     frame_alive_flag: Arc<AtomicBool>,
     /// Whether this process should have a native frame at all
@@ -817,7 +1214,7 @@ struct Controller {
     want_frame: bool,
     hotkeys: Option<win::HotkeyControl>,
     /// Frame was closed while a take/result existed: quit once the
-    /// main window is closed instead of lingering invisibly.
+    /// webview is closed instead of lingering invisibly.
     quit_after_result_close: bool,
     /// Spool of the most recent take, for retry/re-export when the
     /// session object is gone (e.g. recovered take).
@@ -825,8 +1222,8 @@ struct Controller {
     last_result: Option<ResultInfo>,
     spool_dir: PathBuf,
     pending_pump_error: Option<String>,
-    /// Last region the frame reported; control-bar Record starts
-    /// on it, exactly as the frame's own Record button would.
+    /// Last frame-confirmed region; webview Record starts on
+    /// it, exactly as the toolbar Record would.
     /// Only frame-confirmed regions land here (and in the
     /// snapshot): a requested preset size is never stored here
     /// before the frame applies and clamps it.
@@ -840,10 +1237,12 @@ struct Controller {
     pending_region_size: Option<((u32, u32), Instant)>,
     /// Throttles elapsed-clock snapshot publishes while recording.
     last_elapsed_publish: Instant,
+    /// Throttles elapsed/size pushes to the toolbar (~1/s).
+    last_toolbar_push: Instant,
 }
 
 impl Controller {
-    /// Show the main window on `view` (creating it lazily).
+    /// Show the lazy webview on `view` (creating it if needed).
     fn show_view(&self, view: UiView) {
         show_main_window(&self.app, &self.snapshot, view);
     }
@@ -887,10 +1286,10 @@ impl Controller {
         snap.encode_error = error;
     }
 
-    /// Surface an error to the user (main window, if open),
-    /// log it, and remember it for Copy diagnostics. Consecutive
-    /// duplicates are stored once so a repeating pump error cannot
-    /// flood the list.
+    /// Surface an error to the user (toast above the toolbar,
+    /// plus the webview if open), log it, and remember it for
+    /// Copy diagnostics. Consecutive duplicates are stored once
+    /// so a repeating pump error cannot flood the list.
     fn report_error(&mut self, message: &str) {
         eprintln!("croploop: {message}");
         {
@@ -903,8 +1302,33 @@ impl Controller {
                 }
             }
         }
+        self.toast(message);
         emit_to_main(&self.app, "session-error", message.to_string());
         publish_ui_state(&self.app, &self.snapshot);
+    }
+
+    /// Push elapsed seconds + spool-based size estimate to the
+    /// toolbar/rectangle, about once a second while recording
+    /// (and once on pause, frozen). The estimate is the spool
+    /// size so far, labelled approximate in the toolbar; the
+    /// finished GIF is usually smaller.
+    fn push_toolbar_clock(&mut self) {
+        self.last_toolbar_push = Instant::now();
+        let Some(frame) = &self.frame else { return };
+        let elapsed_secs = self
+            .session
+            .as_ref()
+            .map(|session| session.elapsed().as_secs())
+            .unwrap_or(0);
+        frame.set_elapsed(elapsed_secs);
+        let estimate = self
+            .session
+            .as_ref()
+            .and_then(|session| session.spool_path().map(Path::to_path_buf))
+            .or_else(|| self.last_spool.clone())
+            .and_then(|spool| std::fs::metadata(spool).ok())
+            .map(|metadata| metadata.len());
+        frame.set_size_estimate(estimate);
     }
 
     fn run(mut self) {
@@ -930,26 +1354,30 @@ impl Controller {
         }
         self.snapshot.lock().expect("snapshot lock").recovery =
             offers.iter().map(RecoveryInfo::from).collect();
-        // Startup window decision, in the one main window:
-        // welcome on first run, recovery offer if a spool was
-        // left behind, settings for --settings / no-frame, and
-        // no webview at all in the normal frame-only idle path.
-        if let Some(view) = startup_view(
-            self.settings.onboarding_seen,
-            !offers.is_empty(),
-            self.want_frame,
-        ) {
+        self.recovery_pending_toast = !offers.is_empty();
+        self.note_shell_in_snapshot();
+        // Startup goes straight to the rectangle + toolbar: no
+        // webview at all in the normal path (welcome is the
+        // toolbar prompt, recovery waits in the gear sheet and
+        // is announced by toast). Only --settings / no-frame
+        // opens the gear sheet.
+        if let Some(view) = startup_view(self.want_frame) {
             self.show_view(view);
         }
 
         if self.want_frame {
-            spawn_frame_thread(self.tx.clone());
+            let config = self.frame_config();
+            spawn_frame_thread(self.tx.clone(), config);
         }
 
         loop {
             let recording = matches!(self.phase, Phase::Recording | Phase::Paused);
-            let cmd = if recording {
-                match self.rx.recv_timeout(Duration::from_millis(16)) {
+            // A dirty shell sidecar (region drag in progress)
+            // also wakes the loop so the coalesced write flushes
+            // even when no further intent arrives.
+            let cmd = if recording || self.shell_dirty {
+                let timeout = if recording { 16 } else { 250 };
+                match self.rx.recv_timeout(Duration::from_millis(timeout)) {
                     Ok(cmd) => Some(cmd),
                     Err(RecvTimeoutError::Timeout) => None,
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -983,7 +1411,7 @@ impl Controller {
                         if session.state() == SessionState::Idle {
                             self.phase = Phase::Idle;
                             self.stop_hotkeys();
-                            self.frame_set_state(FrameState::Idle);
+                            self.frame_set_toolbar_state(ToolbarState::Idle);
                         }
                     }
                 }
@@ -991,18 +1419,26 @@ impl Controller {
             if let Some(message) = self.pending_pump_error.take() {
                 self.report_error(&message);
             }
-            // Control-bar clock: republish ~4×/s while recording
+            // Toolbar/rectangle clock + size estimate: ~1/s
+            // while recording. Paused is excluded: the clock is
+            // frozen then and the pause transition pushed it.
+            if self.phase == Phase::Recording
+                && self.last_toolbar_push.elapsed() >= Duration::from_secs(1)
+            {
+                self.push_toolbar_clock();
+            }
+            // Webview clock: republish ~4×/s while recording
             // (only when the window exists — no webview, no cost).
-            // Paused is excluded: the clock is frozen then and the
-            // pause transition already published it, so republishing
-            // the identical full snapshot would only make the
-            // frontend rebuild unchanged controls.
             if self.phase == Phase::Recording
                 && self.last_elapsed_publish.elapsed() >= Duration::from_millis(250)
                 && self.snapshot.lock().expect("snapshot lock").window_open
             {
                 self.last_elapsed_publish = Instant::now();
                 self.sync_snapshot();
+            }
+            // Flush a coalesced shell-sidecar write (region drag).
+            if self.shell_dirty && self.last_shell_write.elapsed() >= Duration::from_millis(500) {
+                self.persist_shell();
             }
         }
     }
@@ -1014,21 +1450,40 @@ impl Controller {
             ControllerCmd::FrameReady {
                 handle,
                 hwnd,
+                toolbar_hwnd,
+                overlay_hwnd,
                 region,
             } => {
                 self.frame = Some(handle);
                 self.frame_hwnd = hwnd;
+                self.toolbar_hwnd = toolbar_hwnd;
+                self.overlay_hwnd = overlay_hwnd;
                 self.frame_alive = true;
+                self.frame_closing = false;
                 self.frame_alive_flag.store(true, Ordering::SeqCst);
-                // A fresh frame's initial region is confirmed;
-                // any preset asked of a previous frame is moot.
+                // Any preset asked of a previous frame is moot.
+                // The seeded region is only confirmed when it was
+                // restored; behind the startup drag-select it is
+                // a placeholder Record must not capture.
                 self.pending_region_size = None;
+                self.region_confirmed = self.shell.region.is_some();
                 self.note_region(region);
+                if self.region_confirmed {
+                    // Persist the region as clamped to its
+                    // monitor by the frame, not the stale seed.
+                    self.shell.region = Some(region);
+                    self.persist_shell();
+                }
+                if self.recovery_pending_toast {
+                    self.recovery_pending_toast = false;
+                    self.toast("An unfinished recording was kept — open Settings to recover it");
+                }
             }
             ControllerCmd::FrameFailed(message) => {
                 eprintln!("croploop: native frame unavailable ({message}); opening settings");
                 self.pending_region_size = None;
                 self.frame_alive = false;
+                self.frame_closing = false;
                 self.frame_alive_flag.store(false, Ordering::SeqCst);
                 self.show_view(if self.settings.onboarding_seen {
                     UiView::Settings
@@ -1052,8 +1507,12 @@ impl Controller {
             },
             ControllerCmd::HotkeyStop => {
                 if matches!(self.phase, Phase::Recording | Phase::Paused) {
-                    self.frame_set_state(FrameState::Idle);
+                    // begin_encode answers the toolbar with the
+                    // Encoding morph, as for toolbar Stop.
                     self.begin_encode();
+                    if matches!(self.phase, Phase::Recording | Phase::Paused) {
+                        self.frame_set_toolbar_state(toolbar_state_for_phase(self.phase));
+                    }
                 }
             }
             ControllerCmd::HotkeyStatus { errors } => {
@@ -1076,8 +1535,18 @@ impl Controller {
             ControllerCmd::DeleteTake(ack) => {
                 let _ = ack.send(self.delete_take());
             }
-            ControllerCmd::SaveSettings(info, ack) => {
-                let _ = ack.send(self.save_settings(info));
+            ControllerCmd::SaveSettings(patch, ack) => {
+                // Field-scoped patch, merged into the current
+                // settings here in the controller: a gear-sheet
+                // save can never revert a toolbar choice made
+                // after the sheet's snapshot was taken.
+                let outcome = self.save_settings_patch(patch);
+                if outcome.is_ok() {
+                    // Keep the toolbar display in step with the
+                    // persisted quick settings.
+                    self.sync_toolbar_settings();
+                }
+                let _ = ack.send(outcome);
             }
             ControllerCmd::ReexportSmaller => self.reexport_smaller(),
             ControllerCmd::RetryEncode => self.retry_encode(),
@@ -1086,10 +1555,30 @@ impl Controller {
             }
             ControllerCmd::DiscardRecovery(path) => self.discard_recovery(&path),
             ControllerCmd::MarkOnboardingSeen(ack) => {
-                let _ = ack.send(self.set_onboarding_seen(true));
+                let outcome = self.set_onboarding_seen(true);
+                if outcome.is_ok() {
+                    self.welcome_dismissed = true;
+                    if let Some(frame) = &self.frame {
+                        frame.set_welcome_prompt(false);
+                    }
+                }
+                let _ = ack.send(outcome);
             }
             ControllerCmd::SetOnboardingSeen(seen, ack) => {
-                let _ = ack.send(self.set_onboarding_seen(seen));
+                let outcome = self.set_onboarding_seen(seen);
+                if outcome.is_ok() {
+                    // Gear-sheet welcome toggle takes effect on
+                    // the toolbar prompt immediately when idle;
+                    // mid-take it applies from the next launch /
+                    // frame respawn instead of covering transport.
+                    self.welcome_dismissed = seen;
+                    if matches!(self.phase, Phase::Idle | Phase::Result) {
+                        if let Some(frame) = &self.frame {
+                            frame.set_welcome_prompt(!seen);
+                        }
+                    }
+                }
+                let _ = ack.send(outcome);
             }
             ControllerCmd::OpenSettings => self.show_view(UiView::Settings),
             ControllerCmd::CloseMainWindow => return self.close_main_window(),
@@ -1120,9 +1609,9 @@ impl Controller {
         true
     }
 
-    /// Remember the frame's region (control-bar Record target and
-    /// preset dropdown). Only size reaches the snapshot: position
-    /// changes while dragging must not spam the webview.
+    /// Remember a frame-confirmed region (webview Record target
+    /// and preset size). Only size reaches the snapshot:
+    /// position changes while dragging must not spam the webview.
     fn note_region(&mut self, region: Region) {
         self.last_region = Some(region);
         let mut snap = self.snapshot.lock().expect("snapshot lock");
@@ -1148,7 +1637,7 @@ impl Controller {
                     self.show_view(UiView::Result);
                 } else {
                     match self.last_region {
-                        Some(region) => self.start_recording(region, true),
+                        Some(region) => self.start_recording(region),
                         None => {
                             self.report_error(
                                 "no frame yet — position the frame, then press Record",
@@ -1162,11 +1651,17 @@ impl Controller {
             TransportAction::Resume => self.resume(),
             TransportAction::Stop => {
                 if matches!(self.phase, Phase::Recording | Phase::Paused) {
-                    self.frame_set_state(FrameState::Idle);
                     self.begin_encode();
+                    if matches!(self.phase, Phase::Recording | Phase::Paused) {
+                        self.frame_set_toolbar_state(toolbar_state_for_phase(self.phase));
+                    }
                 }
             }
-            TransportAction::Cancel => self.cancel_recording(),
+            // Webview Cancel mirrors the toolbar Cancel by phase
+            // (encoding cancel keeps the spool for Retry).
+            TransportAction::Cancel => {
+                self.on_cancel_intent(toolbar_state_for_phase(self.phase).into())
+            }
         }
     }
 
@@ -1175,7 +1670,7 @@ impl Controller {
         if matches!(self.phase, Phase::Recording | Phase::Paused) || self.encoding {
             return Err("region size is locked while recording".into());
         }
-        match (&self.frame, self.frame_alive) {
+        match (&self.frame, self.frame_alive && !self.frame_closing) {
             (Some(frame), true) => {
                 frame.set_region_size(width, height);
                 // Requested size stays pending, separate from the
@@ -1191,28 +1686,128 @@ impl Controller {
         }
     }
 
-    fn frame_set_state(&self, state: FrameState) {
+    /// Answer/correct the toolbar morph (Stop and encoding
+    /// Cancel are not optimistic in the frame; Record/Pause/
+    /// Resume are, and are corrected here on rejection).
+    fn frame_set_toolbar_state(&self, state: ToolbarState) {
         if let Some(frame) = &self.frame {
-            frame.set_state(state);
+            frame.set_toolbar_state(state);
+        }
+    }
+
+    /// Non-modal message strip above the toolbar. No-op when
+    /// there is no live frame (the webview shows the same text).
+    fn toast(&self, message: &str) {
+        if self.frame_alive && !self.frame_closing {
+            if let Some(frame) = &self.frame {
+                frame.show_toast(message);
+            }
+        }
+    }
+
+    /// Frame config seeded from persisted settings + shell
+    /// state, for first spawn and respawn alike: restored region
+    /// or drag-select, remembered toolbar position, quick
+    /// settings, welcome prompt on first run only.
+    fn frame_config(&self) -> FrameConfig {
+        FrameConfig {
+            region: self
+                .last_region
+                .or(self.shell.region)
+                .unwrap_or_else(|| Region::new(200, 200, 800, 450)),
+            state: FrameState::Idle,
+            settings: toolbar_settings(&self.settings, &self.shell),
+            restored_region: self.region_confirmed && self.shell.region.is_some(),
+            show_welcome: !self.settings.onboarding_seen && !self.welcome_dismissed,
+            toolbar_position: self.shell.toolbar_position,
+        }
+    }
+
+    /// Persist the shell sidecar now (settled intent), clearing
+    /// the dirty flag. Failures only log: the in-memory shell
+    /// state still drives this session.
+    fn persist_shell(&mut self) {
+        self.shell_dirty = false;
+        self.last_shell_write = Instant::now();
+        if let Some(path) = shell_state_path() {
+            if let Err(e) = self.shell.save(&path) {
+                eprintln!(
+                    "croploop: saving shell state to {} failed: {e}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    /// Persist a candidate shell state definitively (mode/delay
+    /// quick settings): in-memory state advances only once the
+    /// sidecar write has succeeded, mirroring the settings-save
+    /// rule. With no config directory the choice simply does not
+    /// survive a restart, as with region/position writes.
+    fn persist_shell_candidate(&mut self, candidate: ShellState) -> Result<(), String> {
+        if let Some(path) = shell_state_path() {
+            candidate
+                .save(&path)
+                .map_err(|e| format!("saving shell state to {} failed: {e}", path.display()))?;
+        }
+        self.shell = candidate;
+        self.shell_dirty = false;
+        self.last_shell_write = Instant::now();
+        self.note_shell_in_snapshot();
+        Ok(())
+    }
+
+    fn note_shell_in_snapshot(&self) {
+        let mut snap = self.snapshot.lock().expect("snapshot lock");
+        snap.capture_mode = capture_mode_name(self.shell.mode).to_string();
+        snap.delay_secs = self.shell.delay_secs;
+    }
+
+    /// Re-sync the toolbar quick-settings display from persisted
+    /// state (after a rejected change, or a gear-sheet save).
+    fn sync_toolbar_settings(&self) {
+        if let Some(frame) = &self.frame {
+            frame.set_toolbar_settings(toolbar_settings(&self.settings, &self.shell));
+        }
+    }
+
+    /// Quick setting that lives in the session settings file
+    /// (fps/quality/cursor): persist through the existing
+    /// definitive save path, and revert the toolbar display to
+    /// the persisted values when the save fails, so the toolbar
+    /// never shows a value that was not saved.
+    fn apply_toolbar_setting(&mut self, patch: impl FnOnce(&mut SettingsPatch)) {
+        let mut settings_patch = SettingsPatch::default();
+        patch(&mut settings_patch);
+        if let Err(message) = self.save_settings_patch(settings_patch) {
+            self.report_error(&format!("quick setting not saved: {message}"));
+            self.sync_toolbar_settings();
         }
     }
 
     fn frame_show_idle(&mut self) {
-        self.frame_set_state(FrameState::Idle);
-        if self.frame_alive {
+        self.frame_set_toolbar_state(ToolbarState::Idle);
+        if self.frame_alive && !self.frame_closing {
             if let Some(frame) = &self.frame {
+                frame.set_selection_visible(true);
                 frame.show();
             }
         }
     }
 
-    /// Show the frame in the state matching the current phase.
-    /// Used when the main window goes away mid-take: forcing
-    /// Idle there would unlock resize and drop pause/stop from
-    /// the toolbar while capture continues.
+    /// Re-show the frame when the webview goes away, without
+    /// disturbing whatever the frame is doing. Mid-take the
+    /// recording/paused/encoding morph is pushed (forcing Idle
+    /// would unlock resize and drop pause/stop while capture
+    /// continues); when Idle/Result nothing is pushed, because a
+    /// delayed-start countdown may be running in the frame and
+    /// pushing Idle would clear it and kill its timer. Showing
+    /// the shell alone does not reset its state.
     fn frame_show_current(&mut self) {
-        self.frame_set_state(frame_state_for_phase(self.phase));
-        if self.frame_alive {
+        if let Some(state) = show_only_toolbar_state(self.phase) {
+            self.frame_set_toolbar_state(state);
+        }
+        if self.frame_alive && !self.frame_closing {
             if let Some(frame) = &self.frame {
                 frame.show();
             }
@@ -1220,39 +1815,74 @@ impl Controller {
     }
 
     /// Show the frame, respawning its thread if it was closed
-    /// (e.g. Record again after closing the frame mid-take).
+    /// (e.g. Record again after closing the frame mid-take),
+    /// seeded with the retained region/settings/position.
     fn show_or_respawn_frame(&mut self) {
         if !self.want_frame {
             return;
         }
-        if self.frame_alive {
+        if self.frame_alive && !self.frame_closing {
             self.frame_show_idle();
         } else {
-            spawn_frame_thread(self.tx.clone());
+            let config = self.frame_config();
+            spawn_frame_thread(self.tx.clone(), config);
         }
     }
 
     fn on_frame_event(&mut self, event: FrameEvent) -> bool {
-        self.note_region(event.region);
+        // Toolbar position is remembered from every event (the
+        // persisted write happens on ToolbarMoved / settled
+        // intents); the region is only noted where confirmed —
+        // a PresetChanged carries the applied size in its event
+        // but only the following RegionChanged confirms it.
+        self.shell.toolbar_position = Some(event.toolbar_position);
         match event.intent {
-            FrameIntent::Record => self.start_recording(event.region, false),
+            FrameIntent::Record => {
+                // Delayed start already counted down in the
+                // frame; never delay again here.
+                self.note_region(event.region);
+                self.region_confirmed = true;
+                self.shell.region = Some(event.region);
+                self.persist_shell();
+                self.start_recording(event.region);
+            }
             FrameIntent::Pause => self.pause(),
             FrameIntent::Resume => self.resume(),
             FrameIntent::Stop => {
+                // Not optimistic: begin_encode answers with the
+                // Encoding morph (before any save dialogue), or
+                // the settled state is answered here.
                 if matches!(self.phase, Phase::Recording | Phase::Paused) {
                     self.begin_encode();
+                    if matches!(self.phase, Phase::Recording | Phase::Paused) {
+                        // Stop failed inside begin_encode; the
+                        // take is still running.
+                        self.frame_set_toolbar_state(toolbar_state_for_phase(self.phase));
+                    }
+                } else {
+                    self.frame_set_toolbar_state(toolbar_state_for_phase(self.phase));
                 }
             }
-            FrameIntent::Cancel => self.cancel_recording(),
+            FrameIntent::Cancel => self.on_cancel_intent(event.state),
             FrameIntent::Close => {
                 self.pending_region_size = None;
+                self.frame_closing = true;
+                self.persist_shell();
                 return self.on_frame_close();
             }
             FrameIntent::RegionChanged => {
-                // Frame-confirmed region (note_region above has
-                // stored it): any pending preset is now applied
-                // or superseded by this reported region.
+                // Frame-confirmed region: any pending preset is
+                // now applied or superseded by this region.
                 self.pending_region_size = None;
+                self.note_region(event.region);
+                self.region_confirmed = true;
+                self.shell.region = Some(event.region);
+                // Drags stream region changes; coalesce writes
+                // (flushed by the run loop / settled intents).
+                self.shell_dirty = true;
+                if self.last_shell_write.elapsed() >= Duration::from_millis(500) {
+                    self.persist_shell();
+                }
                 if matches!(self.phase, Phase::Recording | Phase::Paused) {
                     if let Some(session) = &mut self.session {
                         let crop = source_relative_crop(session, event.region);
@@ -1260,10 +1890,113 @@ impl Controller {
                     }
                 }
             }
+            FrameIntent::PresetChanged { width, height } => {
+                // Requested size only: keep the confirmed region
+                // (and snapshot size) untouched until the
+                // RegionChanged that follows reports the size
+                // actually applied after clamping. Record
+                // rejects while this is pending, so unconfirmed
+                // dimensions can never start a take.
+                if validate_region_size(width, height).is_ok() {
+                    self.pending_region_size = Some(((width, height), Instant::now()));
+                }
+            }
+            FrameIntent::ModeChanged(mode) => {
+                // Region is untouched here: full-screen / window
+                // pick / drag-select confirm theirs through the
+                // RegionChanged that follows, and the seed region
+                // behind a startup drag-select must never become
+                // a restored region by a mode change alone.
+                let mut candidate = self.shell;
+                candidate.mode = mode;
+                if let Err(message) = self.persist_shell_candidate(candidate) {
+                    self.report_error(&format!("capture mode not saved: {message}"));
+                    self.sync_toolbar_settings();
+                }
+            }
+            FrameIntent::FpsChanged(fps) => {
+                self.apply_toolbar_setting(|patch| patch.fps = Some(fps));
+            }
+            FrameIntent::QualityChanged(choice) => {
+                self.apply_toolbar_setting(|patch| {
+                    patch.quality = Some(quality_name(quality_from_choice(choice)).to_string());
+                });
+            }
+            FrameIntent::CursorChanged(cursor) => {
+                self.apply_toolbar_setting(|patch| patch.cursor_enabled = Some(cursor));
+            }
+            FrameIntent::DelayChanged(delay_secs) => {
+                let mut candidate = self.shell;
+                candidate.delay_secs = croploop_frame::normalise_delay(delay_secs);
+                if let Err(message) = self.persist_shell_candidate(candidate) {
+                    self.report_error(&format!("delayed start not saved: {message}"));
+                    self.sync_toolbar_settings();
+                }
+            }
+            FrameIntent::Gear | FrameIntent::OpenSettings => {
+                self.persist_shell();
+                self.show_view(UiView::Settings);
+            }
+            FrameIntent::WelcomeDismissed { dont_show_again } => {
+                self.welcome_dismissed = true;
+                if dont_show_again {
+                    if let Err(message) = self.set_onboarding_seen(true) {
+                        self.report_error(&format!("welcome preference not saved: {message}"));
+                        // Show the prompt again so the choice can
+                        // be retried rather than silently lost.
+                        self.welcome_dismissed = false;
+                        if let Some(frame) = &self.frame {
+                            frame.set_welcome_prompt(true);
+                        }
+                    }
+                }
+            }
+            FrameIntent::SelectionCancelled => {
+                // Previous region/mode already restored by the
+                // frame (a ModeChanged precedes this when the
+                // mode reverted); note the restored region.
+                self.note_region(event.region);
+                if self.shell.region.is_some() {
+                    self.region_confirmed = true;
+                    self.shell.region = Some(event.region);
+                    self.persist_shell();
+                }
+            }
+            FrameIntent::ToolbarMoved { x, y } => {
+                self.shell.toolbar_position = Some((x, y));
+                self.persist_shell();
+            }
             FrameIntent::FrameClicked => {}
-            FrameIntent::OpenSettings => self.show_view(UiView::Settings),
         }
         true
+    }
+
+    /// Cancel means different things by phase: countdown cancel
+    /// (frame already back to Idle), encoding cancel (not
+    /// optimistic — the toolbar stays in Encoding until the
+    /// encode settles and the result card offers Retry/Discard),
+    /// or discard a recording in progress.
+    fn on_cancel_intent(&mut self, frame_state: FrameState) {
+        if frame_state == FrameState::Countdown {
+            // Nothing started; make sure no stale morph remains.
+            self.frame_set_toolbar_state(toolbar_state_for_phase(self.phase));
+            return;
+        }
+        if self.encoding {
+            if let Some(cancel) = self.cancel_slot.lock().expect("cancel slot lock").as_ref() {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            // Answer only once on_encode_done settles the state.
+            return;
+        }
+        if matches!(self.phase, Phase::Recording | Phase::Paused) {
+            self.cancel_recording();
+            return;
+        }
+        // Encoding phase without a running encode (save dialogue
+        // queued this behind it, since settled): answer with the
+        // current morph so the toolbar cannot stick.
+        self.frame_set_toolbar_state(toolbar_state_for_phase(self.phase));
     }
 
     fn on_frame_close(&mut self) -> bool {
@@ -1306,7 +2039,7 @@ impl Controller {
         }
     }
 
-    /// Main-window X (and welcome "Get started"). Returns false
+    /// Webview X / Esc close. Returns false
     /// when the app should quit. Closing the window never deletes
     /// a take: the spool/result stay in the snapshot and are
     /// shown again on reopen (and offered for recovery after a
@@ -1315,11 +2048,12 @@ impl Controller {
     fn close_main_window(&mut self) -> bool {
         match close_action(
             self.encoding,
-            self.frame_alive,
+            self.frame_alive && !self.frame_closing,
             self.quit_after_result_close,
         ) {
             CloseAction::KeepForEncoding => {
-                // Progress + cancel live in the result view.
+                // Progress + cancel live on the toolbar and in
+                // the result view; keep the card reachable.
                 self.show_view(UiView::Result);
                 true
             }
@@ -1342,15 +2076,17 @@ impl Controller {
     }
 
     fn quit(&mut self) {
+        self.persist_shell();
         self.stop_hotkeys();
         self.quitting.store(true, Ordering::SeqCst);
         self.app.exit(0);
     }
 
-    /// `keep_window`: control-bar Record keeps the main window
-    /// open on the recording view (elapsed clock + transport);
-    /// frame-toolbar Record keeps the previous behaviour below.
-    fn start_recording(&mut self, region: Region, keep_window: bool) {
+    /// Start a take on a frame-confirmed region. Record is
+    /// optimistic in the frame, so every rejection here corrects
+    /// the toolbar morph (and toasts the reason); the unsaved-
+    /// take guard answers Idle explicitly.
+    fn start_recording(&mut self, region: Region) {
         if self.encoding
             || matches!(
                 self.phase,
@@ -1361,10 +2097,10 @@ impl Controller {
             // dialogue, where no encode runs yet: starting a new
             // take then would discard the finished, unsaved one.
             self.report_error("already recording or encoding; Record ignored");
-            self.frame_set_state(frame_state_for_phase(self.phase));
+            self.frame_set_toolbar_state(toolbar_state_for_phase(self.phase));
             return;
         }
-        if self.want_frame && !self.frame_alive {
+        if self.want_frame && (!self.frame_alive || self.frame_closing) {
             // Never capture a retained region with no visible
             // frame (closed mid-take, or a Record intent queued
             // behind its close): there would be no pause/stop
@@ -1373,8 +2109,16 @@ impl Controller {
             self.report_error(
                 "the frame is closed — use Record again to reopen it before recording",
             );
-            if keep_window {
-                self.show_view(UiView::Result);
+            self.show_view(UiView::Result);
+            return;
+        }
+        if self.want_frame && !self.region_confirmed {
+            // Startup drag-select has not produced a region yet:
+            // the seed region must never be captured unselected.
+            self.report_error("drag to select an area first, then press Record");
+            self.frame_set_toolbar_state(ToolbarState::Idle);
+            if let Some(frame) = &self.frame {
+                frame.start_drag_select();
             }
             return;
         }
@@ -1391,14 +2135,11 @@ impl Controller {
                 // the frame dropped the first request because its
                 // toolbar had already switched to Recording.
                 self.report_error("applying the new region size — press Record again in a moment");
-                self.frame_set_state(frame_state_for_phase(self.phase));
-                if self.frame_alive {
+                self.frame_set_toolbar_state(toolbar_state_for_phase(self.phase));
+                if self.frame_alive && !self.frame_closing {
                     if let Some(frame) = &self.frame {
                         frame.set_region_size(width, height);
                     }
-                }
-                if keep_window {
-                    self.show_view(UiView::Result);
                 }
                 return;
             }
@@ -1414,7 +2155,9 @@ impl Controller {
             self.report_error(
                 "unsaved recording kept — Retry to save it, or use Record again / Delete to discard it",
             );
-            self.frame_set_state(frame_state_for_phase(self.phase));
+            // Correct the optimistic Recording morph back to
+            // Idle (the toast above carries the reason).
+            self.frame_set_toolbar_state(ToolbarState::Idle);
             self.show_view(UiView::Result);
             return;
         }
@@ -1430,15 +2173,12 @@ impl Controller {
             self.session = None;
             self.phase = Phase::Idle;
         }
-        // The frame is the recording surface. Close the main
-        // window if it was showing the take/welcome; leave it if
-        // the user is in settings/help/diagnostics/recovery so
-        // unsaved edits are not thrown away. Control-bar Record
-        // instead keeps the window on the recording view, where
-        // the elapsed clock and transport live.
-        if keep_window {
-            self.show_view(UiView::Result);
-        } else {
+        // The toolbar/rectangle are the recording surface (live
+        // seconds + size estimate there). Close the webview if
+        // it was showing the take/welcome; leave the gear sheet
+        // if the user is in settings/help/diagnostics/recovery
+        // so unsaved edits are not thrown away.
+        {
             let snap = self.snapshot.lock().expect("snapshot lock");
             if snap.window_open && matches!(snap.current_view, UiView::Result | UiView::Welcome) {
                 drop(snap);
@@ -1475,7 +2215,7 @@ impl Controller {
             let message = format!("could not start recording: {e}");
             self.set_encode_status(EncodeStatus::Failed, Some(message.clone()));
             self.report_error(&message);
-            self.frame_set_state(FrameState::Idle);
+            self.frame_set_toolbar_state(ToolbarState::Idle);
             self.show_view(UiView::Result);
             return;
         }
@@ -1484,7 +2224,12 @@ impl Controller {
         // and keep the frame itself out of the capture.
         let crop = source_relative_crop(&session, region);
         session.set_crop(crop);
-        win::exclude_frame_from_capture(self.frame_hwnd);
+        // All three shell windows stay out of the capture (they
+        // also ask for exclusion themselves; this is the
+        // app-side guarantee at record start).
+        for hwnd in [self.frame_hwnd, self.toolbar_hwnd, self.overlay_hwnd] {
+            win::exclude_frame_from_capture(hwnd);
+        }
         self.last_spool = session.spool_path().map(Path::to_path_buf);
         self.last_result = None;
         {
@@ -1514,12 +2259,20 @@ impl Controller {
         // A live new take supersedes any earlier frame close:
         // closing its result must not quit the app.
         self.quit_after_result_close = false;
-        self.frame_set_state(FrameState::Recording);
+        self.frame_set_toolbar_state(ToolbarState::Recording);
+        if let Some(frame) = &self.frame {
+            frame.set_elapsed(0);
+            frame.set_size_estimate(None);
+            frame.set_selection_visible(true);
+        }
+        self.push_toolbar_clock();
         self.start_hotkeys();
     }
 
     fn pause(&mut self) {
         if self.phase != Phase::Recording {
+            // Correct the optimistic Paused morph.
+            self.frame_set_toolbar_state(toolbar_state_for_phase(self.phase));
             return;
         }
         if let Some(session) = &mut self.session {
@@ -1527,29 +2280,40 @@ impl Controller {
                 Ok(()) if session.state() == SessionState::Encoding => {
                     // Cap hit while flushing the held frame; the
                     // CapStop event is queued too, begin_encode is
-                    // guarded against running twice.
+                    // guarded against running twice and answers
+                    // the toolbar with Encoding.
                     self.begin_encode();
                 }
                 Ok(()) => {
                     self.phase = Phase::Paused;
-                    self.frame_set_state(FrameState::Paused);
+                    self.frame_set_toolbar_state(ToolbarState::Paused);
+                    // Frozen clock + estimate on toolbar/rectangle.
+                    self.push_toolbar_clock();
                 }
-                Err(e) => self.report_error(&format!("pause failed: {e}")),
+                Err(e) => {
+                    self.report_error(&format!("pause failed: {e}"));
+                    self.frame_set_toolbar_state(ToolbarState::Recording);
+                }
             }
         }
     }
 
     fn resume(&mut self) {
         if self.phase != Phase::Paused {
+            self.frame_set_toolbar_state(toolbar_state_for_phase(self.phase));
             return;
         }
         if let Some(session) = &mut self.session {
             match session.resume() {
                 Ok(()) => {
                     self.phase = Phase::Recording;
-                    self.frame_set_state(FrameState::Recording);
+                    self.frame_set_toolbar_state(ToolbarState::Recording);
+                    self.push_toolbar_clock();
                 }
-                Err(e) => self.report_error(&format!("resume failed: {e}")),
+                Err(e) => {
+                    self.report_error(&format!("resume failed: {e}"));
+                    self.frame_set_toolbar_state(ToolbarState::Paused);
+                }
             }
         }
     }
@@ -1569,6 +2333,10 @@ impl Controller {
         self.phase = Phase::Idle;
         self.snapshot.lock().expect("snapshot lock").elapsed_ms = 0;
         self.set_encode_status(EncodeStatus::Idle, None);
+        if let Some(frame) = &self.frame {
+            frame.set_elapsed(0);
+            frame.set_size_estimate(None);
+        }
         self.frame_show_idle();
     }
 
@@ -1605,10 +2373,19 @@ impl Controller {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "CropLoop.gif".to_string());
-        // The dialog is modal on the controller thread; recording
-        // has already stopped by the time this runs, and frame
-        // intents queue harmlessly behind it.
-        win::save_gif_dialog(self.frame_hwnd, &save_dir, &name)
+        // The dialogue is modal on the controller thread;
+        // recording has already stopped by the time this runs,
+        // the toolbar is locked in its Encoding morph, and frame
+        // intents queue harmlessly behind it (guards re-check
+        // them afterwards). The dialogue is owned by the
+        // toolbar, or by no window when
+        // the shell is closing (its handles are being destroyed).
+        let dialog_parent = if self.frame_alive && !self.frame_closing {
+            self.toolbar_hwnd
+        } else {
+            0
+        };
+        win::save_gif_dialog(dialog_parent, &save_dir, &name)
     }
 
     /// Stop (if still recording) and encode on a worker thread.
@@ -1616,16 +2393,20 @@ impl Controller {
     /// already finalized to Encoding by the session itself.
     fn begin_encode(&mut self) {
         if self.encoding || self.session.is_none() {
+            // Still answer a non-optimistic Stop with the
+            // settled morph so the toolbar cannot stick.
+            self.frame_set_toolbar_state(toolbar_state_for_phase(self.phase));
             return;
         }
         if !matches!(
             self.session.as_ref().map(|s| s.state()),
             Some(SessionState::Recording | SessionState::Paused | SessionState::Encoding)
         ) {
+            self.frame_set_toolbar_state(toolbar_state_for_phase(self.phase));
             return;
         }
         self.stop_hotkeys();
-        // Freeze the control-bar clock at the recorded duration;
+        // Freeze the result-card clock at the recorded duration;
         // the session wall clock keeps running after Stop.
         if let Some(session) = &self.session {
             if matches!(
@@ -1645,6 +2426,9 @@ impl Controller {
             if let Some(session) = &mut self.session {
                 if let Err(e) = session.stop() {
                     self.report_error(&format!("stop failed: {e}"));
+                    // Answer the non-optimistic Stop: the take is
+                    // still in its previous phase.
+                    self.frame_set_toolbar_state(toolbar_state_for_phase(self.phase));
                     return;
                 }
             }
@@ -1660,6 +2444,15 @@ impl Controller {
         // choosing a path spawns the encode from Encoding.
         self.phase = Phase::Encoding;
         self.sync_snapshot();
+        // Answer Stop (and safety/cap/source-lost stops) with the
+        // Encoding morph before any dialogue blocks this thread:
+        // rectangle hides, toolbar shows progress + Cancel and
+        // stays locked while the dialogue is open.
+        self.frame_set_toolbar_state(ToolbarState::Encoding);
+        if let Some(frame) = &self.frame {
+            frame.set_encoding_progress(None);
+            frame.set_selection_visible(false);
+        }
         // Ask-first: choose the output path now that the spool is
         // closed. Cancelling keeps the spool; the result view
         // shows the cancelled state with Retry (which asks again).
@@ -1675,7 +2468,7 @@ impl Controller {
                 }
                 None => {
                     self.phase = Phase::Idle;
-                    self.frame_set_state(FrameState::Idle);
+                    self.frame_set_toolbar_state(ToolbarState::Idle);
                     self.set_encode_status(EncodeStatus::Cancelled, None);
                     self.show_view(UiView::Result);
                     emit_to_main(&self.app, "encode-cancelled", ());
@@ -1684,8 +2477,8 @@ impl Controller {
                 }
             }
         }
-        // Phase already Encoding (published above, pre-dialog).
-        self.frame_set_state(FrameState::Idle);
+        // Phase and toolbar already Encoding (published above,
+        // pre-dialogue); begin_encoding keeps that morph.
         let session = self.session.take().expect("session checked above");
         self.spawn_session_encode(session, EncodeKind::Fresh);
     }
@@ -1695,11 +2488,12 @@ impl Controller {
         let app = self.app.clone();
         let snapshot = self.snapshot.clone();
         let tx = self.tx.clone();
+        let frame = self.frame.clone();
         std::thread::Builder::new()
             .name("croploop-encode".into())
             .spawn(move || {
                 let mut session = session;
-                let mut progress = progress_reporter(&app, &snapshot, &cancel);
+                let mut progress = progress_reporter(&app, &snapshot, &cancel, frame.as_ref());
                 let result = match kind {
                     EncodeKind::Fresh | EncodeKind::Retry => session.encode(&mut progress),
                     EncodeKind::Reexport => session.reexport_smaller(&mut progress),
@@ -1720,10 +2514,11 @@ impl Controller {
         let app = self.app.clone();
         let snapshot = self.snapshot.clone();
         let tx = self.tx.clone();
+        let frame = self.frame.clone();
         std::thread::Builder::new()
             .name("croploop-encode".into())
             .spawn(move || {
-                let mut progress = progress_reporter(&app, &snapshot, &cancel);
+                let mut progress = progress_reporter(&app, &snapshot, &cancel, frame.as_ref());
                 let result = encode_spool_file(&spool, &out, quality, thin, &mut progress);
                 let outcome = encode_outcome(result, &cancel);
                 let _ = tx.send(ControllerCmd::EncodeDone {
@@ -1735,9 +2530,13 @@ impl Controller {
     }
 
     /// Mark encoding active, reset progress, publish the cancel
-    /// flag for `cancel_encode`, open the main window on the
-    /// result view (the one place Stop/retry/recovery/re-export
-    /// all funnel through, so the window opens exactly once).
+    /// flag, and put the toolbar in its Encoding morph (progress
+    /// and Cancel there; rectangle hidden). No webview is created
+    /// for encoding: the result card opens when the encode
+    /// settles. A card/sheet already open on the result or
+    /// recovery view switches to the result view so its progress
+    /// and cancel stay reachable; a gear sheet elsewhere is left
+    /// alone.
     fn begin_encoding(&mut self) -> Arc<AtomicBool> {
         self.encoding = true;
         {
@@ -1748,7 +2547,18 @@ impl Controller {
             snap.frames_done = 0;
             snap.frames_total = 0;
         }
-        self.show_view(UiView::Result);
+        self.frame_set_toolbar_state(ToolbarState::Encoding);
+        if let Some(frame) = &self.frame {
+            frame.set_encoding_progress(None);
+            frame.set_selection_visible(false);
+        }
+        let (window_open, current_view) = {
+            let snap = self.snapshot.lock().expect("snapshot lock");
+            (snap.window_open, snap.current_view)
+        };
+        if window_open && matches!(current_view, UiView::Result | UiView::Recovery) {
+            self.show_view(UiView::Result);
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         *self.cancel_slot.lock().expect("cancel slot lock") = Some(cancel.clone());
         cancel
@@ -1761,6 +2571,12 @@ impl Controller {
     ) {
         self.encoding = false;
         *self.cancel_slot.lock().expect("cancel slot lock") = None;
+        // Settle the non-optimistic encoding Cancel / Stop: the
+        // toolbar returns to Idle and the rectangle reappears
+        // behind the result card (frame_show_idle below).
+        if let Some(frame) = &self.frame {
+            frame.set_encoding_progress(None);
+        }
         if let Some(session) = session {
             self.session = Some(*session);
         }
@@ -1780,7 +2596,7 @@ impl Controller {
                 self.set_encode_status(EncodeStatus::Ready, None);
                 self.show_view(UiView::Result);
                 emit_to_main(&self.app, "encode-finished", info);
-                // Frame idle and visible behind the main window.
+                // Toolbar idle, rectangle visible behind the result card.
                 self.frame_show_idle();
             }
             EncodeOutcome::Cancelled => {
@@ -1817,10 +2633,20 @@ impl Controller {
     fn on_session_event(&mut self, event: SessionEvent) {
         match event {
             SessionEvent::StateChanged(state) => match state {
-                SessionState::Recording => self.frame_set_state(FrameState::Recording),
-                SessionState::Paused => self.frame_set_state(FrameState::Paused),
-                SessionState::Idle => self.frame_set_state(FrameState::Idle),
-                SessionState::Encoding | SessionState::Result => {}
+                // Mirror only while the controller phase agrees:
+                // queued events must not resurrect a morph after
+                // Stop/encode settled it. Encoding/Result are
+                // driven by begin_encode/on_encode_done.
+                SessionState::Recording if self.phase == Phase::Recording => {
+                    self.frame_set_toolbar_state(ToolbarState::Recording)
+                }
+                SessionState::Paused if self.phase == Phase::Paused => {
+                    self.frame_set_toolbar_state(ToolbarState::Paused)
+                }
+                SessionState::Idle if self.phase == Phase::Idle => {
+                    self.frame_set_toolbar_state(ToolbarState::Idle)
+                }
+                _ => {}
             },
             SessionEvent::CapWarning { bytes, cap } => {
                 self.report_error(&format!(
@@ -2029,7 +2855,7 @@ impl Controller {
             let mut snap = self.snapshot.lock().expect("snapshot lock");
             snap.result = None;
             // The take is gone; its frozen clock must not linger
-            // in the control bar (discard_result_spool does the
+            // on the result card (discard_result_spool does the
             // same for Done / Record again).
             snap.elapsed_ms = 0;
         }
@@ -2074,6 +2900,32 @@ impl Controller {
         }
     }
 
+    /// Lock the toolbar in its Encoding morph while a modal
+    /// save dialogue (Stop / Retry / recovery) blocks this
+    /// thread: quick settings and Record are unavailable, and
+    /// intents queued behind the dialogue are re-checked by the
+    /// guards when it settles.
+    fn lock_toolbar_for_dialogue(&mut self) {
+        self.phase = Phase::Encoding;
+        self.sync_snapshot();
+        self.frame_set_toolbar_state(ToolbarState::Encoding);
+        if let Some(frame) = &self.frame {
+            frame.set_encoding_progress(None);
+            frame.set_selection_visible(false);
+        }
+    }
+
+    /// Release the dialogue lock after cancellation: back to the
+    /// settled phase/morph, rectangle visible, take kept.
+    fn settle_after_dialogue_cancel(&mut self) {
+        self.phase = if self.last_result.is_some() {
+            Phase::Result
+        } else {
+            Phase::Idle
+        };
+        self.frame_show_idle();
+    }
+
     fn retry_encode(&mut self) {
         if self.encoding
             || matches!(
@@ -2086,24 +2938,18 @@ impl Controller {
         if let Some(mut session) = self.session.take() {
             if session.state() == SessionState::Encoding {
                 // Ask-first asks again on retry; cancelling keeps
-                // the spool and the cancelled/retry state. Publish
-                // Encoding before the modal dialogue blocks this
-                // thread so the control bar locks (as in
-                // begin_encode); a Record queued behind the
-                // dialogue is still rejected afterwards by the
-                // unsaved-take guard in start_recording.
+                // the spool and the cancelled/retry state. Lock
+                // the toolbar (Encoding morph) before the modal
+                // dialogue blocks this thread, as in begin_encode;
+                // a Record queued behind the dialogue is still
+                // rejected afterwards by the unsaved-take guard.
                 if self.settings.ask_first {
-                    self.phase = Phase::Encoding;
-                    self.sync_snapshot();
+                    self.lock_toolbar_for_dialogue();
                     match self.choose_output_path() {
                         Some(path) => session.set_output_path(Some(path)),
                         None => {
                             self.session = Some(session);
-                            self.phase = if self.last_result.is_some() {
-                                Phase::Result
-                            } else {
-                                Phase::Idle
-                            };
+                            self.settle_after_dialogue_cancel();
                             self.set_encode_status(EncodeStatus::Cancelled, None);
                             self.show_view(UiView::Result);
                             emit_to_main(&self.app, "encode-cancelled", ());
@@ -2120,14 +2966,9 @@ impl Controller {
         if let Some(spool) = self.last_spool.clone() {
             if spool.exists() {
                 // Same dialogue locking as the session path above.
-                self.phase = Phase::Encoding;
-                self.sync_snapshot();
+                self.lock_toolbar_for_dialogue();
                 let Some(out) = self.choose_output_path() else {
-                    self.phase = if self.last_result.is_some() {
-                        Phase::Result
-                    } else {
-                        Phase::Idle
-                    };
+                    self.settle_after_dialogue_cancel();
                     self.set_encode_status(EncodeStatus::Cancelled, None);
                     self.show_view(UiView::Result);
                     emit_to_main(&self.app, "encode-cancelled", ());
@@ -2201,27 +3042,22 @@ impl Controller {
             return Err(message.into());
         }
         // Choose the output before consuming the recovery offer,
-        // so cancelling the ask-first dialog keeps the offer.
-        // Publish Encoding first so the control bar locks while
-        // the modal dialogue blocks this thread; a Record queued
+        // so cancelling the ask-first dialogue keeps the offer.
+        // Lock the toolbar (Encoding morph) first, while the
+        // modal dialogue blocks this thread; a Record queued
         // behind it cannot discard an unsaved take afterwards
-        // (start_recording guard) and the offer itself is only
+        // (start_recording guard), cancelling releases the lock
+        // and keeps the offer, and the offer itself is only
         // consumed once a path is chosen.
-        self.phase = Phase::Encoding;
-        self.sync_snapshot();
-        let restore_phase = if self.last_result.is_some() {
-            Phase::Result
-        } else {
-            Phase::Idle
-        };
+        self.lock_toolbar_for_dialogue();
         let Some(out) = self.choose_output_path() else {
-            self.phase = restore_phase;
+            self.settle_after_dialogue_cancel();
             return Err("save dialogue cancelled; recording kept for recovery".into());
         };
         if let Some(parent) = out.parent() {
             if !parent.as_os_str().is_empty() {
                 if let Err(e) = std::fs::create_dir_all(parent) {
-                    self.phase = restore_phase;
+                    self.settle_after_dialogue_cancel();
                     self.report_error(&format!("creating save folder failed: {e}"));
                     return Err(format!("creating save folder failed: {e}"));
                 }
@@ -2265,6 +3101,18 @@ impl Controller {
                 ));
             }
         }
+    }
+
+    /// Merge a field-scoped patch into the controller's current
+    /// settings and persist the result. The merge happens here,
+    /// serialised with every other settings writer on the
+    /// controller thread, so a patch built from a stale snapshot
+    /// (gear sheet opened before a toolbar change) still cannot
+    /// overwrite fields it does not own.
+    fn save_settings_patch(&mut self, patch: SettingsPatch) -> Result<(), String> {
+        let mut info = SettingsInfo::from(&self.settings);
+        patch.apply_to(&mut info);
+        self.save_settings(info)
     }
 
     fn save_settings(&mut self, info: SettingsInfo) -> Result<(), String> {
@@ -2313,11 +3161,15 @@ impl Controller {
         if self.settings.onboarding_seen == seen {
             return Ok(());
         }
-        self.settings.onboarding_seen = seen;
+        // Definitive outcome: in-memory state advances only once
+        // the save has succeeded.
+        let mut candidate = self.settings.clone();
+        candidate.onboarding_seen = seen;
         let path = settings_path().ok_or("no config directory on this system")?;
-        self.settings
+        candidate
             .save(&path)
             .map_err(|e| format!("saving settings to {} failed: {e}", path.display()))?;
+        self.settings = candidate;
         self.snapshot.lock().expect("snapshot lock").settings = SettingsInfo::from(&self.settings);
         Ok(())
     }
@@ -2350,17 +3202,21 @@ fn source_relative_crop(session: &RecordSession<Backend>, region: Region) -> Reg
     }
 }
 
-/// Progress closure for encode workers: updates the snapshot, emits
-/// `encode-progress` (throttled to ~20/s plus the final tick), and
-/// returns false once cancellation is requested.
+/// Progress closure for encode workers: updates the snapshot,
+/// pushes the fraction to the toolbar Encoding morph, emits
+/// `encode-progress` to the webview if open (both throttled to
+/// ~20/s plus the final tick), and returns false once
+/// cancellation is requested.
 fn progress_reporter(
     app: &AppHandle,
     snapshot: &Arc<Mutex<Snapshot>>,
     cancel: &Arc<AtomicBool>,
+    frame: Option<&FrameHandle>,
 ) -> impl FnMut(u64, u64) -> bool {
     let app = app.clone();
     let snapshot = snapshot.clone();
     let cancel = cancel.clone();
+    let frame = frame.cloned();
     let mut last_emit = Instant::now() - Duration::from_millis(100);
     move |frames_done, frames_total| {
         {
@@ -2370,6 +3226,9 @@ fn progress_reporter(
         }
         if frames_done >= frames_total || last_emit.elapsed() >= Duration::from_millis(50) {
             last_emit = Instant::now();
+            if let Some(frame) = &frame {
+                frame.set_encoding_progress(encode_progress_fraction(frames_done, frames_total));
+            }
             emit_to_main(
                 &app,
                 "encode-progress",
@@ -2919,7 +3778,7 @@ fn app_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// Full UI state for the single main window (see `UiStateInfo`).
+/// Full UI state for the result card / gear sheet.
 #[tauri::command]
 fn get_ui_state(shared: State<'_, Shared>) -> UiStateInfo {
     ui_state(&shared.snapshot)
@@ -3050,18 +3909,22 @@ fn get_settings(shared: State<'_, Shared>) -> SettingsInfo {
     shared.snapshot().settings
 }
 
-/// Persist settings; they apply from the next recording.
-/// Resolves only with the actual outcome, like `recover_take`:
-/// `async` + no ack timeout, so a slow controller (busy behind a
-/// save dialogue, say) can never commit after the frontend has
-/// already reported failure and kept its older acknowledged
-/// settings as the base for the next patch. If the controller
-/// is gone the ack sender is dropped with the command and this
-/// rejects instead of hanging.
+/// Persist a gear-sheet settings patch; it applies from the
+/// next recording. Only gear-owned fields are accepted (see
+/// `GearSettingsPatch`), and the controller merges the patch
+/// into its current settings, so the toolbar's fps/quality/
+/// cursor keep their current values however stale the gear
+/// sheet's snapshot was. Resolves only with
+/// the actual outcome, like `recover_take`: `async` + no ack
+/// timeout, so a slow controller (busy behind a save dialogue,
+/// say) can never commit after the frontend has already
+/// reported failure. If the controller is gone the ack sender
+/// is dropped with the command and this rejects instead of
+/// hanging.
 #[tauri::command(async)]
-fn save_settings(settings: SettingsInfo, shared: State<'_, Shared>) -> Result<(), String> {
+fn save_settings(patch: GearSettingsPatch, shared: State<'_, Shared>) -> Result<(), String> {
     let (ack_tx, ack_rx) = mpsc::channel();
-    shared.send(ControllerCmd::SaveSettings(settings, ack_tx));
+    shared.send(ControllerCmd::SaveSettings(patch.into(), ack_tx));
     ack_rx
         .recv()
         .map_err(|_| "controller did not answer save_settings".to_string())?
@@ -3118,6 +3981,10 @@ fn diagnostics_text(shared: &Shared) -> String {
         settings.ask_first,
         settings.pause_hotkey,
         settings.stop_hotkey,
+    ));
+    out.push_str(&format!(
+        "capture mode: {}, delayed start: {} s, region: {}x{}\n",
+        snap.capture_mode, snap.delay_secs, snap.region_width, snap.region_height
     ));
     out.push_str(&format!(
         "save folder: {}\n",
@@ -3199,9 +4066,9 @@ fn open_settings(shared: State<'_, Shared>) {
     shared.send(ControllerCmd::OpenSettings);
 }
 
-/// Control-bar transport. Record starts on the frame's current
-/// region and keeps the main window open (clock + transport);
-/// pause/resume/stop/cancel mirror the frame toolbar and hotkeys.
+/// Webview transport (result-card keyboard). Record starts on
+/// the confirmed region and returns to the toolbar;
+/// pause/resume/stop/cancel mirror the toolbar and hotkeys.
 #[tauri::command]
 fn record_start(shared: State<'_, Shared>) {
     shared.send(ControllerCmd::Transport(TransportAction::Record));
@@ -3227,7 +4094,7 @@ fn record_cancel(shared: State<'_, Shared>) {
     shared.send(ControllerCmd::Transport(TransportAction::Cancel));
 }
 
-/// Control-bar resolution preset: resize the frame region. The
+/// Resolution preset: resize the frame region. The
 /// size actually applied (after work-area clamping) returns in
 /// the snapshot via the frame's `RegionChanged`. `async` so the
 /// up-to-10s controller ack wait runs off the main thread
@@ -3265,6 +4132,9 @@ pub fn run() {
 
     let settings = settings_path()
         .map(|path| Settings::load(&path))
+        .unwrap_or_default();
+    let shell = shell_state_path()
+        .map(|path| ShellState::load(&path))
         .unwrap_or_default();
     let want_frame = cfg!(windows) && !settings_requested();
     // Spool cache dir: the session crate's default, so recovery
@@ -3346,6 +4216,15 @@ pub fn run() {
                 encoding: false,
                 frame: None,
                 frame_hwnd: 0,
+                toolbar_hwnd: 0,
+                overlay_hwnd: 0,
+                frame_closing: false,
+                region_confirmed: shell.region.is_some(),
+                shell,
+                shell_dirty: false,
+                last_shell_write: Instant::now(),
+                welcome_dismissed: false,
+                recovery_pending_toast: false,
                 frame_alive: false,
                 frame_alive_flag: frame_alive,
                 want_frame,
@@ -3358,10 +4237,11 @@ pub fn run() {
                 last_region: None,
                 pending_region_size: None,
                 last_elapsed_publish: Instant::now(),
+                last_toolbar_push: Instant::now(),
             };
-            // The controller decides whether a startup window is
-            // needed (welcome / recovery / settings) after its
-            // recovery scan; normally no webview is created.
+            // Startup is rectangle + toolbar with no webview
+            // (gear sheet only for --settings / no frame); the
+            // controller decides after its recovery scan.
             std::thread::Builder::new()
                 .name("croploop-controller".into())
                 .spawn(move || controller.run())
@@ -3373,8 +4253,8 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if let RunEvent::ExitRequested { api, .. } = event {
-            // No windows is the normal idle state (native frame
-            // only); only an explicit quit may exit.
+            // No webview is the normal state (rectangle +
+            // toolbar only); only an explicit quit may exit.
             if !app_handle.state::<Shared>().quitting.load(Ordering::SeqCst) {
                 api.prevent_exit();
             }
@@ -3430,20 +4310,93 @@ mod tests {
     }
 
     #[test]
-    fn startup_window_is_lazy_and_single_purpose() {
-        // First run: welcome, frame or not.
-        assert_eq!(startup_view(false, false, true), Some(UiView::Welcome));
-        assert_eq!(startup_view(false, true, true), Some(UiView::Welcome));
-        // Recovery offer opens its view in the same window.
-        assert_eq!(startup_view(true, true, true), Some(UiView::Recovery));
-        // --settings / no frame: settings.
-        assert_eq!(startup_view(true, false, false), Some(UiView::Settings));
-        // Normal Windows idle: no webview at all.
-        assert_eq!(startup_view(true, false, true), None);
+    fn startup_goes_straight_to_rectangle_and_toolbar() {
+        // With a frame: no startup webview at all, first run or
+        // recovery pending (welcome is the toolbar prompt,
+        // recovery is announced by toast and waits in the gear
+        // sheet).
+        assert_eq!(startup_view(true), None);
+        // --settings / no frame: gear sheet.
+        assert_eq!(startup_view(false), Some(UiView::Settings));
     }
 
     #[test]
-    fn closing_main_window_never_strands_or_loses_a_take() {
+    fn shell_state_sidecar_round_trips_and_tolerates_damage() {
+        let shell = ShellState {
+            region: Some(Region::new(-1920, 40, 1280, 720)),
+            toolbar_position: Some((300, 900)),
+            mode: CaptureMode::Window,
+            delay_secs: 5,
+        };
+        assert_eq!(ShellState::from_json(&shell.to_json()), shell);
+        // Missing/corrupt/mistyped fields fall back field by
+        // field; an implausible region is dropped to drag-select
+        // and an unsupported delay normalises to off.
+        assert_eq!(ShellState::from_json("not json"), ShellState::default());
+        assert_eq!(ShellState::from_json("{}"), ShellState::default());
+        let damaged = ShellState::from_json(
+            r#"{"region":{"x":0,"y":0,"width":10,"height":10},
+                "toolbarPosition":{"x":"left","y":3},
+                "mode":"sideways","delaySecs":7}"#,
+        );
+        assert_eq!(damaged, ShellState::default());
+        // Unknown future fields are ignored (backward/forward
+        // compatible sidecar).
+        let future = ShellState::from_json(
+            r#"{"version":2,"mode":"fullScreen","delaySecs":3,"extra":[1,2]}"#,
+        );
+        assert_eq!(future.mode, CaptureMode::FullScreen);
+        assert_eq!(future.delay_secs, 3);
+        assert_eq!(future.region, None);
+    }
+
+    #[test]
+    fn toolbar_settings_seed_from_persisted_values() {
+        let settings = Settings {
+            fps: 20,
+            quality: Quality::Sharp,
+            cursor_enabled: false,
+            ..Settings::default()
+        };
+        let shell = ShellState {
+            region: Some(Region::new(0, 0, 800, 450)),
+            toolbar_position: None,
+            mode: CaptureMode::FullScreen,
+            delay_secs: 3,
+        };
+        let seeded = toolbar_settings(&settings, &shell);
+        assert_eq!(seeded.mode, CaptureMode::FullScreen);
+        assert_eq!(seeded.fps, 20);
+        assert_eq!(seeded.quality, QualityChoice::Sharp);
+        assert!(!seeded.cursor);
+        assert_eq!(seeded.delay_secs, 3);
+        // No restored region: mode label must not claim window /
+        // full-screen over the drag-select overlay.
+        let no_region = ShellState {
+            region: None,
+            ..shell
+        };
+        assert_eq!(
+            toolbar_settings(&settings, &no_region).mode,
+            CaptureMode::Region
+        );
+        // Quality mapping round-trips for quick-setting saves.
+        for quality in [Quality::Small, Quality::Balanced, Quality::Sharp] {
+            assert_eq!(quality_from_choice(quality_choice(quality)), quality);
+        }
+    }
+
+    #[test]
+    fn encode_progress_fraction_for_toolbar() {
+        assert_eq!(encode_progress_fraction(0, 0), None);
+        assert_eq!(encode_progress_fraction(5, 0), None);
+        assert_eq!(encode_progress_fraction(0, 10), Some(0.0));
+        assert_eq!(encode_progress_fraction(5, 10), Some(0.5));
+        assert_eq!(encode_progress_fraction(15, 10), Some(1.0));
+    }
+
+    #[test]
+    fn closing_webview_never_strands_or_loses_a_take() {
         // Encoding: progress/cancel must stay reachable.
         assert_eq!(
             close_action(true, true, false),
@@ -3487,18 +4440,23 @@ mod tests {
     }
 
     #[test]
-    fn frame_state_matches_phase_so_close_mid_take_keeps_controls() {
-        // Closing the main window while recording/paused must
-        // not drop the frame to Idle (resize unlock, no
-        // pause/stop); every non-take phase shows Idle.
+    fn toolbar_state_matches_phase_so_close_mid_take_keeps_controls() {
+        // Closing the webview while recording/paused must not
+        // drop the toolbar to Idle (resize unlock, no
+        // pause/stop); encoding keeps its progress morph (the
+        // answer to non-optimistic Stop/Cancel); result/idle
+        // show the idle toolbar.
         assert_eq!(
-            frame_state_for_phase(Phase::Recording),
-            FrameState::Recording
+            toolbar_state_for_phase(Phase::Recording),
+            ToolbarState::Recording
         );
-        assert_eq!(frame_state_for_phase(Phase::Paused), FrameState::Paused);
-        assert_eq!(frame_state_for_phase(Phase::Idle), FrameState::Idle);
-        assert_eq!(frame_state_for_phase(Phase::Encoding), FrameState::Idle);
-        assert_eq!(frame_state_for_phase(Phase::Result), FrameState::Idle);
+        assert_eq!(toolbar_state_for_phase(Phase::Paused), ToolbarState::Paused);
+        assert_eq!(toolbar_state_for_phase(Phase::Idle), ToolbarState::Idle);
+        assert_eq!(
+            toolbar_state_for_phase(Phase::Encoding),
+            ToolbarState::Encoding
+        );
+        assert_eq!(toolbar_state_for_phase(Phase::Result), ToolbarState::Idle);
     }
 
     #[test]
@@ -3524,6 +4482,101 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&EncodeStatus::Ready).unwrap(),
             "\"ready\""
+        );
+    }
+
+    #[test]
+    fn settings_patch_merges_only_carried_fields() {
+        // Gear sheet opened at 10 fps, toolbar then chose 20 fps /
+        // Sharp / cursor off: a saving-options patch merged into
+        // the controller's current settings must keep the newer
+        // toolbar choices, not revert them from a stale base.
+        let current = Settings {
+            fps: 20,
+            quality: Quality::Sharp,
+            cursor_enabled: false,
+            save_dir: Some(PathBuf::from("/tmp/old")),
+            ..Settings::default()
+        };
+        let mut info = SettingsInfo::from(&current);
+        let patch: SettingsPatch = serde_json::from_str(r#"{"askFirst":true}"#).unwrap();
+        patch.apply_to(&mut info);
+        assert_eq!(info.fps, 20);
+        assert_eq!(info.quality, "Sharp");
+        assert!(!info.cursor_enabled);
+        assert!(info.ask_first);
+        // Absent saveDir keeps the current folder…
+        assert_eq!(info.save_dir.as_deref(), Some("/tmp/old"));
+        // …while an explicit null clears it to the default.
+        let patch: SettingsPatch = serde_json::from_str(r#"{"saveDir":null}"#).unwrap();
+        patch.apply_to(&mut info);
+        assert_eq!(info.save_dir, None);
+        // And a toolbar patch likewise leaves gear fields alone.
+        let patch: SettingsPatch =
+            serde_json::from_str(r#"{"fps":10,"quality":"Small","cursorEnabled":true}"#).unwrap();
+        patch.apply_to(&mut info);
+        assert_eq!(info.fps, 10);
+        assert_eq!(info.quality, "Small");
+        assert!(info.cursor_enabled);
+        assert!(info.ask_first);
+        assert_eq!(info.save_dir, None);
+    }
+
+    #[test]
+    fn gear_settings_patch_cannot_carry_toolbar_fields() {
+        // The gear sheet's patch type owns only save folder,
+        // ask-first and hotkeys: a hotkey save merged into
+        // current settings keeps newer toolbar choices, and a
+        // patch trying to carry fps/quality/cursor (a stale
+        // whole-record save) does not deserialise at all.
+        let current = Settings {
+            fps: 20,
+            quality: Quality::Sharp,
+            cursor_enabled: false,
+            ..Settings::default()
+        };
+        let mut info = SettingsInfo::from(&current);
+        let patch: GearSettingsPatch =
+            serde_json::from_str(r#"{"pauseHotkey":"Ctrl+Shift+P","stopHotkey":"Ctrl+Shift+S"}"#)
+                .unwrap();
+        SettingsPatch::from(patch).apply_to(&mut info);
+        assert_eq!(info.pause_hotkey, "Ctrl+Shift+P");
+        assert_eq!(info.stop_hotkey, "Ctrl+Shift+S");
+        assert_eq!(info.fps, 20);
+        assert_eq!(info.quality, "Sharp");
+        assert!(!info.cursor_enabled);
+        for stale in [
+            r#"{"fps":10}"#,
+            r#"{"quality":"Balanced"}"#,
+            r#"{"cursorEnabled":true}"#,
+            r#"{"askFirst":true,"fps":10}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<GearSettingsPatch>(stale).is_err(),
+                "gear patch must reject {stale}"
+            );
+        }
+    }
+
+    #[test]
+    fn closing_webview_preserves_frame_countdown() {
+        // Countdown lives only in the frame while the controller
+        // is Idle/Result: the show-only path must push nothing
+        // there (Idle would clear the countdown and kill its
+        // timer), while mid-take phases still push their morph.
+        assert_eq!(show_only_toolbar_state(Phase::Idle), None);
+        assert_eq!(show_only_toolbar_state(Phase::Result), None);
+        assert_eq!(
+            show_only_toolbar_state(Phase::Recording),
+            Some(ToolbarState::Recording)
+        );
+        assert_eq!(
+            show_only_toolbar_state(Phase::Paused),
+            Some(ToolbarState::Paused)
+        );
+        assert_eq!(
+            show_only_toolbar_state(Phase::Encoding),
+            Some(ToolbarState::Encoding)
         );
     }
 }

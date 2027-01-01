@@ -1,5 +1,10 @@
 # UI redesign — media-player control bar (post-beta.1 feedback)
 
+> **Historical record (beta.2).** This shell was replaced in
+> 0.2.0-beta.3 by the dotted selection rectangle and floating
+> toolbar; see [UI_BETA3.md](UI_BETA3.md). Kept for the design
+> history and the data-integrity reasoning it records.
+
 Tester feedback after the first real-hardware test: the main window
 should work like a media player — one recording window with a bottom
 control bar holding every control and setting — the welcome should be
@@ -65,8 +70,12 @@ the record of the single-window snapshot architecture it builds on.
   1920×1080, plus a Custom entry showing the actual size after a
   manual resize. Choosing a preset posts a new
   `FrameHandle::set_region_size` message; the frame applies it like
-  a toolbar preset (clamped to the work area, ignored while resize
-  is locked) and reports the applied size back as `RegionChanged`,
+  a toolbar preset (in beta.2, clamped to the work area of the
+  monitor the region's centre is on — excluding the taskbar, and
+  not across to a neighbouring monitor — and ignored while resize
+  is locked; beta.3 instead clamps presets to the monitor's full
+  rect, see [UI_BETA3.md](UI_BETA3.md))
+  and reports the applied size back as `RegionChanged`,
   which updates the dropdown and warnings. Sizes are validated in
   the controller, and the command reports an error (shown in the
   bar) when no frame is running in the process.
@@ -83,7 +92,8 @@ the record of the single-window snapshot architecture it builds on.
     text may soften;
   - frame-rate caps that make a selection ineffective (Small above
     10 fps, Balanced above 15 fps), and Sharp at high frame rates.
-- **Kept:** single lazy window destroyed on close, no webview in the
+- **Kept:** single lazy window destroyed on close (kept while
+  encoding, where progress and cancel live), no webview in the
   idle frame path, native frame behaviour (one added message,
   applied through the existing preset path), all previous commands
   and events, settings persistence and file format, snapshot as the
@@ -105,7 +115,7 @@ the record of the single-window snapshot architecture it builds on.
 
 - The whole redesigned window on real Windows: bar transport against
   the live frame, preset dropdown resizing/clamping (including a
-  1920×1080 preset on a smaller work area), clock accuracy against
+  1920×1080 preset on a smaller monitor), clock accuracy against
   the GIF duration across pause/resume, welcome dialog focus, and
   layout at small window sizes / high DPI.
 - Recording started from the frame toolbar with the window closed

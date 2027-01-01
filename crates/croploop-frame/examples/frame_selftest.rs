@@ -1,9 +1,17 @@
-//! M2 frame self-test: Spike 1 click test against the *product*
+//! Frame self-test: Spike 1 click test against the *product*
 //! frame. A click-counting target window sits under the frame;
 //! 100 interior clicks (50 normal + 50 fast-entry teleport+click)
 //! must all reach the target, border/toolbar clicks must land on
 //! the frame, peak working set ≤60 MB, cold start to frame ≤1 s.
 //! Prints a JSON verdict; exit 0 pass, 1 fail, 2 unsupported.
+//!
+//! The test must never hang CI: a watchdog thread force-exits
+//! the process if the run exceeds its budget (e.g. a synthetic
+//! click lands on a toolbar menu control and `TrackPopupMenu`
+//! waits modally for input that will never come, or a paint /
+//! message flood starves the pump), every pump is bounded by
+//! both time and dispatched-message count, and phase markers go
+//! to stderr so a stuck run shows where it stopped.
 
 #[cfg(not(windows))]
 fn main() {
@@ -23,8 +31,9 @@ mod win {
 
     use croploop_core::Region;
     use croploop_frame::{
-        toolbar_layout, window_rect, FrameConfig, FrameIntent, FrameMetrics, FrameState,
-        FrameWindow, Zone,
+        hit_zone, interior_inset, toolbar_layout, window_rect, FrameConfig, FrameIntent,
+        FrameMetrics, FrameState, FrameWindow, ToolbarControl, ToolbarDisplay, ToolbarSettings,
+        Zone,
     };
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -43,12 +52,13 @@ mod win {
     static TARGET_CLICKS: AtomicU32 = AtomicU32::new(0);
     static FRAME_CLICKS: AtomicU32 = AtomicU32::new(0);
 
-    // Same geometry as Spike 1: target 800x600 at (100,100), frame
-    // outer 500x440 at (200,180) => region 484x384 at (208,228).
+    // Target 800x600 at (100,100); selection region 484x384 at
+    // (214,214), so the selection window (region plus border
+    // ring) sits at (200,200) at 96 DPI.
     const TARGET: (i32, i32, i32, i32) = (100, 100, 800, 600);
     const REGION: Region = Region {
-        x: 208,
-        y: 228,
+        x: 214,
+        y: 214,
         width: 484,
         height: 384,
     };
@@ -65,21 +75,59 @@ mod win {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    /// Hard ceiling for one pump: a handler that keeps posting
+    /// or invalidating (paint flood) must not starve the pump
+    /// deadline, which is also re-checked inside the drain loop.
+    const MAX_PUMP_MESSAGES: u32 = 10_000;
+
     fn pump(ms: u64) {
         let deadline = Instant::now() + Duration::from_millis(ms);
+        let mut dispatched = 0u32;
         loop {
             let mut msg = MSG::default();
-            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            while dispatched < MAX_PUMP_MESSAGES
+                && unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool()
+            {
                 unsafe {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
+                dispatched += 1;
+                if Instant::now() >= deadline {
+                    break;
+                }
             }
-            if Instant::now() >= deadline {
+            if Instant::now() >= deadline || dispatched >= MAX_PUMP_MESSAGES {
                 break;
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Whole-run budget. A healthy run finishes in a few seconds
+    /// (fixed click counts, bounded pumps); 60 s is generous
+    /// headroom for a loaded CI machine while still failing
+    /// fast instead of eating the job timeout. The watchdog runs
+    /// on its own thread, so it fires even when the main thread
+    /// is blocked inside a modal menu loop or a window proc.
+    const WATCHDOG: Duration = Duration::from_secs(60);
+
+    fn start_watchdog() {
+        std::thread::spawn(|| {
+            std::thread::sleep(WATCHDOG);
+            eprintln!(
+                "[frame_selftest] watchdog: exceeded {}s, force-exiting",
+                WATCHDOG.as_secs()
+            );
+            println!(
+                "{{\"test\": \"m2-frame-selftest\", \"platform\": \"windows\", \
+                 \"passed\": false, \"error\": \"watchdog timeout\"}}"
+            );
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            std::process::exit(1);
+        });
     }
 
     fn mouse_input(
@@ -152,6 +200,8 @@ mod win {
     }
 
     pub fn run() -> i32 {
+        start_watchdog();
+        eprintln!("[frame_selftest] start");
         let start = Instant::now();
         unsafe {
             let hinstance = HINSTANCE(
@@ -190,6 +240,7 @@ mod win {
                 FrameConfig {
                     region: REGION,
                     state: FrameState::Idle,
+                    ..FrameConfig::default()
                 },
                 Box::new(|event| {
                     if event.intent == FrameIntent::FrameClicked {
@@ -199,14 +250,16 @@ mod win {
             )
             .expect("product frame");
             frame.show();
+            eprintln!("[frame_selftest] frame shown");
             pump(100);
             let cold_start_ms = start.elapsed().as_millis() as u64;
             let _ = SetForegroundWindow(target);
             pump(200);
 
-            let metrics = FrameMetrics::default();
-            let window = window_rect(REGION, metrics);
             let frame_hwnd = HWND(frame.raw_handle() as *mut std::ffi::c_void);
+            let metrics =
+                FrameMetrics::for_dpi(windows::Win32::UI::HiDpi::GetDpiForWindow(frame_hwnd));
+            let window = window_rect(REGION, metrics);
 
             // Hit-test diagnostics.
             let center = POINT {
@@ -214,45 +267,57 @@ mod win {
                 y: REGION.y + REGION.height as i32 / 2,
             };
             let hit_interior = WindowFromPoint(center) == target;
-            let border_point = (
-                window.x + metrics.border / 2,
-                window.y + window.height as i32 / 2,
-            );
+            // Border ring, clear of the handles and corner tag.
+            let border_point = (window.x + 4, window.y + 80);
             let hit_border = WindowFromPoint(POINT {
                 x: border_point.0,
                 y: border_point.1,
             }) == frame_hwnd;
-            // Toolbar point: centre of a plain Toolbar gap zone.
-            let layout = toolbar_layout(window.width as i32, metrics, FrameState::Idle);
-            let mut toolbar_point = (
-                window.x + window.width as i32 / 2,
-                window.y + metrics.toolbar / 2,
+            // Toolbar point: centre of the drag handle in the
+            // separate floating toolbar window.
+            let toolbar_hwnd = HWND(frame.toolbar_raw_handle() as *mut std::ffi::c_void);
+            let mut toolbar_rect = windows::Win32::Foundation::RECT::default();
+            let _ = GetWindowRect(toolbar_hwnd, &mut toolbar_rect);
+            let layout = toolbar_layout(
+                croploop_frame::ToolbarState::Idle,
+                &ToolbarSettings::default(),
+                REGION,
+                &ToolbarDisplay::default(),
+                FrameMetrics::for_dpi(windows::Win32::UI::HiDpi::GetDpiForWindow(toolbar_hwnd)),
             );
-            // Find a gap: scan x for Zone::Toolbar.
-            for x in 0..window.width as i32 {
-                if croploop_frame::hit_zone(
-                    (x, metrics.toolbar / 2),
-                    window,
-                    metrics,
-                    FrameState::Idle,
-                ) == Zone::Toolbar
-                {
-                    toolbar_point = (window.x + x, window.y + metrics.toolbar / 2);
-                    break;
-                }
-            }
-            let _ = layout;
+            let drag = layout.item(ToolbarControl::Drag).expect("drag handle").rect;
+            let toolbar_point = (
+                toolbar_rect.left + drag.x + drag.width as i32 / 2,
+                toolbar_rect.top + drag.y + drag.height as i32 / 2,
+            );
             let hit_toolbar = WindowFromPoint(POINT {
                 x: toolbar_point.0,
                 y: toolbar_point.1,
-            }) == frame_hwnd;
+            }) == toolbar_hwnd;
 
+            eprintln!("[frame_selftest] interior clicks");
             // 100 interior clicks: 50 normal, 50 fast-entry.
+            // The inset is derived from the scaled handle/pill
+            // dimensions (at 192 DPI the 52 px handle hit target
+            // reaches 26 px into the interior, so a fixed inset
+            // would land on the frame), and every grid point is
+            // verified Interior before clicking.
+            let inset = interior_inset(metrics);
+            let mut interior_points = 0u32;
             let mut sent = 0u32;
             for row in 0..10 {
                 for col in 0..10 {
-                    let x = REGION.x + 4 + (REGION.width as i32 - 8) * col / 9;
-                    let y = REGION.y + 4 + (REGION.height as i32 - 8) * row / 9;
+                    let x = REGION.x + inset + (REGION.width as i32 - 2 * inset) * col / 9;
+                    let y = REGION.y + inset + (REGION.height as i32 - 2 * inset) * row / 9;
+                    if hit_zone(
+                        (x - window.x, y - window.y),
+                        window,
+                        metrics,
+                        FrameState::Idle,
+                    ) == Zone::Interior
+                    {
+                        interior_points += 1;
+                    }
                     click(x, y, sent >= 50);
                     sent += 1;
                 }
@@ -260,6 +325,7 @@ mod win {
             pump(200);
             let interior_received = TARGET_CLICKS.load(Ordering::SeqCst);
 
+            eprintln!("[frame_selftest] border clicks");
             // Border + toolbar clicks must land on the frame.
             let before = FRAME_CLICKS.load(Ordering::SeqCst);
             for _ in 0..10 {
@@ -267,6 +333,7 @@ mod win {
             }
             pump(100);
             let border_received = FRAME_CLICKS.load(Ordering::SeqCst) - before;
+            eprintln!("[frame_selftest] toolbar clicks");
             let before = FRAME_CLICKS.load(Ordering::SeqCst);
             for _ in 0..10 {
                 click(toolbar_point.0, toolbar_point.1, false);
@@ -275,14 +342,16 @@ mod win {
             let toolbar_received = FRAME_CLICKS.load(Ordering::SeqCst) - before;
 
             let memory_mb = peak_working_set_mb();
-            let passed = interior_received == 100
+            let passed = interior_points == 100
+                && interior_received == 100
                 && border_received == 10
                 && toolbar_received == 10
                 && memory_mb <= 60.0
                 && cold_start_ms <= 1000;
             println!(
-                "{{\n  \"test\": \"m2-frame-selftest\",\n  \"platform\": \"windows\",\n  \"passed\": {passed},\n  \"interior_clicks_sent\": 100,\n  \"interior_clicks_received_by_target\": {interior_received},\n  \"border_clicks_received_by_frame\": {border_received},\n  \"toolbar_clicks_received_by_frame\": {toolbar_received},\n  \"hit_test_interior_is_target\": {hit_interior},\n  \"hit_test_border_is_frame\": {hit_border},\n  \"hit_test_toolbar_is_frame\": {hit_toolbar},\n  \"peak_working_set_mb\": {memory_mb:.2},\n  \"memory_budget_mb\": 60,\n  \"cold_start_ms\": {cold_start_ms},\n  \"cold_start_budget_ms\": 1000\n}}"
+                "{{\n  \"test\": \"m2-frame-selftest\",\n  \"platform\": \"windows\",\n  \"passed\": {passed},\n  \"interior_clicks_sent\": 100,\n  \"interior_points_clear_of_frame\": {interior_points},\n  \"interior_clicks_received_by_target\": {interior_received},\n  \"border_clicks_received_by_frame\": {border_received},\n  \"toolbar_clicks_received_by_frame\": {toolbar_received},\n  \"hit_test_interior_is_target\": {hit_interior},\n  \"hit_test_border_is_frame\": {hit_border},\n  \"hit_test_toolbar_is_frame\": {hit_toolbar},\n  \"peak_working_set_mb\": {memory_mb:.2},\n  \"memory_budget_mb\": 60,\n  \"cold_start_ms\": {cold_start_ms},\n  \"cold_start_budget_ms\": 1000\n}}"
             );
+            eprintln!("[frame_selftest] done, passed={passed}");
             frame.close();
             let _ = DestroyWindow(target);
             if passed {
