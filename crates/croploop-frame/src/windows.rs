@@ -1394,6 +1394,15 @@ fn destroy_shell(inner: &mut Inner) {
         return;
     }
     inner.destroyed = true;
+    // Disarm the delayed-start countdown with the shell:
+    // killing its timer only stops wakeups, so without this a
+    // later `poll_countdown` past the deadline would still
+    // emit `Record` from the closed shell.
+    inner.countdown.cancel();
+    inner.display.countdown_secs = None;
+    if inner.state == FrameState::Countdown {
+        inner.state = FrameState::Idle;
+    }
     unsafe {
         let _ = KillTimer(inner.hwnd_toolbar, TIMER_COUNTDOWN);
         let _ = KillTimer(inner.hwnd_toolbar, TIMER_TOAST);
@@ -1743,7 +1752,20 @@ fn cancel_countdown(inner: &mut Inner) {
 /// after each dispatched batch), so progression never depends
 /// on any single wakeup being delivered.
 fn countdown_poll(inner: &mut Inner) {
-    match inner.countdown.poll(inner.state, inner.now_ms()) {
+    if inner.destroyed {
+        // Poll after the shell closed (host pump outliving it,
+        // queued wakeup): emit nothing and stay disarmed,
+        // even past the deadline. `destroy_shell` already
+        // disarms; this guards paths that mark the shell
+        // destroyed without going through it.
+        inner.countdown.cancel();
+        inner.display.countdown_secs = None;
+        return;
+    }
+    match inner
+        .countdown
+        .poll_unless_destroyed(inner.state, inner.destroyed, inner.now_ms())
+    {
         Some(CountdownTick::Remaining(next)) => {
             inner.display.countdown_secs = Some(next);
             sync_toolbar(inner);
@@ -3098,6 +3120,8 @@ extern "system" fn selection_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             }
             WM_DESTROY => {
                 inner.destroyed = true;
+                inner.countdown.cancel();
+                inner.display.countdown_secs = None;
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -3986,7 +4010,8 @@ impl FrameWindow {
     /// can be starved indefinitely by a busy queue, so a pump
     /// that only dispatches messages can leave the countdown
     /// stuck on its first second forever (reproduced in CI).
-    /// A no-op when no countdown is live.
+    /// A no-op when no countdown is live, and after the shell
+    /// has closed it emits nothing even past the deadline.
     pub fn poll_countdown(&mut self) {
         if self.inner_ref().countdown.is_active() || self.inner_ref().state == FrameState::Countdown
         {

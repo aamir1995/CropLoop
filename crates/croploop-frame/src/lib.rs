@@ -505,6 +505,27 @@ impl CountdownTimer {
         }
     }
 
+    /// [`CountdownTimer::poll`] for a shell that may already
+    /// have closed. Closing the shell disarms the countdown,
+    /// but a host can still call its poll entry point
+    /// afterwards (a pump loop that outlives the shell, a
+    /// queued wakeup): that poll must emit nothing — in
+    /// particular no `Start`, even past the deadline — and
+    /// must leave the timer disarmed so no later poll can
+    /// start a take from the closed shell either.
+    pub fn poll_unless_destroyed(
+        &mut self,
+        state: FrameState,
+        shell_destroyed: bool,
+        now_ms: u64,
+    ) -> Option<CountdownTick> {
+        if shell_destroyed {
+            self.cancel();
+            return None;
+        }
+        self.poll(state, now_ms)
+    }
+
     /// Milliseconds from `now_ms` until the next displayed
     /// second changes or the deadline lands, for arming a
     /// message-loop wait timeout. `None` when no deadline is
@@ -2508,6 +2529,42 @@ mod tests {
         assert_eq!(timer.poll(FrameState::Encoding, 3_000), None);
         assert!(!timer.is_active());
         assert_eq!(timer.poll(FrameState::Countdown, 3_000), None);
+    }
+
+    #[test]
+    fn countdown_poll_after_shell_close_emits_nothing() {
+        // Regression (PR #4 review): closing the shell during
+        // a delayed start killed the timer wakeups but left
+        // the deadline armed, so a host still polling after
+        // close emitted Record from the closed shell. The
+        // destroyed guard must emit nothing, even past the
+        // deadline, and leave the timer disarmed.
+        let mut timer = CountdownTimer::new();
+        timer.start_at(3, 0);
+        assert_eq!(
+            timer.poll_unless_destroyed(FrameState::Countdown, true, 30_000),
+            None
+        );
+        assert!(!timer.is_active());
+        assert_eq!(timer.remaining(), None);
+        // No later poll can revive it, whatever state reads.
+        assert_eq!(
+            timer.poll_unless_destroyed(FrameState::Countdown, false, 31_000),
+            None
+        );
+        assert_eq!(timer.poll(FrameState::Countdown, 32_000), None);
+        // The guard does not disturb a live shell: polling
+        // before close still counts down and starts once.
+        let mut timer = CountdownTimer::new();
+        timer.start_at(3, 0);
+        assert_eq!(
+            timer.poll_unless_destroyed(FrameState::Countdown, false, 1_000),
+            Some(CountdownTick::Remaining(2))
+        );
+        assert_eq!(
+            timer.poll_unless_destroyed(FrameState::Countdown, false, 3_000),
+            Some(CountdownTick::Start)
+        );
     }
 
     #[test]
