@@ -1,5 +1,8 @@
 # UI shell — dotted rectangle and floating toolbar (0.2.0-beta.3)
 
+> Superseded in part by 0.2.0-beta.4: result/gear now expand
+> from the toolbar. See [UI_BETA4.md](UI_BETA4.md).
+
 Beta.3 is a shell redesign only. The session state machine,
 capture backends, spool, settings format and encoder are reused
 unchanged; the beta.2 encoder is carried over as-is, so file sizes

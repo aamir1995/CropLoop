@@ -406,6 +406,11 @@ fn settings_tolerant_parse_and_file_io() {
     assert!(s.cursor_enabled);
     let s = Settings::from_json(r#"{"fps": 20}"#).unwrap();
     assert_eq!(s.fps, 20);
+    for fps in [24, 30] {
+        let s = Settings::from_json(&format!(r#"{{"fps": {fps}}}"#)).unwrap();
+        assert_eq!(s.fps, fps);
+        assert!(s.validate().is_ok());
+    }
     assert!(Settings::from_json("not json").is_err());
     assert!(Settings::from_json("[1,2,3]").is_err());
 

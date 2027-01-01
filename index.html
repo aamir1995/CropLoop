@@ -8,11 +8,15 @@
   </head>
   <body>
     <!--
-      Beta.3 webview surfaces only: the result card (after Stop) and
-      the gear sheet (settings / help / diagnostics / recovery).
-      Capture itself — the selection rectangle and floating toolbar —
-      is native and never a webview, so there is no main window, no
-      capture view and no bottom control bar here. Welcome is a
+      Beta.4 expanded-panel surfaces only: the result (after Stop,
+      including encoding progress + Cancel) and the gear sections
+      (settings / help / diagnostics / recovery), expanded in place
+      from the floating toolbar as a borderless panel of the same
+      width — no separate window, no window chrome. Capture itself
+      — the selection rectangle and floating toolbar — is native and
+      never a webview, so there is no capture view and no bottom
+      control bar here. Esc (or the collapse button) collapses the
+      panel back to the compact toolbar. Welcome is a
       minimal prompt kept only so a backend that still requests that
       view cannot strand the user; the first-run prompt normally
       lives above the native toolbar.
@@ -33,13 +37,13 @@
           type="button"
           id="close-window"
           class="icon-btn"
-          aria-label="Close"
+          aria-label="Collapse panel"
           aria-keyshortcuts="Escape"
-          title="Close (Esc)"
+          title="Collapse to toolbar (Esc)"
         >
           <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
             <path
-              d="M3.5 3.5l9 9m0-9l-9 9"
+              d="M3.5 6l4.5 4.5L12.5 6"
               fill="none"
               stroke="currentColor"
               stroke-width="1.6"
@@ -59,8 +63,8 @@
         </button>
       </section>
 
-      <!-- Gear-sheet section navigation: only within the sheet, never
-           competing with capture. Hidden on the result card and the
+      <!-- Gear section navigation: only within the expanded panel,
+           never competing with capture. Hidden on the result and the
            welcome prompt. "Last recording" is the route back to a
            retained take after its card was closed; it is disabled
            until a take exists. -->
@@ -84,7 +88,7 @@
       </nav>
 
       <div class="stage" id="stage">
-        <!-- Result card -->
+        <!-- Result (expanded panel) -->
         <main id="view-result" class="view" hidden>
           <h2 id="result-heading" tabindex="-1">Recording</h2>
 
@@ -186,15 +190,15 @@
           </div>
           <p id="result-hint" class="hint" hidden>
             Done and Record again discard the temporary recording file, so
-            Smaller is no longer possible afterwards. Simply closing this card
-            keeps the take available — reopen it any time from
-            <strong>Last recording</strong> in the gear sheet. The GIF itself
+            Smaller is no longer possible afterwards. Simply collapsing
+            this panel (Esc) keeps the take available — reopen it any time
+            from <strong>Last recording</strong> in the gear panel. The GIF itself
             stays in the save folder either way.
           </p>
           <p id="result-status" class="status" role="status" aria-live="polite"></p>
         </main>
 
-        <!-- Gear sheet: rare settings only. Frame rate, quality,
+        <!-- Gear sections: rare settings only. Frame rate, quality,
              resolution preset, cursor, mode and delay live on the
              floating toolbar and are not repeated here. -->
         <main id="view-settings" class="view" hidden>
@@ -202,6 +206,10 @@
           <p class="hint">
             Frame rate, quality, size preset, cursor, capture mode and delay
             are on the floating toolbar and apply from the next recording.
+            24 and 30&nbsp;fps are there for smooth motion, but they make
+            much larger files — roughly two-and-a-half to three times as
+            many frames as 10&nbsp;fps — so 10&nbsp;fps stays the default
+            for sharing.
           </p>
           <p id="settings-lock-note" class="notice" hidden>
             Saving options and hotkeys are locked while a recording or encode
@@ -296,8 +304,9 @@
             </div>
             <p class="hint">
               Otherwise CropLoop starts with just the selection rectangle and
-              floating toolbar — no window. This sheet opens from the gear on
-              the toolbar; the result card opens after Stop.
+              floating toolbar — no window. This panel expands from the gear
+              on the toolbar; the result expands after Stop, and Esc
+              collapses either back to the toolbar.
             </p>
           </fieldset>
 
@@ -350,17 +359,19 @@
                 <strong>Discard a recording:</strong> there is no Cancel
                 button while recording or paused. Stop first (toolbar,
                 <kbd>S</kbd>, or the stop hotkey), then choose
-                <strong>Delete</strong> on the result card — or
+                <strong>Delete</strong> in the expanded result panel — or
                 <strong>Discard</strong> there if no GIF was written, for
                 example after cancelling the encoding or the save
                 dialogue. <kbd>Esc</kbd> never
                 discards a take: with the toolbar or rectangle focused it
                 cancels a selection or countdown, does nothing while
                 recording or paused, and closes CropLoop when idle; in this
-                window (gear sheet or result card) it simply closes the
-                window, keeping any recording
+                panel (gear sections or result) it simply collapses back
+                to the compact toolbar, keeping any recording
                 running and any finished take available under
-                <strong>Last recording</strong>. Arrow keys nudge the
+                <strong>Last recording</strong>. While encoding, the panel
+                stays expanded so progress and Cancel stay in front of
+                you. Arrow keys nudge the
                 rectangle by 1&nbsp;px (Shift: 10&nbsp;px) when it has
                 focus.
               </li>
@@ -374,9 +385,10 @@
 
             <h3>After Stop</h3>
             <p>
-              The GIF encodes — progress and Cancel are on the toolbar and
-              the result card, and cancelling keeps the recording for a
-              retry — then the result card shows the preview with Copy, Open
+              The toolbar expands into the result panel and the GIF
+              encodes there — progress and Cancel are in the panel and on
+              the toolbar, and cancelling keeps the recording for a
+              retry — then the panel shows the preview with Copy, Open
               folder, Smaller, Record again, Delete and Done. Smaller steps
               the quality down without re-recording. By default GIFs save to
               <code>Pictures/CropLoop</code> with a timestamped name; change
@@ -391,6 +403,11 @@
               times the pixels of 800×450, and 20&nbsp;fps captures twice as
               many frames as 10&nbsp;fps — together that can mean a file
               tens of megabytes in size, which many apps and sites reject.
+              The 24 and 30&nbsp;fps options capture roughly
+              two-and-a-half and three times as many frames as
+              10&nbsp;fps: smoother motion, but expect a much larger file,
+              especially at 1080p or full screen — reserve them for short
+              clips where smoothness matters more than size.
               For sharing, prefer the smallest region that shows the point,
               10&nbsp;fps, and Balanced quality; use Small (which downscales
               the output and caps the frame rate) or Smaller on the result
@@ -404,7 +421,7 @@
               use. Recordings never leave this machine unless you share the
               GIF yourself. While recording, frames go to a temporary
               recording file (spool) in the app cache folder. It is kept
-              while the take is shown on the result card — so Smaller and
+              while the take is shown in the result panel — so Smaller and
               retry work — and deleted when you choose Done, Record again or
               Delete. If CropLoop closes unexpectedly, leftover recordings
               are offered under Recovery on the next launch instead of being

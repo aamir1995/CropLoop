@@ -5,7 +5,25 @@ All notable changes to CropLoop are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.0-beta.3] - Unreleased
+## [0.2.0-beta.4] - Unreleased
+
+Expanded toolbar and beta.3 hardware-test fixes. See
+[docs/UI_BETA4.md](docs/UI_BETA4.md).
+
+### Added
+- Result and gear expand in place from the floating toolbar
+  (borderless panel, same width, grows upward/downward, Esc
+  collapses); encoding progress and Cancel in the panel.
+- 24 and 30 fps options with large-file warnings (default 10).
+
+### Fixed
+- Delayed start could stick at "Recording in 3...": countdown is
+  now deadline-driven and survives stale state pushes.
+- Bluish focus outline around the toolbar removed; neutral edge.
+- Ghosting/shading: Sharp redraws every changed pixel;
+  Balanced/Small change thresholds lowered.
+
+## [0.2.0-beta.3] - 2027-01-01
 
 Shell redesign. Windows only, as beta.2. The session state
 machine, capture backends, spool, settings format and encoder are

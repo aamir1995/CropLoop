@@ -153,7 +153,7 @@ will be thinned only widens palette colour coverage.
 | Scale | 1/2 (1080p → 960×540) | 1.0 | 1.0 |
 | Palette cap (incl. transparent) | 64 | 256, busy 64 | 256 |
 | Quantisation step | 4 | 4 | 4 |
-| Change threshold | 16 perceptual, busy 20 | 8 max-channel, busy 18 perceptual | 5 perceptual |
+| Change threshold | 8 perceptual, busy 12 | 4 max-channel, busy 10 perceptual | 0 (every changed pixel redraws) |
 | Frame-rate cap | 10 fps, busy 8 | 15 fps, busy 12 | 30 fps |
 
 Honest trade-offs: Small gives up resolution, colours and frame
@@ -161,8 +161,9 @@ rate — it is the sharing preset, and now roughly a third of its
 previous motion size. Balanced keeps full resolution so text
 stays crisp; UI-like content is encoded exactly as before, while
 video-like content spends fidelity (63 colours, perceptual
-threshold 18, 12 fps) to roughly halve file size. Sharp keeps
-the full frame rate and near-lossless colour; on motion content
+threshold 10, 12 fps) to roughly halve file size. Sharp keeps
+the full frame rate, near-lossless colour and no ghosting
+(threshold 0, beta.4); on motion content
 it remains large, because that is what maximum fidelity costs.
 
 Expected sizes from the benchmark below (8 s, 1920×1080@20):
@@ -259,3 +260,8 @@ Reading the results:
   (~1.3 GB for 8 s of 1080p) plus the output GIF. Lloyd
   refinement adds only histogram-sized scratch (assignment is
   stride-subsampled to ~50k entries).
+
+Beta.4 ghosting fix: thresholds lowered (Sharp 5→0,
+Balanced 8/18→4/10, Small 16/20→8/12). Benchmark cost:
+Sharp ≤+4%, Balanced busy motion/mixed +13–15%, Small +3–7%
+on 1080p clips; terminal unchanged.

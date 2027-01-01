@@ -1,10 +1,11 @@
-/* CropLoop frontend: result card + gear sheet only (beta.3 shell).
-   Fluent-style surface — acrylic-ish translucency over a tinted
-   backdrop, Segoe UI Variable, 8px controls / 12px card corners,
-   subtle separators and shadows. True acrylic material and window
-   rounding are native-window concerns; this is the webview-side
-   approximation. System fonts only, no external assets. Light/dark
-   follows the OS via color-scheme + prefers-color-scheme. */
+/* CropLoop frontend: expanded result / gear panel only (beta.4).
+   The panel is a borderless sheet the same width as the floating
+   toolbar, expanded from it in place — so this surface is
+   full-bleed: no window chrome, no card-in-card, just a header
+   strip (title + collapse) over scrolling content. Fluent-style
+   colours, Segoe UI Variable, 8px controls / 12px panel corners.
+   System fonts only, no external assets. Light/dark follows the
+   OS via color-scheme + prefers-color-scheme. */
 
 :root {
   font-family:
@@ -97,22 +98,22 @@
 body {
   margin: 0;
   min-height: 100dvh;
-  background:
-    radial-gradient(120% 90% at 15% 0%, var(--bg-tint), transparent 60%),
-    var(--bg);
+  background: var(--bg);
   color: var(--text);
   font-size: 14px;
   line-height: 1.45;
 }
 
-/* One compact card: the result card and gear sheet share it. */
+/* One expanded panel: result and gear sections share it, at the
+   full toolbar width the backend sized the window to. */
 .shell {
   display: flex;
   flex-direction: column;
   height: 100dvh;
-  max-width: 600px;
-  margin: 0 auto;
-  padding: 0.75rem;
+  padding: 0;
+  background:
+    radial-gradient(120% 90% at 15% 0%, var(--bg-tint), transparent 60%),
+    var(--bg);
 }
 
 .app-header {
@@ -120,7 +121,7 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 1rem;
-  padding: 0.15rem 0.25rem 0.5rem;
+  padding: 0.55rem 0.9rem 0.35rem;
 }
 
 .app-title {
@@ -165,17 +166,15 @@ body {
   color: var(--text);
 }
 
+#loading-panel {
+  margin: 0 1rem 0.85rem;
+}
+
 .stage {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 1rem;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-card);
-  background: var(--surface);
-  box-shadow: var(--shadow);
-  backdrop-filter: blur(24px) saturate(1.4);
-  -webkit-backdrop-filter: blur(24px) saturate(1.4);
+  padding: 0.6rem 1rem 1rem;
 }
 
 .view h2 {
@@ -201,18 +200,16 @@ body {
   margin-top: 0;
 }
 
-/* Gear-sheet section navigation */
+/* Gear section navigation: a segmented strip inside the panel. */
 .sheet-nav {
   display: flex;
   flex-wrap: wrap;
   gap: 0.25rem;
-  margin-bottom: 0.6rem;
+  margin: 0 1rem 0.4rem;
   padding: 0.25rem;
   border: 1px solid var(--border);
   border-radius: var(--radius-card);
   background: var(--surface);
-  backdrop-filter: blur(24px) saturate(1.4);
-  -webkit-backdrop-filter: blur(24px) saturate(1.4);
 }
 
 .nav-btn {
@@ -468,7 +465,7 @@ kbd {
 }
 
 .global-status {
-  margin: 0 0.25rem 0.5rem;
+  margin: 0 1rem 0.4rem;
 }
 
 .status-success {
@@ -534,7 +531,7 @@ kbd {
   margin: 0;
 }
 
-/* Result card */
+/* Result panel */
 .preview-wrap {
   overflow: hidden;
   border: 1px solid var(--border);
@@ -548,7 +545,7 @@ kbd {
 .preview-wrap img {
   display: block;
   max-width: 100%;
-  max-height: 46dvh;
+  max-height: 300px;
   margin: 0 auto;
   object-fit: contain;
 }
@@ -742,13 +739,36 @@ kbd {
   margin-bottom: 0.25rem;
 }
 
-@media (max-width: 480px) {
-  .shell {
-    padding: 0.5rem;
+/* At full toolbar width the gear settings sit in two columns so
+   the panel height holds them without scrolling; help prose
+   keeps a readable measure instead of stretching full width. */
+@media (min-width: 640px) {
+  #view-settings:not([hidden]) {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    column-gap: 1rem;
+    align-items: start;
   }
 
+  #view-settings > h2,
+  #view-settings > .hint,
+  #view-settings > .notice,
+  #view-settings > .status {
+    grid-column: 1 / -1;
+  }
+
+  .prose {
+    max-width: 72ch;
+  }
+}
+
+@media (max-width: 480px) {
   .stage {
-    padding: 0.85rem;
+    padding: 0.5rem 0.75rem 0.85rem;
+  }
+
+  .sheet-nav {
+    margin: 0 0.75rem 0.4rem;
   }
 
   .result-actions .btn {
@@ -770,7 +790,6 @@ kbd {
 
 /* High contrast: opaque surface, no translucency dependence. */
 @media (forced-colors: active) {
-  .stage,
   .sheet-nav,
   .panel,
   .notice,

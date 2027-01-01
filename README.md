@@ -14,7 +14,7 @@ too: agent mode (CLI/MCP, on the user's machine or headless) is
 planned on the same recording core, with consent and audit
 controls — see Platform support below.
 
-> **Status: Windows beta, 0.2.0-beta.3.** Windows only for now
+> **Status: Windows beta, 0.2.0-beta.4.** Windows only for now
 > (Windows 10 version 2004+ / 11); macOS and Linux are later stages,
 > and agent mode (CLI/MCP, headless) is planned for a later stage.
 > Beta.3 is a shell redesign — a resizable dotted selection
@@ -28,7 +28,7 @@ controls — see Platform support below.
 ## Download
 
 The beta installer will be published on the project's **GitHub
-Releases** page — check there for `0.2.0-beta.3`, and download only
+Releases** page — check there for `0.2.0-beta.4`, and download only
 from that page. The beta installer is **unsigned**, so Windows
 SmartScreen will warn on first run; verify the download against the
 release's `SHA256SUMS` file first. Install instructions, the
@@ -54,12 +54,12 @@ are in [docs/BETA.md](docs/BETA.md). Changes are listed in
   also cycles the capture mode) — and
   remembers its single last position (not one per monitor). It
   morphs in place while recording, paused and encoding.
-  Settings, help, diagnostics and recovery live in a compact gear sheet; the result is a small
+  Settings, help, diagnostics and recovery live in a panel expanding from the toolbar; the result is a small
   card with preview, facts and actions (Copy, Open folder,
   Smaller, Record again, Delete, Done). Done and Record again
   keep the saved GIF and discard the temporary recording;
   Delete removes the GIF; merely closing the card keeps the
-  take available from the gear sheet.
+  take available from the expanded panel.
 - **Region, Window and Full screen modes.** Region is the
   drag-selected rectangle; Window snaps the rectangle to a chosen
   window (still adjustable; recording follows the region, so the
@@ -73,7 +73,7 @@ are in [docs/BETA.md](docs/BETA.md). Changes are listed in
   approximate size estimate alongside. Paused time is excluded and
   shown frozen. Record / pause / resume / stop, the rectangle
   movable while recording, adjustable frame rate
-  (5/10/12/15/20 fps, default 10), and recording-only hotkeys
+  (5/10/12/15/20/24/30 fps, default 10), and recording-only hotkeys
   (Ctrl+Alt+Shift+P pause/resume, Ctrl+Alt+Shift+S stop).
 - Resolution presets (640×360 to 1920×1080 plus custom numeric
   entry) and Small / Balanced / Sharp quality presets carry their
@@ -93,7 +93,7 @@ are in [docs/BETA.md](docs/BETA.md). Changes are listed in
 
 | Platform | Minimum | Status |
 | --- | --- | --- |
-| Windows | 10 version 2004 / 11 | **Beta 0.2.0-beta.3** — dotted rectangle + floating toolbar (Region / Window / Full screen), Windows Graphics Capture, primary monitor |
+| Windows | 10 version 2004 / 11 | **Beta 0.2.0-beta.4** — dotted rectangle + floating toolbar (Region / Window / Full screen), Windows Graphics Capture, primary monitor |
 | macOS | 13+ (Apple Silicon) | Planned — same rectangle and toolbar in the platform's design language, ScreenCaptureKit; Screen Recording permission required |
 | Linux Wayland | GNOME / KDE | Planned — xdg-desktop-portal + PipeWire, region selected on a still frame (floating rectangles are not possible there), then the same toolbar; global shortcuts need GNOME 48+ / portal 1.20+, with fallbacks on older desktops |
 | Linux X11 | Cinnamon-class desktops | Planned — floating dotted rectangle and toolbar, after Wayland |
@@ -129,7 +129,7 @@ followed is [docs/WINDOWS_BETA_PLAN.md](docs/WINDOWS_BETA_PLAN.md).
 
 Rust core, native-drawn selection rectangle and floating toolbar
 per OS (never a webview), Tauri 2 + vanilla TypeScript only for the
-lazy result card and gear sheet, created on demand and destroyed on
+lazy expanded result/gear panel, created on demand and destroyed on
 close, and native capture backends (Windows Graphics Capture,
 ScreenCaptureKit, portal + PipeWire). Releases via GitHub Actions.
 

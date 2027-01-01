@@ -64,7 +64,12 @@ pub struct EncoderSettings {
     /// displayed colour, not the previous source frame, so the
     /// error at any pixel is bounded by the threshold plus palette
     /// error and never accumulates drift. The metric is per
-    /// `perceptual_threshold`.
+    /// `perceptual_threshold`. A non-zero threshold still leaves a
+    /// visible contour where suppressed pixels meet redrawn ones
+    /// (ghosting/shading behind moving content, seen on hardware
+    /// in every preset at the old values), so the presets keep it
+    /// small and Sharp sets it to 0: every changed pixel redraws
+    /// and nothing stale can remain on screen.
     pub change_threshold: u8,
     /// Change-threshold metric. `false`: the largest single-channel
     /// difference must exceed the threshold — right for UI content,
@@ -107,8 +112,9 @@ impl Quality {
     /// bytes on motion content. Balanced is the default for
     /// sharing: full resolution (text stays crisp), UI-like content
     /// encoded as before, and video-like content switched to the
-    /// busy knobs (63-entry palette, perceptual threshold 18,
-    /// 12 fps cap) which roughly halve motion files. See
+    /// busy knobs (63-entry palette, perceptual threshold 10,
+    /// 12 fps cap) which roughly halve motion files. Sharp has no
+    /// change threshold at all, so it cannot ghost. See
     /// docs/ENCODER.md for measured sizes.
     pub fn settings(&self) -> EncoderSettings {
         match self {
@@ -117,11 +123,11 @@ impl Quality {
                 scale: 0.5,
                 max_colors: 64,
                 quant_step: 4,
-                change_threshold: 16,
+                change_threshold: 8,
                 perceptual_threshold: true,
                 adaptive_palette: true,
                 busy_max_colors: 64,
-                busy_change_threshold: 20,
+                busy_change_threshold: 12,
                 busy_max_fps: 8,
                 max_fps: 10,
             },
@@ -129,11 +135,11 @@ impl Quality {
                 scale: 1.0,
                 max_colors: 256,
                 quant_step: 4,
-                change_threshold: 8,
+                change_threshold: 4,
                 perceptual_threshold: false,
                 adaptive_palette: true,
                 busy_max_colors: 64,
-                busy_change_threshold: 18,
+                busy_change_threshold: 10,
                 busy_max_fps: 12,
                 max_fps: 15,
             },
@@ -141,11 +147,14 @@ impl Quality {
                 scale: 1.0,
                 max_colors: 256,
                 quant_step: 4,
-                change_threshold: 5,
+                // No suppression: a threshold contour behind
+                // moving content reads as ghosting, and Sharp is
+                // the preset that must not ghost.
+                change_threshold: 0,
                 perceptual_threshold: true,
                 adaptive_palette: false,
                 busy_max_colors: 256,
-                busy_change_threshold: 5,
+                busy_change_threshold: 0,
                 busy_max_fps: 30,
                 max_fps: 30,
             },
@@ -254,5 +263,61 @@ mod tests {
         assert_eq!(Quality::default(), Quality::Balanced);
         assert_eq!(Quality::Small.scale(), s.scale);
         assert_eq!(Quality::Sharp.max_colors(), 256);
+    }
+
+    #[test]
+    fn preset_sizes_are_ordered_on_busy_content() {
+        // Relative-size regression on a busy (video-like)
+        // fixture: deterministic per-frame noise, so every
+        // preset sees tens of thousands of distinct colours and
+        // Balanced takes its busy knobs (smaller palette,
+        // perceptual threshold, 12 fps cap) while Sharp keeps
+        // full rate and redraws everything. The assertions are
+        // deliberately tolerant ratios, not exact byte counts:
+        // encoder tuning may move the sizes, but Small must
+        // stay well under Balanced (half resolution) and
+        // Balanced well under Sharp (busy knobs) — an ordering
+        // inversion or a lost busy/scale knob is the regression
+        // this pins, not a few percent of drift.
+        let frames: Vec<EncodeFrame> = (0..21u32)
+            .map(|seed| {
+                let mut bgra = Vec::with_capacity(192 * 192 * 4);
+                for i in 0..192u32 * 192 {
+                    let h = (i ^ seed.wrapping_mul(0x9e37_79b9)).wrapping_mul(2_654_435_761);
+                    bgra.extend_from_slice(&[
+                        (h >> 8) as u8,
+                        (h >> 16) as u8,
+                        (h >> 24) as u8,
+                        255,
+                    ]);
+                }
+                EncodeFrame {
+                    width: 192,
+                    height: 192,
+                    delay_cs: 5,
+                    bgra,
+                }
+            })
+            .collect();
+        let size = |quality: Quality| {
+            let mut enc = DirtyRectEncoder::new();
+            let mut out = Vec::new();
+            enc.encode(frames.clone().into_iter(), quality, &mut out, &mut |_| true)
+                .unwrap();
+            out.len()
+        };
+        let (small, balanced, sharp) = (
+            size(Quality::Small),
+            size(Quality::Balanced),
+            size(Quality::Sharp),
+        );
+        assert!(
+            small * 2 <= balanced,
+            "Small ({small}) should be at most half of Balanced ({balanced}) on busy content"
+        );
+        assert!(
+            balanced * 4 <= sharp * 3,
+            "Balanced ({balanced}) should be at most three quarters of Sharp ({sharp}) on busy content"
+        );
     }
 }
