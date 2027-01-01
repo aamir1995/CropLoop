@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use croploop_core::timing::quantize_delays;
 use croploop_core::Region;
-use croploop_encode::{DirtyRectEncoder, EncodeFrame, Encoder, Quality};
+use croploop_encode::{DirtyRectEncoder, EncodeFrame, Encoder, EncoderSettings, Quality};
 use croploop_spool::{read_spool_bytes, OverlayMetadata, SpoolWriter};
 
 const W: u32 = 800;
@@ -907,9 +907,46 @@ fn lzw_decode(min_code: u8, data: &[u8], expected: usize) -> Vec<u8> {
     out
 }
 
-/// PSNR (dB) of the decoded GIF against source frames, full-res
-/// only. Decoded frames are matched to source frames by cumulative
-/// delay; pixels are subsampled (every 13th) for speed.
+/// PSNR (dB) of the decoded GIF against source frames. Decoded
+/// frames are matched to source frames by cumulative delay;
+/// pixels are subsampled (every 13th) for speed. Scaled output
+/// (Small) is compared against the source box-downscaled with
+/// the encoder's own filter, so its PSNR measures palette /
+/// threshold / temporal loss at the output size, not the
+/// resolution reduction itself.
+/// Box-average downscale mirroring the encoder's `scale_bgra`,
+/// for scaled-preset PSNR. Identity when sizes already match.
+fn downscale_bgra(bgra: &[u8], w: u32, h: u32, out_w: u32, out_h: u32) -> Vec<u8> {
+    if out_w == w && out_h == h {
+        return bgra.to_vec();
+    }
+    let mut out = vec![0u8; (out_w * out_h * 4) as usize];
+    for oy in 0..out_h {
+        let y0 = oy * h / out_h;
+        let y1 = ((oy + 1) * h / out_h).max(y0 + 1);
+        for ox in 0..out_w {
+            let x0 = ox * w / out_w;
+            let x1 = ((ox + 1) * w / out_w).max(x0 + 1);
+            let mut sum = [0u64; 4];
+            let mut n = 0u64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = ((y * w + x) * 4) as usize;
+                    for c in 0..4 {
+                        sum[c] += u64::from(bgra[i + c]);
+                    }
+                    n += 1;
+                }
+            }
+            let o = ((oy * out_w + ox) * 4) as usize;
+            for c in 0..4 {
+                out[o + c] = (sum[c] / n) as u8;
+            }
+        }
+    }
+    out
+}
+
 fn gif_psnr(
     gif: &[u8],
     n_frames: usize,
@@ -923,8 +960,8 @@ fn gif_psnr(
     }
     let gw = u32::from(u16::from_le_bytes([gif[6], gif[7]]));
     let gh = u32::from(u16::from_le_bytes([gif[8], gif[9]]));
-    if gw != w || gh != h {
-        return None; // scaled preset: not comparable pixel-wise
+    if gw == 0 || gh == 0 || gw > w || gh > h {
+        return None;
     }
     let packed = gif[10];
     let gct_size = if packed & 0x80 != 0 {
@@ -937,7 +974,7 @@ fn gif_psnr(
         palette[i] = [gif[13 + i * 3], gif[14 + i * 3], gif[15 + i * 3]];
     }
     let mut pos = 13 + gct_size;
-    let mut canvas = vec![0u8; (w * h * 3) as usize];
+    let mut canvas = vec![0u8; (gw * gh * 3) as usize];
     let mut delay_cs = 0u32;
     let mut transp: Option<u8> = None;
     let mut start_cs = 0u64;
@@ -991,21 +1028,24 @@ fn gif_psnr(
                     }
                     let px = x + (i as u32 % fw);
                     let py = y + (i as u32 / fw);
-                    if px >= w || py >= h {
+                    if px >= gw || py >= gh {
                         continue;
                     }
-                    let o = ((py * w + px) * 3) as usize;
+                    let o = ((py * gw + px) * 3) as usize;
                     canvas[o..o + 3].copy_from_slice(&palette[idx as usize]);
                 }
                 // Compare against the source frame shown at start_cs.
                 let src_idx = ((start_cs as f64 / 100.0 * fps).round() as usize)
                     .min(n_frames.saturating_sub(1));
                 if cached.0 != Some(src_idx) {
-                    cached = (Some(src_idx), frame_at(src_idx));
+                    cached = (
+                        Some(src_idx),
+                        downscale_bgra(&frame_at(src_idx), w, h, gw, gh),
+                    );
                 }
                 let src = &cached.1;
                 let mut p = 0usize;
-                while p < (w * h) as usize {
+                while p < (gw * gh) as usize {
                     for c in 0..3 {
                         let d = f64::from(canvas[p * 3 + c]) - f64::from(src[p * 4 + (2 - c)]);
                         sse += d * d;
@@ -1030,10 +1070,117 @@ fn gif_psnr(
     Some(10.0 * (255.0f64 * 255.0 / mse).log10())
 }
 
-fn encode_clip(name: &str, frames: &[(f64, Vec<u8>)], stop: f64) -> Vec<u8> {
-    encode_clip_q(name, W, H, 10.0, frames, stop, Quality::Balanced)
+/// Threshold variant for A/B runs: `benchmark [clip] [preset]
+/// [variant]` where variant is `beta3`, `beta4`, or explicit
+/// `sharp,balanced,balanced-busy,small,small-busy` change
+/// thresholds. Everything else stays at the shipped preset, so a
+/// variant run isolates the threshold knob. Two env overrides
+/// exist for preset experiments: `BENCH_SMALL_COLORS` (palette
+/// cap incl. transparent, base and busy), `BENCH_SMALL_SCALE`
+/// (output scale), `BENCH_BALANCED_BUSY_COLORS` and
+/// `BENCH_BALANCED_BUSY_FPS`.
+fn variant_settings(quality: Quality, variant: Option<&str>) -> EncoderSettings {
+    let mut settings = quality.settings();
+    let thresholds: Option<[u8; 5]> = match variant {
+        None => None,
+        Some("beta3") => Some([5, 8, 18, 16, 20]),
+        Some("beta4") => Some([0, 4, 10, 8, 12]),
+        Some(explicit) => {
+            let parts: Vec<u8> = explicit
+                .split(',')
+                .map(|v| v.trim().parse().expect("threshold variant numbers"))
+                .collect();
+            assert_eq!(
+                parts.len(),
+                5,
+                "variant must be beta3, beta4 or sharp,balanced,balanced-busy,small,small-busy"
+            );
+            Some(parts.try_into().unwrap())
+        }
+    };
+    // Historical variants also restore the Small palette of
+    // their release (64 incl. transparent; beta.5 doubled the
+    // base palette to 128), or the comparison would mix knobs.
+    if matches!(variant, Some("beta3") | Some("beta4")) && quality == Quality::Small {
+        settings.max_colors = 64;
+        settings.busy_max_colors = 64;
+    }
+    if let Some([sharp, balanced, balanced_busy, small, small_busy]) = thresholds {
+        match quality {
+            Quality::Sharp => {
+                settings.change_threshold = sharp;
+                settings.busy_change_threshold = sharp;
+            }
+            Quality::Balanced => {
+                settings.change_threshold = balanced;
+                settings.busy_change_threshold = balanced_busy;
+            }
+            Quality::Small => {
+                settings.change_threshold = small;
+                settings.busy_change_threshold = small_busy;
+            }
+        }
+    }
+    if quality == Quality::Balanced {
+        if let Ok(colors) = std::env::var("BENCH_BALANCED_BUSY_COLORS") {
+            settings.busy_max_colors = colors.parse().expect("BENCH_BALANCED_BUSY_COLORS");
+        }
+        if let Ok(fps) = std::env::var("BENCH_BALANCED_BUSY_FPS") {
+            settings.busy_max_fps = fps.parse().expect("BENCH_BALANCED_BUSY_FPS");
+        }
+    }
+    if quality == Quality::Small {
+        if let Ok(colors) = std::env::var("BENCH_SMALL_COLORS") {
+            let colors: u16 = colors.parse().expect("BENCH_SMALL_COLORS");
+            settings.max_colors = colors;
+            settings.busy_max_colors = colors;
+        }
+        if let Ok(colors) = std::env::var("BENCH_SMALL_BUSY_COLORS") {
+            settings.busy_max_colors = colors.parse().expect("BENCH_SMALL_BUSY_COLORS");
+        }
+        if let Ok(scale) = std::env::var("BENCH_SMALL_SCALE") {
+            settings.scale = scale.parse().expect("BENCH_SMALL_SCALE");
+        }
+    }
+    settings
 }
 
+/// Spool size for a clip, written to a sink: what the recording
+/// size estimate sees while recording, for calibrating the
+/// spool-bytes to predicted-GIF ratio. Opt-in via BENCH_SPOOL=1
+/// because spooling 1080p motion is slow.
+fn spool_bytes(w: u32, h: u32, frames: impl Iterator<Item = (u64, Vec<u8>)>, stop_cs: u64) -> u64 {
+    let mut writer =
+        SpoolWriter::new(std::io::sink(), Region::new(0, 0, w, h)).expect("spool writer");
+    for (pts_cs, bgra) in frames {
+        writer
+            .write_frame(pts_cs, &bgra, OverlayMetadata::default())
+            .expect("spool write");
+    }
+    writer.finish(stop_cs).expect("spool finish")
+}
+
+fn bench_spool() -> bool {
+    std::env::var("BENCH_SPOOL").is_ok_and(|v| v == "1")
+}
+
+fn encode_clip(name: &str, frames: &[(f64, Vec<u8>)], stop: f64) -> Vec<u8> {
+    encode_clip_q(
+        name,
+        W,
+        H,
+        10.0,
+        frames,
+        stop,
+        Quality::Balanced,
+        None,
+        None,
+    )
+}
+
+// Benchmark harness: bundling these into a struct would
+// obscure the call sites for no benefit.
+#[allow(clippy::too_many_arguments)]
 fn encode_clip_q(
     name: &str,
     w: u32,
@@ -1042,6 +1189,8 @@ fn encode_clip_q(
     frames: &[(f64, Vec<u8>)],
     stop: f64,
     quality: Quality,
+    variant: Option<&str>,
+    spool: Option<u64>,
 ) -> Vec<u8> {
     let pts: Vec<f64> = frames.iter().map(|(t, _)| *t).collect();
     let delays = quantize_delays(&pts, stop);
@@ -1055,7 +1204,7 @@ fn encode_clip_q(
             bgra: bgra.clone(),
         })
         .collect();
-    let mut enc = DirtyRectEncoder::new();
+    let mut enc = DirtyRectEncoder::with_settings(variant_settings(quality, variant));
     let mut out = Vec::new();
     let t0 = Instant::now();
     let stats = enc
@@ -1068,8 +1217,16 @@ fn encode_clip_q(
         Some(v) => format!("{v:.1}"),
         None => "n/a".to_string(),
     };
+    let spool_s = match spool {
+        Some(spool) => format!(
+            "  spool {:.1} KiB ratio {:.3}",
+            spool as f64 / 1024.0,
+            stats.bytes_written as f64 / spool as f64
+        ),
+        None => String::new(),
+    };
     println!(
-        "{name:11} {quality:?} {:10.1} KiB  {elapsed:6.2}s  frames {}->{} coalesced {} thinned {}  PSNR {psnr_s} dB",
+        "{name:11} {quality:?} {:10.1} KiB  {elapsed:6.2}s  frames {}->{} coalesced {} thinned {}  PSNR {psnr_s} dB{spool_s}",
         stats.bytes_written as f64 / 1024.0,
         stats.frames_in,
         stats.frames_written,
@@ -1084,11 +1241,17 @@ fn encode_clip_q(
 /// Generation time is inside the measured encode time; it is the
 /// same before/after optimisation, so comparisons stay fair, but
 /// absolute times overstate encode-only time for motion clips.
-fn encode_stream(name: &str, frame_at: &dyn Fn(u32) -> Vec<u8>, quality: Quality) -> Vec<u8> {
+fn encode_stream(
+    name: &str,
+    frame_at: &dyn Fn(u32) -> Vec<u8>,
+    quality: Quality,
+    variant: Option<&str>,
+    spool: Option<u64>,
+) -> Vec<u8> {
     let n = (FPS2 * DUR2) as u32;
     let pts: Vec<f64> = (0..n).map(|k| f64::from(k) / FPS2).collect();
     let delays = quantize_delays(&pts, DUR2);
-    let mut enc = DirtyRectEncoder::new();
+    let mut enc = DirtyRectEncoder::with_settings(variant_settings(quality, variant));
     let mut out = Vec::new();
     let t0 = Instant::now();
     let stats = enc
@@ -1111,8 +1274,16 @@ fn encode_stream(name: &str, frame_at: &dyn Fn(u32) -> Vec<u8>, quality: Quality
         Some(v) => format!("{v:.1}"),
         None => "n/a".to_string(),
     };
+    let spool_s = match spool {
+        Some(spool) => format!(
+            "  spool {:.1} KiB ratio {:.3}",
+            spool as f64 / 1024.0,
+            stats.bytes_written as f64 / spool as f64
+        ),
+        None => String::new(),
+    };
     println!(
-        "{name:11} {quality:?} {:10.1} KiB  {elapsed:6.2}s  frames {}->{} coalesced {} thinned {}  PSNR {psnr_s} dB",
+        "{name:11} {quality:?} {:10.1} KiB  {elapsed:6.2}s  frames {}->{} coalesced {} thinned {}  PSNR {psnr_s} dB{spool_s}",
         stats.bytes_written as f64 / 1024.0,
         stats.frames_in,
         stats.frames_written,
@@ -1148,13 +1319,14 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let want_clip = args.first().cloned();
     let want_preset = args.get(1).cloned();
+    let variant = args.get(2).cloned();
     let presets = [Quality::Small, Quality::Balanced, Quality::Sharp];
     let run_preset = |q: Quality| {
         want_preset
             .as_deref()
-            .is_none_or(|p| p.eq_ignore_ascii_case(&format!("{q:?}")))
+            .is_none_or(|p| p == "all" || p.eq_ignore_ascii_case(&format!("{q:?}")))
     };
-    let run_clip = |name: &str| want_clip.as_deref().is_none_or(|c| c == name);
+    let run_clip = |name: &str| want_clip.as_deref().is_none_or(|c| c == "all" || c == name);
 
     let mut terminal_gif = Vec::new();
     for (name, gen) in [
@@ -1170,11 +1342,31 @@ fn main() {
         }
         let (frames, stop) = gen();
         let fps = if name == "smooth" { 15.0 } else { 10.0 };
+        let spool = bench_spool().then(|| {
+            spool_bytes(
+                W,
+                H,
+                frames
+                    .iter()
+                    .map(|(t, bgra)| ((t * 100.0).round() as u64, bgra.clone())),
+                (stop * 100.0).round() as u64,
+            )
+        });
         for quality in presets {
             if !run_preset(quality) {
                 continue;
             }
-            let gif = encode_clip_q(name, W, H, fps, &frames, stop, quality);
+            let gif = encode_clip_q(
+                name,
+                W,
+                H,
+                fps,
+                &frames,
+                stop,
+                quality,
+                variant.as_deref(),
+                spool,
+            );
             if name == "terminal" && quality == Quality::Balanced {
                 terminal_gif = gif;
             }
@@ -1194,9 +1386,18 @@ fn main() {
             continue;
         }
         let frame_at = gen();
+        let spool = bench_spool().then(|| {
+            let n = (FPS2 * DUR2) as u32;
+            spool_bytes(
+                W2,
+                H2,
+                (0..n).map(|k| ((f64::from(k) / FPS2 * 100.0).round() as u64, frame_at(k))),
+                (DUR2 * 100.0) as u64,
+            )
+        });
         for quality in presets {
             if run_preset(quality) {
-                encode_stream(name, &frame_at, quality);
+                encode_stream(name, &frame_at, quality, variant.as_deref(), spool);
             }
         }
     }

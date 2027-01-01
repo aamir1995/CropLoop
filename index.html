@@ -8,7 +8,7 @@
   </head>
   <body>
     <!--
-      Beta.4 expanded-panel surfaces only: the result (after Stop,
+      Beta.5 expanded-panel surfaces only: the result (after Stop,
       including encoding progress + Cancel) and the gear sections
       (settings / help / diagnostics / recovery), expanded in place
       from the floating toolbar as a borderless panel of the same
@@ -88,7 +88,12 @@
       </nav>
 
       <div class="stage" id="stage">
-        <!-- Result (expanded panel) -->
+        <!-- Result (expanded panel): one plain-language card.
+             Encoding progress + Cancel live here, inside the
+             expanded toolbar panel — there is no separate
+             encoding window. When the GIF is ready the card is
+             preview, size first, where it was saved, then the
+             actions in everyday order. -->
         <main id="view-result" class="view" hidden>
           <h2 id="result-heading" tabindex="-1">Recording</h2>
 
@@ -109,11 +114,34 @@
             </p>
           </section>
 
+          <!-- Making the GIF: progress bar, percentage and Cancel,
+               in this panel. Cancelling keeps the recording. -->
+          <section id="encode-section" class="encode-section" hidden>
+            <div
+              id="progress-track"
+              class="progress-track"
+              role="progressbar"
+              aria-label="Making your GIF"
+              aria-valuemin="0"
+              aria-valuemax="100"
+            >
+              <div id="progress-fill" class="progress-fill"></div>
+            </div>
+            <div class="encode-row">
+              <p id="progress-label" class="progress-label">Making your GIF…</p>
+              <button type="button" id="cancel-encode" class="btn">Cancel</button>
+            </div>
+            <p class="hint">
+              Cancelling keeps the recording, so you can try again without
+              re-recording.
+            </p>
+          </section>
+
           <div id="preview-wrap" class="preview-wrap" hidden>
-            <img id="preview" alt="Preview of the recorded GIF" />
+            <img id="preview" alt="Preview of your GIF" />
             <p id="preview-error" class="preview-error" hidden>
-              Preview could not be loaded. The GIF file itself is still saved —
-              use Open folder to see it.
+              The preview could not be loaded. Your GIF file itself is
+              still saved — use Open folder to see it.
             </p>
           </div>
 
@@ -125,52 +153,44 @@
             </div>
           </div>
 
+          <!-- Size first, then picture size and length, then where
+               the file was saved. -->
           <p id="result-facts" class="facts" hidden></p>
-          <p id="size-badge" class="badge" hidden></p>
           <p id="result-path" class="path" hidden></p>
-
-          <section id="encode-section" hidden>
-            <div
-              id="progress-track"
-              class="progress-track"
-              role="progressbar"
-              aria-label="Encoding progress"
-              aria-valuemin="0"
-              aria-valuemax="100"
-            >
-              <div id="progress-fill" class="progress-fill"></div>
-            </div>
-            <div class="encode-row">
-              <p id="progress-label" class="progress-label">Encoding…</p>
-              <button type="button" id="cancel-encode" class="btn">Cancel</button>
-            </div>
-            <p class="hint">
-              Cancelling keeps the recording, so you can retry without
-              re-recording.
-            </p>
-          </section>
+          <p id="size-badge" class="badge" hidden></p>
 
           <section id="cancelled-section" class="notice" hidden>
             <p>
-              Encoding cancelled — the recording is kept. Retry when you are
-              ready, or discard it.
+              Making the GIF was cancelled — your recording is kept. Try
+              again when you are ready, or discard it below.
             </p>
             <button type="button" id="retry-encode" class="btn btn-primary">
-              Retry encode
+              Try again
             </button>
           </section>
 
           <section id="error-section" class="notice notice-error" hidden>
             <p id="error-message"></p>
             <button type="button" id="retry-encode-error" class="btn btn-primary" hidden>
-              Retry encode
+              Try again
             </button>
           </section>
 
           <div class="actions result-actions">
-            <button type="button" id="copy-file" class="btn" hidden>Copy</button>
+            <button type="button" id="copy-file" class="btn btn-primary" hidden>
+              Copy GIF
+            </button>
             <button type="button" id="open-folder" class="btn" hidden>Open folder</button>
-            <button type="button" id="reexport" class="btn" hidden>Smaller</button>
+            <button
+              type="button"
+              id="reexport"
+              class="btn"
+              aria-expanded="false"
+              aria-controls="smaller-section"
+              hidden
+            >
+              Make smaller
+            </button>
             <button
               type="button"
               id="record-again"
@@ -184,16 +204,52 @@
             <button type="button" id="delete-take" class="btn btn-danger-outline" hidden>
               Delete
             </button>
-            <button type="button" id="close-result" class="btn btn-primary" hidden>
-              Done
-            </button>
+            <button type="button" id="close-result" class="btn" hidden>Done</button>
           </div>
+
+          <!-- Make smaller: plain choices with rough estimated
+               sizes, filled in from the current GIF. No preset
+               names. -->
+          <section
+            id="smaller-section"
+            class="smaller-section"
+            aria-label="Make this GIF smaller"
+            hidden
+          >
+            <h3>How much smaller?</h3>
+            <div id="smaller-choices" class="smaller-choices"></div>
+            <p class="hint">
+              Estimates are rough — the real size depends on the picture.
+              The smaller GIF replaces this one in the same place, and
+              you can make it smaller again afterwards.
+            </p>
+          </section>
+
+          <!-- Delete asks inline, in the card — no pop-up. -->
+          <section
+            id="delete-confirm"
+            class="delete-confirm"
+            role="alertdialog"
+            aria-labelledby="delete-confirm-title"
+            aria-describedby="delete-confirm-text"
+            hidden
+          >
+            <p id="delete-confirm-title" class="delete-confirm-title">Delete this GIF?</p>
+            <p id="delete-confirm-text" class="hint"></p>
+            <div class="actions">
+              <button type="button" id="delete-keep" class="btn">Keep it</button>
+              <button type="button" id="delete-confirm-btn" class="btn btn-danger-armed">
+                Yes, delete
+              </button>
+            </div>
+          </section>
+
           <p id="result-hint" class="hint" hidden>
-            Done and Record again discard the temporary recording file, so
-            Smaller is no longer possible afterwards. Simply collapsing
-            this panel (Esc) keeps the take available — reopen it any time
-            from <strong>Last recording</strong> in the gear panel. The GIF itself
-            stays in the save folder either way.
+            Done and Record again throw away the temporary recording, so
+            Make smaller is no longer possible afterwards. Pressing Esc
+            just tucks this panel away and keeps everything — reopen it
+            any time from <strong>Last recording</strong> in the gear
+            panel. Your GIF stays where it was saved either way.
           </p>
           <p id="result-status" class="status" role="status" aria-live="polite"></p>
         </main>
@@ -212,9 +268,24 @@
             for sharing.
           </p>
           <p id="settings-lock-note" class="notice" hidden>
-            Saving options and hotkeys are locked while a recording or encode
+            These settings are locked while a recording or encode
             is in progress, so they cannot change underneath it.
           </p>
+
+          <fieldset class="panel">
+            <legend>Recording</legend>
+            <div class="field field-check">
+              <label>
+                <input type="checkbox" id="click-highlights" />
+                Highlight clicks
+              </label>
+              <p class="hint">
+                Show a ring around each click in the finished GIF, so
+                viewers can follow what you pressed. Applies from the
+                next recording.
+              </p>
+            </div>
+          </fieldset>
 
           <fieldset class="panel">
             <legend>Saving</legend>
@@ -385,12 +456,14 @@
 
             <h3>After Stop</h3>
             <p>
-              The toolbar expands into the result panel and the GIF
-              encodes there — progress and Cancel are in the panel and on
-              the toolbar, and cancelling keeps the recording for a
-              retry — then the panel shows the preview with Copy, Open
-              folder, Smaller, Record again, Delete and Done. Smaller steps
-              the quality down without re-recording. By default GIFs save to
+              The toolbar expands into the result panel and the GIF is
+              made there — the progress bar, percentage and Cancel are in
+              the panel (and on the toolbar), and cancelling keeps the
+              recording so you can try again. The finished card shows the
+              preview, the file size, and where the GIF was saved, with
+              Copy GIF, Open folder, Make smaller, Record again, Delete
+              and Done. Make smaller offers plain choices with estimated
+              sizes and re-makes the GIF without re-recording. By default GIFs save to
               <code>Pictures/CropLoop</code> with a timestamped name; change
               the folder under Settings, or tick “Ask before saving” to pick
               the file each time.
@@ -408,11 +481,12 @@
               10&nbsp;fps: smoother motion, but expect a much larger file,
               especially at 1080p or full screen — reserve them for short
               clips where smoothness matters more than size.
-              For sharing, prefer the smallest region that shows the point,
-              10&nbsp;fps, and Balanced quality; use Small (which downscales
-              the output and caps the frame rate) or Smaller on the result
-              card if the result is still large. Sharp is for detail that
-              must stay crisp, at the cost of size.
+              For sharing, prefer the smallest region that shows the point
+              and 10&nbsp;fps. If a finished GIF is still large, Make
+              smaller on its card shows what each choice would roughly
+              bring it down to. While recording, the size on the toolbar
+              is a rough prediction of the finished GIF, not the raw
+              recording.
             </p>
 
             <h3>Privacy and temporary files</h3>
@@ -421,8 +495,8 @@
               use. Recordings never leave this machine unless you share the
               GIF yourself. While recording, frames go to a temporary
               recording file (spool) in the app cache folder. It is kept
-              while the take is shown in the result panel — so Smaller and
-              retry work — and deleted when you choose Done, Record again or
+              while the take is shown in the result panel — so Make smaller and
+              trying again work — and deleted when you choose Done, Record again or
               Delete. If CropLoop closes unexpectedly, leftover recordings
               are offered under Recovery on the next launch instead of being
               silently deleted.

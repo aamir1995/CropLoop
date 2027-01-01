@@ -14,7 +14,7 @@ too: agent mode (CLI/MCP, on the user's machine or headless) is
 planned on the same recording core, with consent and audit
 controls — see Platform support below.
 
-> **Status: Windows beta, 0.2.0-beta.4.** Windows only for now
+> **Status: Windows beta, 0.2.0-beta.5.** Windows only for now
 > (Windows 10 version 2004+ / 11); macOS and Linux are later stages,
 > and agent mode (CLI/MCP, headless) is planned for a later stage.
 > Beta.3 is a shell redesign — a resizable dotted selection
@@ -28,7 +28,7 @@ controls — see Platform support below.
 ## Download
 
 The beta installer will be published on the project's **GitHub
-Releases** page — check there for `0.2.0-beta.4`, and download only
+Releases** page — check there for `0.2.0-beta.5`, and download only
 from that page. The beta installer is **unsigned**, so Windows
 SmartScreen will warn on first run; verify the download against the
 release's `SHA256SUMS` file first. Install instructions, the
@@ -80,9 +80,9 @@ are in [docs/BETA.md](docs/BETA.md). Changes are listed in
   warnings in the menu itself: large regions warn about file size,
   and downscale options warn about degraded quality. No need to
   classify your content; the encoder choice is automatic, and the
-  beta.3 encoder is unchanged from beta.2.
-- Cursor shown or hidden. (Click highlights are planned where the OS
-  legitimately allows passive click detection; not in this beta.)
+  encoder is rebalanced for small files at crisp quality.
+- Cursor shown or hidden. Click highlights (ring at the click
+  point in the GIF) are on by default; toggle in gear settings.
 - Auto-save to `Pictures/CropLoop/` by default. Re-export smaller
   without re-recording, from a capped local spool with crash
   recovery. First run shows a one-time prompt above the toolbar,
@@ -93,7 +93,7 @@ are in [docs/BETA.md](docs/BETA.md). Changes are listed in
 
 | Platform | Minimum | Status |
 | --- | --- | --- |
-| Windows | 10 version 2004 / 11 | **Beta 0.2.0-beta.4** — dotted rectangle + floating toolbar (Region / Window / Full screen), Windows Graphics Capture, primary monitor |
+| Windows | 10 version 2004 / 11 | **Beta 0.2.0-beta.5** — dotted rectangle + floating toolbar (Region / Window / Full screen), Windows Graphics Capture, primary monitor |
 | macOS | 13+ (Apple Silicon) | Planned — same rectangle and toolbar in the platform's design language, ScreenCaptureKit; Screen Recording permission required |
 | Linux Wayland | GNOME / KDE | Planned — xdg-desktop-portal + PipeWire, region selected on a still frame (floating rectangles are not possible there), then the same toolbar; global shortcuts need GNOME 48+ / portal 1.20+, with fallbacks on older desktops |
 | Linux X11 | Cinnamon-class desktops | Planned — floating dotted rectangle and toolbar, after Wayland |

@@ -376,6 +376,7 @@ fn settings_json_round_trip_with_escaped_path() {
         fps: 15,
         quality: Quality::Sharp,
         cursor_enabled: false,
+        click_highlights: false,
         save_dir: Some(PathBuf::from(
             "C:\\Users\\a \"quoted\"\\Pictures\\CropLoop\\caf\u{e9}",
         )),
@@ -404,6 +405,12 @@ fn settings_tolerant_parse_and_file_io() {
     assert_eq!(s.fps, 10);
     assert_eq!(s.quality, Quality::Small);
     assert!(s.cursor_enabled);
+    // Click highlights default on, including for settings files
+    // written before the field existed.
+    assert!(s.click_highlights);
+    assert!(Settings::default().click_highlights);
+    let s = Settings::from_json(r#"{"click_highlights": false}"#).unwrap();
+    assert!(!s.click_highlights);
     let s = Settings::from_json(r#"{"fps": 20}"#).unwrap();
     assert_eq!(s.fps, 20);
     for fps in [24, 30] {
@@ -706,4 +713,61 @@ fn settings_validate_rules() {
     assert!(s.validate().is_ok());
     // Version field is written and tolerated on read.
     assert!(Settings::default().to_json().contains("\"version\": 1"));
+}
+
+#[test]
+fn noted_clicks_land_in_spool_overlay_and_encode() {
+    let dir = TempDir::new("clicks");
+    let (mut s, _log) = session(&dir, synthetic(100, None), |_| {});
+    s.start(Region::new(0, 0, 320, 180)).unwrap();
+    pump_n(&mut s, 5); // frames at 0..400 ms
+    s.note_click(160, 90);
+    // Outside the region and (below) while paused: ignored.
+    s.note_click(320, 90);
+    s.note_click(-1, 0);
+    pump_n(&mut s, 5);
+    s.pause().unwrap();
+    s.note_click(10, 10);
+    s.resume().unwrap();
+    pump_n(&mut s, 5);
+    // Click after the last frame, then Stop: finalize flushes it.
+    s.note_click(40, 40);
+    s.stop().unwrap();
+
+    let spool = s.spool_path().unwrap().to_path_buf();
+    let contents = read_spool_file(&spool).unwrap();
+    let clicks: Vec<(u64, (i32, i32))> = contents
+        .frames
+        .iter()
+        .filter(|f| f.overlay.click)
+        .map(|f| (f.pts_cs, f.overlay.cursor.unwrap()))
+        .collect();
+    assert_eq!(clicks.len(), 2, "clicks in spool: {clicks:?}");
+    assert_eq!(clicks[0].1, (160, 90));
+    assert_eq!(clicks[1].1, (40, 40));
+    // Spool timestamps stay monotonic with overlay chunks inline.
+    assert!(contents
+        .frames
+        .windows(2)
+        .all(|w| w[0].pts_cs <= w[1].pts_cs));
+    // The take still encodes (rings composited at encode time).
+    let result = s.encode(&mut |_, _| true).unwrap();
+    assert_eq!(gif_dims(&result.gif_path), (320, 180));
+    assert!(result.size_bytes > 0);
+}
+
+#[test]
+fn click_highlights_disabled_records_no_clicks() {
+    let dir = TempDir::new("clicks-off");
+    let (mut s, _log) = session(&dir, synthetic(100, None), |c| {
+        c.click_highlights = false;
+    });
+    s.start(Region::new(0, 0, 160, 90)).unwrap();
+    pump_n(&mut s, 5);
+    s.note_click(80, 45);
+    pump_n(&mut s, 5);
+    s.stop().unwrap();
+    let contents = read_spool_file(s.spool_path().unwrap()).unwrap();
+    assert!(contents.frames.iter().all(|f| !f.overlay.click));
+    assert_eq!(contents.frames.len(), 10);
 }

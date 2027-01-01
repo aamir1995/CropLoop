@@ -1,3 +1,5 @@
+> Superseded in part by 0.2.0-beta.5: encoding progress and result card reworked, click highlights added. See docs/UI_BETA5.md.
+
 # UI shell — expanded toolbar (0.2.0-beta.4)
 
 Beta.4 keeps the beta.3 dotted rectangle and floating toolbar

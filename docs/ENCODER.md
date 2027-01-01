@@ -146,30 +146,137 @@ will be thinned only widens palette colour coverage.
   indexing/writing. Peak is roughly one BGRA copy of the take
   (~1.3 GB for 8 s of 1080p) plus the output GIF.
 
+## Beta.5 rebalance
+
+Hardware feedback on beta.4: Balanced/Sharp quality very good
+but files larger than beta.3 (whose sizes were right); Small
+quality unusable. Beta.3 thresholds (Sharp 5, Balanced 8/18,
+Small 16/20) ghosted; beta.4 (0, 4/10, 8/12) fixed quality at
++13–15% on busy Balanced clips. Beta.5 sits between, chosen
+from benchmark variant runs (`benchmark [clip] [preset]
+[beta3|beta4|sharp,balanced,balanced-busy,small,small-busy]`;
+historical variants also restore their Small palette):
+
+- **Sharp 3** (beta.3 5, beta.4 0): beta.4 PSNR at beta.3
+  sizes (geometric mean +0.5% vs beta.3, −0.8% vs beta.4).
+  Threshold 2 saved almost nothing (mixed1080 unchanged);
+  3 recovers most of the beta.4 growth there (−3.3%) while
+  bounding any stale pixel to a perceptual difference of 3.
+  Needs a hardware ghosting check, since 5 ghosted.
+- **Balanced 4/14** (base unchanged, busy 10 → 14): base 6
+  measured byte-identical to 4 on UI clips (quantisation step
+  4 makes max-channel differences multiples of 4, so thresholds
+  4–7 are the same test), so the beta.4 UI quality is kept
+  exactly. Busy 14 keeps beta.4 PSNR (25.8/32.3/24.0 dB) at
+  −3% vs beta.4, still +10–12% vs beta.3 on motion/mixed:
+  threshold alone cannot return to beta.3 busy sizes without
+  approaching the ghosting 18 (16 measured +6–7% vs beta.3 at
+  −0.1 dB; rejected as too close to the ghosting value).
+  Measured alternative if beta.3 busy sizes are mandatory:
+  busy frame-rate cap 12 → 10 fps at threshold 14 gives
+  motion1080 35,836 KiB / 25.7 dB and mixed1080 6,466 KiB /
+  32.1 dB (below beta.3 sizes, near beta.4 PSNR) at a
+  smoothness cost. Not taken: frame rate is visible quality
+  the beta.4 test praised. Busy palette 63 → 31 was also
+  measured and rejected (−27% size but −2.2 to −2.4 dB,
+  visible banding territory).
+- **Small 12/16, base palette 64 → 128** (busy palette stays
+  64): Small was unusable at beta.4 despite the threshold cut,
+  so the limit was palette/resolution, not threshold. Doubling
+  the base palette (127 usable colours) gains +0.3–0.9 dB on
+  UI/docs clips over beta.4 for +9–13% size there; busy clips
+  keep 63 colours, where 127 measured +29–33% size for
+  +1.6–2.0 dB — a real quality gain, rejected for now because
+  it defeats Small's purpose and the beta.3 size target, but
+  it is the lever to pull if busy Small still reads as garbage
+  on hardware. Scale 1/2 → 5/8 was measured and rejected
+  (+31–68% size, negligible scaled-PSNR gain). Small PSNR
+  below is against the source box-downscaled with the
+  encoder's own filter, so it excludes the resolution loss
+  itself; text at half resolution remains Small's main cost.
+
+Sizes in KiB / PSNR in dB, same machine and clips as the
+benchmark below:
+
+| Clip | Preset | Beta.3 | Beta.4 | Beta.5 |
+|---|---|---:|---:|---:|
+| terminal | Small | 14.6 / 47.6 | 14.6 / 47.6 | 16.4 / 48.1 |
+| terminal | Balanced | 27.6 / 48.2 | 27.6 / 48.2 | 27.6 / 48.2 |
+| terminal | Sharp | 27.6 / 48.2 | 27.6 / 48.2 | 27.6 / 48.2 |
+| docs | Small | 479.2 / 36.4 | 492.6 / 37.3 | 554.5 / 38.2 |
+| docs | Balanced | 1,375.8 / 42.1 | 1,410.0 / 42.2 | 1,410.0 / 42.2 |
+| docs | Sharp | 1,411.9 / 42.2 | 1,430.7 / 42.3 | 1,424.2 / 42.2 |
+| smooth | Small | 797.4 / 23.8 | 817.5 / 23.9 | 809.2 / 23.9 |
+| smooth | Balanced | 2,628.8 / 23.9 | 2,709.5 / 24.0 | 2,690.1 / 24.0 |
+| smooth | Sharp | 6,128.3 / 28.5 | 6,291.9 / 28.5 | 6,254.6 / 28.5 |
+| ui1080 | Small | 1,106.6 / 35.5 | 1,162.5 / 36.4 | 1,261.3 / 36.7 |
+| ui1080 | Balanced | 4,707.7 / 40.7 | 4,863.1 / 41.9 | 4,863.1 / 41.9 |
+| ui1080 | Sharp | 6,382.8 / 41.8 | 6,397.7 / 41.9 | 6,364.6 / 41.9 |
+| motion1080 | Small | 5,705.2 / 24.6 | 6,076.6 / 25.1 | 5,964.0 / 25.0 |
+| motion1080 | Balanced | 36,998.0 / 25.5 | 42,731.2 / 25.8 | 41,625.8 / 25.8 |
+| motion1080 | Sharp | 127,537.2 / 29.8 | 127,549.3 / 29.8 | 127,549.3 / 29.8 |
+| mixed1080 | Small | 1,143.1 / 31.8 | 1,222.6 / 32.1 | 1,196.1 / 32.1 |
+| mixed1080 | Balanced | 6,716.6 / 32.1 | 7,607.0 / 32.3 | 7,359.3 / 32.3 |
+| mixed1080 | Sharp | 24,316.1 / 36.6 | 25,297.1 / 36.7 | 24,456.9 / 36.6 |
+
+Geometric-mean size vs beta.3: Sharp +0.5%, Balanced +4.9%,
+Small +8.6% (the palette doubling); vs beta.4: −0.8%, −1.1%,
++4.5%. PSNR matches beta.4 within 0.1 dB everywhere except
+Small UI/docs, where it exceeds beta.4.
+
+### Predicted final size from spool bytes
+
+The while-recording estimate was raw spool bytes; the finished
+GIF is usually much smaller. `Quality::predicted_gif_bytes`
+(and `predicted_gif_ratio`) in `croploop-encode` multiply
+spool bytes by a per-preset ratio calibrated as the geometric
+mean of GIF/spool across the six benchmark clips at beta.5
+settings (`BENCH_SPOOL=1` on the benchmark prints spool size
+and ratio per clip; spool sizes: terminal 79.5 KiB, docs
+1,043.5, smooth 13,009.8, ui1080 2,425.2, motion1080
+377,517.7, mixed1080 82,847.2):
+
+| Preset | Ratio | Measured per-clip range |
+|---|---:|---:|
+| Small | 0.10 | 0.014–0.53 |
+| Balanced | 0.35 | 0.089–2.0 |
+| Sharp | 0.62 | 0.30–2.6 |
+
+The spread is the honest part: the lossless spool compresses
+flat UI far better than GIF (ratio above 1 on docs/ui1080 at
+Balanced/Sharp), while preset thinning, palette cuts and
+half-resolution Small put busy content far below its spool.
+Capture frame rate moves the ratio too (recording above the
+preset cap grows the spool, not the GIF). The prediction is
+therefore a labelled-approximate guide, typically within
+about 3×, not a promise; it replaces a raw-spool figure that
+was systematically several times too large on busy content.
+
+
 ## Presets
 
 | Knob | Small | Balanced (default) | Sharp |
 |---|---|---|---|
 | Scale | 1/2 (1080p → 960×540) | 1.0 | 1.0 |
-| Palette cap (incl. transparent) | 64 | 256, busy 64 | 256 |
+| Palette cap (incl. transparent) | 128, busy 64 | 256, busy 64 | 256 |
 | Quantisation step | 4 | 4 | 4 |
-| Change threshold | 8 perceptual, busy 12 | 4 max-channel, busy 10 perceptual | 0 (every changed pixel redraws) |
+| Change threshold | 12 perceptual, busy 16 | 4 max-channel, busy 14 perceptual | 3 perceptual |
 | Frame-rate cap | 10 fps, busy 8 | 15 fps, busy 12 | 30 fps |
 
-Honest trade-offs: Small gives up resolution, colours and frame
-rate — it is the sharing preset, and now roughly a third of its
-previous motion size. Balanced keeps full resolution so text
-stays crisp; UI-like content is encoded exactly as before, while
-video-like content spends fidelity (63 colours, perceptual
-threshold 10, 12 fps) to roughly halve file size. Sharp keeps
-the full frame rate, near-lossless colour and no ghosting
-(threshold 0, beta.4); on motion content
-it remains large, because that is what maximum fidelity costs.
+Honest trade-offs: Small gives up resolution and frame rate
+(and colours on busy content) — it is the sharing preset.
+Balanced keeps full resolution so text stays crisp; UI-like
+content is encoded exactly as before, while video-like content
+spends fidelity (63 colours, perceptual threshold 14, 12 fps)
+to roughly halve file size. Sharp keeps the full frame rate
+and near-lossless colour with a threshold of 3 (beta.5); on
+motion content it remains large, because that is what maximum
+fidelity costs.
 
-Expected sizes from the benchmark below (8 s, 1920×1080@20):
-UI scroll/text ≈ 1.1 MB Small / 4.7 MB Balanced / 6.4 MB Sharp;
-static UI + moving inset ≈ 1.1 / 6.8 / 24 MB; full-frame motion
-with grain ≈ 5.7 / 37 / 127 MB. The motion clip is deliberately
+Expected sizes from the beta.5 table above (8 s, 1920×1080@20):
+UI scroll/text ≈ 1.3 MB Small / 4.9 MB Balanced / 6.4 MB Sharp;
+static UI + moving inset ≈ 1.2 / 7.4 / 24 MB; full-frame motion
+with grain ≈ 6.0 / 42 / 128 MB. The motion clip is deliberately
 brutal (every pixel has ±6 grain and the whole frame moves);
 real video is kinder, but full-frame 1080p motion in GIF is
 inherently large and Small (or a smaller region) is the answer
@@ -178,7 +285,9 @@ there.
 ## Benchmark
 
 `cargo run --release -p croploop-encode --example benchmark`
-(optional `[clip] [preset]` filters). Clips: 800×450 terminal/docs
+(optional `[clip] [preset] [variant]` filters; variant is
+`beta3`, `beta4` or explicit change thresholds, and
+`BENCH_SPOOL=1` adds spool size and GIF/spool ratio per clip). Clips: 800×450 terminal/docs
 (30 s @10 fps) and smooth (10 s @15 fps); 1920×1080 @20 fps, 8 s:
 `ui1080` (docs page scroll with holds, header search caret,
 moving cursor), `motion1080` (full-frame colour waves, moving
@@ -193,9 +302,10 @@ times overstate encode-only time, especially for motion).
 PSNR is measured by decoding the GIF with a small benchmark-only
 reader (self-tested against the encoder's LZW) and comparing
 against the source frame shown at each decoded frame's start
-time, subsampling pixels. It is not reported for Small (scaled
-output is not pixel-comparable). Note PSNR on scrolling/thinned
-clips includes temporal lag, not just colour error.
+time, subsampling pixels. Small is compared against the source
+box-downscaled with the encoder's own filter. Note PSNR on
+scrolling/thinned clips includes temporal lag, not just colour
+error.
 
 "Before" is the encoder at the start of the second pass,
 re-measured on the same machine (it reproduced the first-pass
@@ -264,4 +374,5 @@ Reading the results:
 Beta.4 ghosting fix: thresholds lowered (Sharp 5→0,
 Balanced 8/18→4/10, Small 16/20→8/12). Benchmark cost:
 Sharp ≤+4%, Balanced busy motion/mixed +13–15%, Small +3–7%
-on 1080p clips; terminal unchanged.
+on 1080p clips; terminal unchanged. Beta.5 then rebalanced
+between beta.3 and beta.4; see the beta.5 section above.

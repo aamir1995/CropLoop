@@ -335,6 +335,36 @@ impl<W: Write> SpoolWriter<W> {
         }
     }
 
+    /// Write overlay metadata with no pixel change (a click
+    /// highlight on a static screen, where no frame follows it).
+    /// The reader surfaces it as a copy of the current canvas at
+    /// `pts_cs`, so the ring gets a frame to composite onto at
+    /// encode time. Callers keep `pts_cs` non-decreasing against
+    /// the frames around it. Unlike a frame write, refusing at
+    /// the cap does not latch the writer capped: a dropped click
+    /// must not stop a take whose next frame would still fit —
+    /// the frame write remains the cap decision.
+    pub fn write_overlay(
+        &mut self,
+        pts_cs: u64,
+        overlay: OverlayMetadata,
+    ) -> Result<WriteOutcome, SpoolError> {
+        let payload = overlay.to_bytes();
+        let chunk_bytes = (CHUNK_HEADER_LEN + payload.len()) as u64;
+        if self.capped
+            || self.bytes_written >= self.cap_bytes
+            || (self.frames_written > 0 && self.bytes_written + chunk_bytes > self.cap_bytes)
+        {
+            return Ok(WriteOutcome::CapReached);
+        }
+        self.write_chunk(ChunkKind::Overlay, pts_cs, &payload)?;
+        if self.bytes_written as f64 >= self.cap_bytes as f64 * CAP_WARN_FRACTION {
+            Ok(WriteOutcome::WrittenWarnCap)
+        } else {
+            Ok(WriteOutcome::Written)
+        }
+    }
+
     /// Append the End chunk with the stop clock and flush. Always
     /// allowed, even at/over cap, so a capped take still saves
     /// cleanly with its final duration.
@@ -681,6 +711,41 @@ mod tests {
         let contents = read_spool_bytes(&buf).unwrap();
         assert!(contents.clean_end);
         assert_eq!(contents.frames.len() as u64, frames_before_finish);
+    }
+
+    #[test]
+    fn overlay_chunk_surfaces_as_canvas_copy_with_click() {
+        // A click on a static screen: no pixel frame follows it,
+        // so the overlay chunk alone must carry the click (and a
+        // copy of the canvas) into the reader's frame list.
+        let region = Region::new(0, 0, 80, 45);
+        let mut buf = Vec::new();
+        let mut writer = SpoolWriter::new(&mut buf, region).unwrap();
+        let bgra = frame_bgra(80, 45, [13, 17, 23], 0);
+        writer
+            .write_frame(0, &bgra, OverlayMetadata::default())
+            .unwrap();
+        let outcome = writer
+            .write_overlay(
+                150,
+                OverlayMetadata {
+                    cursor: Some((40, 22)),
+                    click: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome, WriteOutcome::Written);
+        // Overlay chunks are not pixel frames for keyframe/cap
+        // accounting.
+        assert_eq!(writer.frames_written(), 1);
+        writer.finish(400).unwrap();
+
+        let contents = read_spool_bytes(&buf).unwrap();
+        assert_eq!(contents.frames.len(), 2);
+        assert_eq!(contents.frames[1].pts_cs, 150);
+        assert_eq!(contents.frames[1].bgra, bgra);
+        assert_eq!(contents.frames[1].overlay.cursor, Some((40, 22)));
+        assert!(contents.frames[1].overlay.click);
     }
 
     #[test]
