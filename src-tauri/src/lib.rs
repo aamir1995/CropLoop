@@ -10,9 +10,11 @@
 //! used only for one lazy borderless panel (label `main`)
 //! hosting the result after Stop and the gear sections
 //! (settings / help / diagnostics / recovery). The panel is
-//! attached to the floating toolbar — same width as the full
-//! toolbar row, anchored to its position, growing upward (or
-//! downward near the top edge) with a short height animation —
+//! attached to the floating toolbar — stable width of the full
+//! toolbar row, anchored to the row as currently displayed
+//! (current morph width, welcome/toast strip above it included),
+//! growing upward (or downward near the top edge) with a short
+//! height animation —
 //! and destroyed on collapse, never hidden, so collapsing it
 //! returns its RAM. True embedding in the native toolbar window
 //! would need the frame crate to host a webview as a child
@@ -96,9 +98,9 @@ use croploop_capture::{BorderStatus, CaptureBackend};
 use croploop_core::Region;
 use croploop_encode::Quality;
 use croploop_frame::{
-    clamp_toolbar_position, select_toolbar_work_area, toolbar_layout_fitted, CaptureMode,
-    FrameConfig, FrameEvent, FrameHandle, FrameIntent, FrameMetrics, FrameState, QualityChoice,
-    ToolbarDisplay, ToolbarSettings, ToolbarState,
+    clamp_toolbar_position, select_toolbar_work_area, toolbar_layout_fitted,
+    toolbar_top_strip_height, CaptureMode, FrameConfig, FrameEvent, FrameHandle, FrameIntent,
+    FrameMetrics, FrameState, QualityChoice, ToolbarDisplay, ToolbarSettings, ToolbarState,
 };
 use croploop_session::{
     auto_save_path, config_dir, default_save_dir, encode_spool_file, parse_hotkey,
@@ -911,6 +913,10 @@ enum ControllerCmd {
         height: u32,
         ack: Sender<Result<(), String>>,
     },
+    /// A controller-initiated toast strip reached its expiry;
+    /// carries the toast generation so a newer toast (which
+    /// restarted the frame's timer) is never expired early.
+    ToastExpired(u64),
 }
 
 /// Control-bar transport actions; the frame toolbar and hotkeys
@@ -1058,17 +1064,32 @@ const PANEL_HEIGHT_LOGICAL: f64 = 540.0;
 /// to match (`--settings` / no frame): close to the full
 /// toolbar row's natural width.
 const PANEL_FALLBACK_WIDTH_LOGICAL: f64 = 720.0;
+/// When a controller-initiated toast strip is treated as
+/// expired for panel placement: the frame hides the strip
+/// after 4 s, plus a small margin for the command/timer
+/// round trip so the panel re-anchors only once the strip
+/// has actually gone.
+const TOAST_STRIP_EXPIRY: Duration = Duration::from_millis(4_250);
 
 /// Where the expanded panel attaches: the toolbar main row's
 /// intended top-left (physical px, as reported by frame events
 /// / persisted in the shell sidecar), plus the quick settings
-/// and region the toolbar layout is computed from. `row` is
-/// `None` when no live toolbar exists to expand from.
+/// and region the toolbar layout is computed from. `state` is
+/// the toolbar morph currently displayed (its width decides
+/// where the frame actually clamps the row), and
+/// `welcome` / `toast` are the strips currently showing above
+/// the row (their height displaces the displayed row when the
+/// whole toolbar window is clamped at the top edge, and the
+/// panel must attach clear of them). `row` is `None` when no
+/// live toolbar exists to expand from.
 #[derive(Debug, Clone, Copy)]
 struct PanelAnchor {
     row: Option<(i32, i32)>,
     settings: ToolbarSettings,
     region: Region,
+    state: ToolbarState,
+    welcome: bool,
+    toast: bool,
 }
 
 /// Placed expanded panel in physical px.
@@ -1078,48 +1099,105 @@ struct PanelPlacement {
     y: i32,
     width: i32,
     height: i32,
-    /// True when the panel sits above the toolbar row (its
-    /// bottom edge is the anchored edge); false when it hangs
-    /// below the row or is a centred fallback.
+    /// True when the panel sits above the toolbar window,
+    /// strips included (its bottom edge is the anchored edge);
+    /// false when it hangs below the row or is a centred
+    /// fallback.
     grows_up: bool,
     /// True when anchored to a live toolbar (always-on-top,
     /// no taskbar entry); false for the centred fallback.
     anchored: bool,
 }
 
-/// Place the panel against the toolbar row: same width as the
-/// row, left edges aligned (both clamped into the work area
-/// exactly as the frame clamps the row itself), growing upward
-/// unless the row is near the top edge, where it grows
-/// downward instead. Height is the desired height clamped to
-/// the space on the chosen side, so the panel never covers
-/// the toolbar row or leaves the work area. Pure, so the
-/// edge cases are unit-tested without a display.
+/// Toolbar geometry panel placement is computed from, in
+/// physical px: the panel's stable width (full idle row,
+/// fitted to the work area), the toolbar width as currently
+/// displayed (current morph, likewise fitted), the main row
+/// height, and the welcome/toast strip height above the row
+/// (0 when no strip shows).
+#[derive(Debug, Clone, Copy)]
+struct ToolbarGeometry {
+    panel_width: i32,
+    current_width: i32,
+    row_height: i32,
+    strip_height: i32,
+}
+
+/// Displayed toolbar window geometry for an intended row:
+/// `(window_x, window_top, row_bottom)` in physical px. The
+/// frame places the whole window — welcome/toast strip above
+/// the row included — by clamping it into the work area at
+/// the *current* morph width, so a strip showing near the top
+/// edge pushes the displayed row down from its intended
+/// position, and a narrower morph clamps less at the right
+/// edge than the full row would. Panel placement must derive
+/// its anchor from this displayed geometry, never from the
+/// intended row alone. Pure, so it is unit-tested below.
+fn displayed_toolbar_geometry(
+    row: (i32, i32),
+    geometry: ToolbarGeometry,
+    work: Region,
+) -> (i32, i32, i32) {
+    let strip_height = geometry.strip_height.max(0);
+    let window_height = strip_height + geometry.row_height.max(1);
+    let (window_x, window_top) = clamp_toolbar_position(
+        (row.0, row.1 - strip_height),
+        (geometry.current_width.max(1), window_height),
+        work,
+    );
+    (window_x, window_top, window_top + window_height)
+}
+
+/// Place the panel against the toolbar as displayed. The
+/// panel width is stable (the full idle row width, fitted to
+/// the work area) across recording/encoding morphs, but the
+/// shared horizontal anchor is the displayed row's left edge,
+/// clamped at the *current* morph width exactly as the frame
+/// clamps it; the panel then shifts left only as far as its
+/// own stable width needs to stay inside the work area.
+/// Vertically the panel attaches clear of the whole toolbar
+/// window: above the welcome/toast strip when growing up,
+/// below the displayed row (which a strip clamped at the top
+/// edge may have displaced downward) when growing down.
+/// Growing upward is the default; downward only when the
+/// space above cannot hold the panel and below holds more.
+/// Height is the desired height clamped to the space on the
+/// chosen side, so the panel never covers the toolbar window
+/// or leaves the work area (a work area too small for the
+/// toolbar window itself still keeps the panel inside it).
+/// Pure, so the edge cases are unit-tested without a display.
 fn panel_placement(
     row: (i32, i32),
-    toolbar_width: i32,
-    toolbar_height: i32,
+    geometry: ToolbarGeometry,
     work: Region,
     desired_height: i32,
     gap: i32,
 ) -> PanelPlacement {
-    let (row_x, row_y) = clamp_toolbar_position(row, (toolbar_width, toolbar_height), work);
-    let space_above = row_y - work.y - gap;
-    let space_below = work.y + work.height as i32 - (row_y + toolbar_height) - gap;
+    let panel_width = geometry.panel_width.max(1);
+    let (anchor_x, window_top, row_bottom) = displayed_toolbar_geometry(row, geometry, work);
+    // Shared left-edge anchor, with the panel's stable width
+    // clamped into the work area from that anchor.
+    let x = clamp_toolbar_position((anchor_x, work.y), (panel_width, 1), work).0;
+    let space_above = window_top - work.y - gap;
+    let space_below = work.y + work.height as i32 - row_bottom - gap;
     // Upward is the default expansion; downward only when the
     // space above cannot hold the panel and below holds more.
     let grows_up = space_above >= desired_height || space_above >= space_below;
     let space = if grows_up { space_above } else { space_below };
     let height = desired_height.min(space).max(1);
     let y = if grows_up {
-        row_y - gap - height
+        window_top - gap - height
     } else {
-        row_y + toolbar_height + gap
+        row_bottom + gap
     };
+    // Keep the panel inside the work area even when neither
+    // side has room (degenerate work area): overlapping the
+    // toolbar is then unavoidable, leaving the screen is not.
+    let y = y.clamp(work.y, (work.y + work.height as i32 - height).max(work.y));
     PanelPlacement {
-        x: row_x,
+        x,
         y,
-        width: toolbar_width.max(1),
+        width: panel_width,
         height,
         grows_up,
         anchored: true,
@@ -1147,12 +1225,14 @@ fn panel_fallback_placement(work: Region, scale: f64) -> PanelPlacement {
 
 /// Resolve an anchor to a placement using the live monitors.
 /// The work area is selected from the row anchor with the same
-/// rule the frame uses, and the panel width is the full
-/// (idle) toolbar row width fitted to that work area — stable
-/// across the recording/encoding morphs, so the panel never
-/// resizes under the user when a take starts or an encode
-/// settles; during those morphs the narrower row shares the
-/// panel's left edge. Runs on the main thread.
+/// rule the frame uses. The panel width is the full (idle)
+/// toolbar row width fitted to that work area — stable across
+/// the recording/encoding morphs, so the panel never resizes
+/// under the user when a take starts or an encode settles —
+/// but the anchor it shares with the toolbar is derived from
+/// the *current* morph width and the welcome/toast strip
+/// currently showing, exactly as the frame clamps the
+/// displayed toolbar window. Runs on the main thread.
 fn resolve_panel_placement(app: &AppHandle, anchor: PanelAnchor) -> PanelPlacement {
     let monitors = app.available_monitors().unwrap_or_default();
     let work_of = |monitor: &tauri::Monitor| {
@@ -1173,18 +1253,25 @@ fn resolve_panel_placement(app: &AppHandle, anchor: PanelAnchor) -> PanelPlaceme
                 .map(|monitor| monitor.scale_factor())
                 .unwrap_or(1.0);
             let metrics = FrameMetrics::for_dpi((96.0 * scale).round().max(48.0) as u32);
-            let layout = toolbar_layout_fitted(
-                ToolbarState::Idle,
-                &anchor.settings,
-                anchor.region,
-                &ToolbarDisplay::default(),
-                metrics,
-                Some(work.width as i32),
-            );
+            let fitted_width = |state: ToolbarState| {
+                toolbar_layout_fitted(
+                    state,
+                    &anchor.settings,
+                    anchor.region,
+                    &ToolbarDisplay::default(),
+                    metrics,
+                    Some(work.width as i32),
+                )
+                .width
+            };
             return panel_placement(
                 row,
-                layout.width,
-                metrics.toolbar,
+                ToolbarGeometry {
+                    panel_width: fitted_width(ToolbarState::Idle),
+                    current_width: fitted_width(anchor.state),
+                    row_height: metrics.toolbar,
+                    strip_height: toolbar_top_strip_height(metrics, anchor.toast, anchor.welcome),
+                },
                 work,
                 (PANEL_HEIGHT_LOGICAL * scale).round() as i32,
                 metrics.scaled(6.0),
@@ -1211,35 +1298,54 @@ fn resolve_panel_placement(app: &AppHandle, anchor: PanelAnchor) -> PanelPlaceme
 }
 
 /// Panel animation generation: every show / reposition /
-/// destroy bumps it, so a stale animation thread can never
-/// resize a panel that has since moved or collapsed.
+/// destroy bumps it, so a stale animation step can never
+/// resize a panel that has since moved or collapsed. The
+/// check that matters runs inside each step's main-thread
+/// closure, together with its writes (see `animate_panel`).
 static PANEL_ANIMATION_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// Animate the panel from its current rect to `target` over
 /// ~160 ms (ease-out), keeping the anchored edge fixed: a
 /// panel growing upward keeps its bottom edge against the
-/// toolbar while its top edge rises. Runs on its own thread
-/// stepping the window size/position; the main thread and the
-/// controller never block on it. A newer show/reposition/
-/// destroy (generation bump) stops it mid-flight.
+/// toolbar window (strip included) while its top edge rises.
+/// Must be called on the main thread (both callers are inside
+/// `run_on_main_thread` closures): the start rect is read
+/// there, then a timer thread queues one main-thread closure
+/// per step so the controller never blocks on the animation.
+///
+/// Each step's generation check and its size/position writes
+/// happen together inside that main-thread closure. Checking
+/// on the timer thread and writing afterwards would race a
+/// show/reposition/destroy queued in between: the stale step
+/// could land after the newer placement and move the panel
+/// back (or resize a recreated window). Inside the closure
+/// the check is atomic with respect to every other queued
+/// main-thread window operation — a superseding operation
+/// either bumped the generation before this closure runs
+/// (the step is dropped) or is queued behind it (its writes
+/// land after this step's and win). The window is also
+/// looked up inside the closure, never captured beforehand,
+/// so a destroyed-and-recreated panel is never written
+/// through a stale handle.
 fn animate_panel(app: AppHandle, target: PanelPlacement, generation: u64) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let (Ok(start_pos), Ok(start_size)) = (window.outer_position(), window.inner_size()) else {
+        return;
+    };
+    let (sx, sy) = (start_pos.x, start_pos.y);
+    let (sw, sh) = (start_size.width as i32, start_size.height as i32);
+    if (sx, sy, sw, sh) == (target.x, target.y, target.width, target.height) {
+        return;
+    }
     std::thread::Builder::new()
         .name("croploop-panel-anim".into())
         .spawn(move || {
-            let Some(window) = app.get_webview_window("main") else {
-                return;
-            };
-            let (Ok(start_pos), Ok(start_size)) = (window.outer_position(), window.inner_size())
-            else {
-                return;
-            };
-            let (sx, sy) = (start_pos.x, start_pos.y);
-            let (sw, sh) = (start_size.width as i32, start_size.height as i32);
-            if (sx, sy, sw, sh) == (target.x, target.y, target.width, target.height) {
-                return;
-            }
             const STEPS: u32 = 14;
             for step in 1..=STEPS {
+                // Cheap early exit only; the authoritative
+                // check is inside the queued closure below.
                 if PANEL_ANIMATION_GEN.load(Ordering::SeqCst) != generation {
                     return;
                 }
@@ -1251,22 +1357,31 @@ fn animate_panel(app: AppHandle, target: PanelPlacement, generation: u64) {
                 let width = lerp(sw, target.width).max(1);
                 let height = lerp(sh, target.height).max(1);
                 // The anchored edge stays put: bottom edge when
-                // growing up, top edge otherwise. X follows the
-                // width so the left edge stays aligned with the
-                // toolbar row throughout.
+                // growing up, top edge otherwise. X lerps to the
+                // shared anchor, so the left edge stays aligned
+                // with the displayed toolbar row throughout.
+                // The final step (eased == 1.0) lands exactly on
+                // `target`, so no separate settling write is
+                // needed.
                 let x = lerp(sx, target.x);
                 let y = if target.grows_up {
                     target.y + target.height - height
                 } else {
                     lerp(sy, target.y)
                 };
-                let _ = window.set_size(PhysicalSize::new(width as u32, height as u32));
-                let _ = window.set_position(PhysicalPosition::new(x, y));
-            }
-            if PANEL_ANIMATION_GEN.load(Ordering::SeqCst) == generation {
-                let _ =
-                    window.set_size(PhysicalSize::new(target.width as u32, target.height as u32));
-                let _ = window.set_position(PhysicalPosition::new(target.x, target.y));
+                let app = app.clone();
+                let queued = app.clone().run_on_main_thread(move || {
+                    if PANEL_ANIMATION_GEN.load(Ordering::SeqCst) != generation {
+                        return;
+                    }
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.set_size(PhysicalSize::new(width as u32, height as u32));
+                        let _ = window.set_position(PhysicalPosition::new(x, y));
+                    }
+                });
+                if queued.is_err() {
+                    return;
+                }
             }
         })
         .expect("spawn panel animation thread");
@@ -1486,6 +1601,20 @@ struct Controller {
     /// Welcome prompt dismissed this session (without
     /// don't-show-again): do not reshow it on a frame respawn.
     welcome_dismissed: bool,
+    /// Best-known welcome strip visibility on the live frame,
+    /// for panel placement (the strip displaces the displayed
+    /// toolbar row near the top edge). Updated wherever this
+    /// controller shows/hides the strip or the frame reports
+    /// its dismissal; seeded from the frame config at spawn.
+    welcome_visible: bool,
+    /// Best-known toast strip visibility, likewise. Only
+    /// controller-initiated toasts are tracked (with their
+    /// expiry, via `toast_generation`); a toast the frame
+    /// raises on its own is not reported back, so placement
+    /// can only account for it once a tracked strip change
+    /// next re-anchors the panel.
+    toast_visible: bool,
+    toast_generation: u64,
     /// Recovery offers existed at startup: announce them by
     /// toolbar toast once the frame is ready (no startup window).
     recovery_pending_toast: bool,
@@ -1545,7 +1674,45 @@ impl Controller {
                 .last_region
                 .or(self.shell.region)
                 .unwrap_or_else(|| Region::new(200, 200, 800, 450)),
+            // Current morph width for the shared anchor; the
+            // panel width itself stays the stable idle width.
+            // A delayed-start countdown is frame-local (phase
+            // still Idle/Result here) and offers no gear
+            // control, so a panel forced open mid-countdown
+            // anchors at the idle width instead.
+            state: toolbar_state_for_phase(self.phase),
+            welcome: self.welcome_visible,
+            toast: self.toast_visible,
         }
+    }
+
+    /// Re-anchor an open panel after the toolbar geometry it
+    /// attaches to changed (strip appeared/expired, toolbar
+    /// dragged). No-op when the panel is collapsed.
+    fn reposition_panel_if_open(&self) {
+        if self.snapshot.lock().expect("snapshot lock").window_open {
+            reposition_main_window(&self.app, self.panel_anchor());
+        }
+    }
+
+    /// Record a welcome-strip visibility change on the live
+    /// frame and move an open panel clear of (or back against)
+    /// the toolbar window it displaces.
+    fn note_welcome_strip(&mut self, visible: bool) {
+        if self.welcome_visible != visible {
+            self.welcome_visible = visible;
+            self.reposition_panel_if_open();
+        }
+    }
+
+    /// Forget both strips (frame closed/failed/respawning):
+    /// the next anchor must not offset for a strip that no
+    /// longer exists, and a pending toast-expiry timer must
+    /// not fire against a later toast.
+    fn clear_strips(&mut self) {
+        self.welcome_visible = false;
+        self.toast_visible = false;
+        self.toast_generation += 1;
     }
 
     /// Mirror controller-owned state into the snapshot and push
@@ -1668,6 +1835,8 @@ impl Controller {
 
         if self.want_frame {
             let config = self.frame_config();
+            self.clear_strips();
+            self.welcome_visible = config.show_welcome;
             spawn_frame_thread(self.tx.clone(), config);
         }
 
@@ -1783,6 +1952,7 @@ impl Controller {
             ControllerCmd::FrameFailed(message) => {
                 eprintln!("croploop: native frame unavailable ({message}); opening settings");
                 self.pending_region_size = None;
+                self.clear_strips();
                 self.frame_alive = false;
                 self.frame_closing = false;
                 self.frame_alive_flag.store(false, Ordering::SeqCst);
@@ -1797,6 +1967,7 @@ impl Controller {
                 // `last_region` is retained for display only and
                 // Record rejects until a frame is live again.
                 self.pending_region_size = None;
+                self.clear_strips();
                 self.frame_alive = false;
                 self.frame_alive_flag.store(false, Ordering::SeqCst);
             }
@@ -1859,8 +2030,11 @@ impl Controller {
                 let outcome = self.set_onboarding_seen(true);
                 if outcome.is_ok() {
                     self.welcome_dismissed = true;
-                    if let Some(frame) = &self.frame {
-                        frame.set_welcome_prompt(false);
+                    if self.frame_alive && !self.frame_closing {
+                        if let Some(frame) = &self.frame {
+                            frame.set_welcome_prompt(false);
+                        }
+                        self.note_welcome_strip(false);
                     }
                 }
                 let _ = ack.send(outcome);
@@ -1873,10 +2047,14 @@ impl Controller {
                     // mid-take it applies from the next launch /
                     // frame respawn instead of covering transport.
                     self.welcome_dismissed = seen;
-                    if matches!(self.phase, Phase::Idle | Phase::Result) {
+                    if matches!(self.phase, Phase::Idle | Phase::Result)
+                        && self.frame_alive
+                        && !self.frame_closing
+                    {
                         if let Some(frame) = &self.frame {
                             frame.set_welcome_prompt(!seen);
                         }
+                        self.note_welcome_strip(!seen);
                     }
                 }
                 let _ = ack.send(outcome);
@@ -1886,6 +2064,12 @@ impl Controller {
             ControllerCmd::Transport(action) => self.on_transport(action),
             ControllerCmd::SetRegionSize { width, height, ack } => {
                 let _ = ack.send(self.set_region_size(width, height));
+            }
+            ControllerCmd::ToastExpired(generation) => {
+                if generation == self.toast_generation && self.toast_visible {
+                    self.toast_visible = false;
+                    self.reposition_panel_if_open();
+                }
             }
             ControllerCmd::DismissWelcome => {
                 if !self
@@ -1998,10 +2182,36 @@ impl Controller {
 
     /// Non-modal message strip above the toolbar. No-op when
     /// there is no live frame (the webview shows the same text).
-    fn toast(&self, message: &str) {
+    /// Tracks the strip for panel placement: an open panel
+    /// re-anchors clear of the strip when it appears and again
+    /// when it expires (the frame hides it after 4 s; the
+    /// expiry timer here runs slightly longer so the panel
+    /// never moves back before the strip is actually gone,
+    /// and a newer toast supersedes the pending expiry).
+    fn toast(&mut self, message: &str) {
         if self.frame_alive && !self.frame_closing {
             if let Some(frame) = &self.frame {
                 frame.show_toast(message);
+                let appeared = !self.toast_visible;
+                self.toast_visible = true;
+                self.toast_generation += 1;
+                let generation = self.toast_generation;
+                let tx = self.tx.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("croploop-toast-expiry".into())
+                    .spawn(move || {
+                        std::thread::sleep(TOAST_STRIP_EXPIRY);
+                        let _ = tx.send(ControllerCmd::ToastExpired(generation));
+                    });
+                if let Err(e) = spawned {
+                    // The strip still shows; only its expiry
+                    // re-anchor is lost. The next tracked strip
+                    // change re-anchors the panel regardless.
+                    eprintln!("croploop: toast expiry timer failed: {e}");
+                }
+                if appeared {
+                    self.reposition_panel_if_open();
+                }
             }
         }
     }
@@ -2126,6 +2336,8 @@ impl Controller {
             self.frame_show_idle();
         } else {
             let config = self.frame_config();
+            self.clear_strips();
+            self.welcome_visible = config.show_welcome;
             spawn_frame_thread(self.tx.clone(), config);
         }
     }
@@ -2167,6 +2379,7 @@ impl Controller {
             FrameIntent::Cancel => self.on_cancel_intent(event.state),
             FrameIntent::Close => {
                 self.pending_region_size = None;
+                self.clear_strips();
                 self.frame_closing = true;
                 self.persist_shell();
                 return self.on_frame_close();
@@ -2240,6 +2453,9 @@ impl Controller {
             }
             FrameIntent::WelcomeDismissed { dont_show_again } => {
                 self.welcome_dismissed = true;
+                // The frame hid the strip before emitting this;
+                // an open panel re-anchors against the row.
+                self.note_welcome_strip(false);
                 if dont_show_again {
                     if let Err(message) = self.set_onboarding_seen(true) {
                         self.report_error(&format!("welcome preference not saved: {message}"));
@@ -2249,6 +2465,7 @@ impl Controller {
                         if let Some(frame) = &self.frame {
                             frame.set_welcome_prompt(true);
                         }
+                        self.note_welcome_strip(true);
                     }
                 }
             }
@@ -2269,9 +2486,7 @@ impl Controller {
                 // An expanded panel follows the toolbar it is
                 // attached to (reported at drag end, so it snaps
                 // to the dropped position).
-                if self.snapshot.lock().expect("snapshot lock").window_open {
-                    reposition_main_window(&self.app, self.panel_anchor());
-                }
+                self.reposition_panel_if_open();
             }
             FrameIntent::FrameClicked => {}
         }
@@ -4523,6 +4738,9 @@ pub fn run() {
                 shell_dirty: false,
                 last_shell_write: Instant::now(),
                 welcome_dismissed: false,
+                welcome_visible: false,
+                toast_visible: false,
+                toast_generation: 0,
                 recovery_pending_toast: false,
                 frame_alive: false,
                 frame_alive_flag: frame_alive,
@@ -4619,13 +4837,27 @@ mod tests {
         assert_eq!(startup_view(false), Some(UiView::Settings));
     }
 
+    /// Panel-placement geometry at a 44 px row height.
+    fn toolbar_geometry(
+        panel_width: i32,
+        current_width: i32,
+        strip_height: i32,
+    ) -> ToolbarGeometry {
+        ToolbarGeometry {
+            panel_width,
+            current_width,
+            row_height: 44,
+            strip_height,
+        }
+    }
+
     #[test]
     fn panel_expands_upward_from_toolbar_at_same_width() {
         // Toolbar row near the bottom of a 1920x1040 work area:
         // panel sits directly above it, same width, left edges
         // aligned, bottom edge a small gap above the row.
         let work = Region::new(0, 0, 1920, 1040);
-        let placed = panel_placement((560, 980), 770, 44, work, 540, 6);
+        let placed = panel_placement((560, 980), toolbar_geometry(770, 770, 0), work, 540, 6);
         assert_eq!(placed.width, 770);
         assert_eq!(placed.x, 560);
         assert!(placed.grows_up);
@@ -4636,7 +4868,7 @@ mod tests {
     #[test]
     fn panel_grows_downward_near_top_edge() {
         let work = Region::new(0, 0, 1920, 1040);
-        let placed = panel_placement((560, 12), 770, 44, work, 540, 6);
+        let placed = panel_placement((560, 12), toolbar_geometry(770, 770, 0), work, 540, 6);
         assert!(!placed.grows_up);
         assert_eq!(placed.y, 12 + 44 + 6);
         assert_eq!(placed.height, 540);
@@ -4649,7 +4881,7 @@ mod tests {
         // holds the full height, so the panel takes the larger
         // side and still leaves the row uncovered.
         let work = Region::new(0, 0, 1280, 700);
-        let placed = panel_placement((200, 330), 770, 44, work, 540, 6);
+        let placed = panel_placement((200, 330), toolbar_geometry(770, 770, 0), work, 540, 6);
         assert!(placed.height < 540);
         assert!(placed.y >= work.y);
         assert!(placed.y + placed.height <= 330 - 6);
@@ -4661,9 +4893,79 @@ mod tests {
         // frame; the panel's left edge follows the displayed
         // row, not the intended one.
         let work = Region::new(0, 0, 1920, 1040);
-        let placed = panel_placement((1800, 980), 770, 44, work, 540, 6);
+        let placed = panel_placement((1800, 980), toolbar_geometry(770, 770, 0), work, 540, 6);
         assert_eq!(placed.x, 1920 - 770);
         assert_eq!(placed.x + placed.width, 1920);
+    }
+
+    #[test]
+    fn panel_attaches_above_welcome_toast_strip() {
+        // A strip above the row is part of the toolbar window:
+        // growing up, the panel's bottom edge clears the strip
+        // top, not just the row, so it never covers the strip.
+        let work = Region::new(0, 0, 1920, 1040);
+        let strip = 66; // welcome strip at 96 DPI
+        let placed = panel_placement((560, 980), toolbar_geometry(770, 770, strip), work, 540, 6);
+        assert!(placed.grows_up);
+        assert_eq!(placed.y + placed.height, 980 - strip - 6);
+        // Toast + welcome together stack above the row.
+        let both = panel_placement(
+            (560, 980),
+            toolbar_geometry(770, 770, 38 + 66),
+            work,
+            540,
+            6,
+        );
+        assert_eq!(both.y + both.height, 980 - 104 - 6);
+    }
+
+    #[test]
+    fn panel_accounts_for_strip_displacement_at_top_edge() {
+        // Intended row near the top with a strip showing: the
+        // whole toolbar window clamps into the work area, so
+        // the displayed row is displaced down by the strip
+        // overflow. Growing down, the panel must start below
+        // the displayed row bottom, not the intended one.
+        let work = Region::new(0, 0, 1920, 1040);
+        assert_eq!(
+            displayed_toolbar_geometry((560, 30), toolbar_geometry(770, 770, 66), work),
+            (560, 0, 110)
+        );
+        let placed = panel_placement((560, 30), toolbar_geometry(770, 770, 66), work, 540, 6);
+        assert!(!placed.grows_up);
+        assert_eq!(placed.y, 110 + 6);
+        // Without the strip the same intended row places the
+        // panel directly below it.
+        let bare = panel_placement((560, 30), toolbar_geometry(770, 770, 0), work, 540, 6);
+        assert_eq!(bare.y, 30 + 44 + 6);
+    }
+
+    #[test]
+    fn panel_anchor_uses_current_morph_width_and_stable_panel_width() {
+        // Narrower morph (e.g. encoding) near the right edge:
+        // the displayed row clamps at its current width, so it
+        // sits further right than the full idle row would. The
+        // panel keeps its stable full width and shifts left
+        // only as far as that width needs to stay in the work
+        // area, anchored from the displayed row.
+        let work = Region::new(0, 0, 1920, 1040);
+        assert_eq!(
+            displayed_toolbar_geometry((1500, 980), toolbar_geometry(770, 400, 0), work).0,
+            1500
+        );
+        assert_eq!(
+            displayed_toolbar_geometry((1500, 980), toolbar_geometry(770, 770, 0), work).0,
+            1920 - 770
+        );
+        let placed = panel_placement((1500, 980), toolbar_geometry(770, 400, 0), work, 540, 6);
+        assert_eq!(placed.width, 770);
+        assert_eq!(placed.x, 1920 - 770);
+        assert_eq!(placed.x + placed.width, 1920);
+        // Away from the edge the narrower row and the stable
+        // panel share the left-edge anchor exactly.
+        let roomy = panel_placement((560, 980), toolbar_geometry(770, 400, 0), work, 540, 6);
+        assert_eq!(roomy.x, 560);
+        assert_eq!(roomy.width, 770);
     }
 
     #[test]

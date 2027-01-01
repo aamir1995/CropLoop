@@ -264,4 +264,60 @@ mod tests {
         assert_eq!(Quality::Small.scale(), s.scale);
         assert_eq!(Quality::Sharp.max_colors(), 256);
     }
+
+    #[test]
+    fn preset_sizes_are_ordered_on_busy_content() {
+        // Relative-size regression on a busy (video-like)
+        // fixture: deterministic per-frame noise, so every
+        // preset sees tens of thousands of distinct colours and
+        // Balanced takes its busy knobs (smaller palette,
+        // perceptual threshold, 12 fps cap) while Sharp keeps
+        // full rate and redraws everything. The assertions are
+        // deliberately tolerant ratios, not exact byte counts:
+        // encoder tuning may move the sizes, but Small must
+        // stay well under Balanced (half resolution) and
+        // Balanced well under Sharp (busy knobs) — an ordering
+        // inversion or a lost busy/scale knob is the regression
+        // this pins, not a few percent of drift.
+        let frames: Vec<EncodeFrame> = (0..21u32)
+            .map(|seed| {
+                let mut bgra = Vec::with_capacity(192 * 192 * 4);
+                for i in 0..192u32 * 192 {
+                    let h = (i ^ seed.wrapping_mul(0x9e37_79b9)).wrapping_mul(2_654_435_761);
+                    bgra.extend_from_slice(&[
+                        (h >> 8) as u8,
+                        (h >> 16) as u8,
+                        (h >> 24) as u8,
+                        255,
+                    ]);
+                }
+                EncodeFrame {
+                    width: 192,
+                    height: 192,
+                    delay_cs: 5,
+                    bgra,
+                }
+            })
+            .collect();
+        let size = |quality: Quality| {
+            let mut enc = DirtyRectEncoder::new();
+            let mut out = Vec::new();
+            enc.encode(frames.clone().into_iter(), quality, &mut out, &mut |_| true)
+                .unwrap();
+            out.len()
+        };
+        let (small, balanced, sharp) = (
+            size(Quality::Small),
+            size(Quality::Balanced),
+            size(Quality::Sharp),
+        );
+        assert!(
+            small * 2 <= balanced,
+            "Small ({small}) should be at most half of Balanced ({balanced}) on busy content"
+        );
+        assert!(
+            balanced * 4 <= sharp * 3,
+            "Balanced ({balanced}) should be at most three quarters of Sharp ({sharp}) on busy content"
+        );
+    }
 }

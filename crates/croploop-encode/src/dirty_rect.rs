@@ -771,6 +771,18 @@ mod tests {
                         // Graphic control: size, packed, delay,
                         // transparent index, terminator.
                         let packed = gif[pos + 1];
+                        // The compositor below only implements
+                        // disposal 1 (do not dispose), which is
+                        // what the writer emits; anything else
+                        // would make the decoded canvas wrong
+                        // rather than merely different, so pin
+                        // it instead of silently compositing
+                        // under the wrong rule.
+                        assert_eq!(
+                            (packed >> 2) & 0b111,
+                            1,
+                            "disposal method must be 1 (do not dispose)"
+                        );
                         transparent = (packed & 1 != 0).then_some(gif[pos + 4]);
                         pos += 6;
                     } else {

@@ -655,7 +655,10 @@ struct Palette {
     /// takes focus on every click, so an accent-coloured focus
     /// ring reads as a permanent blue edge around it (beta.3
     /// hardware photo); focus stays visible as a darker/lighter
-    /// grey edge instead.
+    /// grey edge instead. In high-contrast mode this is the
+    /// same system colour as `outline`, so colour alone cannot
+    /// show focus there — `paint_toolbar` adds a thicker inset
+    /// ring in this colour instead.
     focus_outline: COLORREF,
 }
 
@@ -745,6 +748,31 @@ fn rounded_fill(hdc: HDC, rect: RECT, radius: i32, fill: COLORREF, outline: Opti
         SelectObject(hdc, old_brush);
         SelectObject(hdc, old_pen);
         let _ = DeleteObject(HGDIOBJ(brush.0));
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+    }
+}
+
+/// Rounded rectangle outline only (no fill), with an explicit
+/// pen width — the high-contrast focus ring, where the focus
+/// colour equals the unfocused outline colour and the
+/// distinction has to come from thickness and inset instead.
+fn rounded_outline(hdc: HDC, rect: RECT, radius: i32, colour: COLORREF, pen_width: i32) {
+    unsafe {
+        let pen = CreatePen(PS_SOLID, pen_width, colour);
+        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+        let null_brush = HBRUSH(GetStockObject(NULL_BRUSH).0);
+        let old_brush = SelectObject(hdc, HGDIOBJ(null_brush.0));
+        let _ = RoundRect(
+            hdc,
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
+            radius * 2,
+            radius * 2,
+        );
+        SelectObject(hdc, old_pen);
+        SelectObject(hdc, old_brush);
         let _ = DeleteObject(HGDIOBJ(pen.0));
     }
 }
@@ -2434,7 +2462,8 @@ fn paint_toolbar(hwnd: HWND, inner: &Inner) {
         // accent-coloured ring: the toolbar holds focus after
         // every click, so an accent ring looked like a
         // permanent blue border around it.
-        let outline = if GetFocus() == hwnd {
+        let focused = GetFocus() == hwnd;
+        let outline = if focused {
             palette.focus_outline
         } else {
             palette.outline
@@ -2451,6 +2480,27 @@ fn paint_toolbar(hwnd: HWND, inner: &Inner) {
             palette.surface,
             Some(outline),
         );
+        if focused && inner.high_contrast {
+            // High contrast: `focus_outline` and `outline`
+            // are both the system window-text colour, so the
+            // strengthened edge above is indistinguishable
+            // from the unfocused one. Show focus by geometry
+            // instead — a thicker ring inset from the edge,
+            // in the same system colour, never the accent.
+            let inset = m.scaled(3.0).max(2);
+            rounded_outline(
+                hdc,
+                RECT {
+                    left: inset,
+                    top: inset,
+                    right: width - inset,
+                    bottom: height - inset,
+                },
+                (radius - inset).max(1),
+                palette.focus_outline,
+                m.scaled(2.0).max(2),
+            );
+        }
 
         let top = toolbar_top_strip_height(m, inner.toast.is_some(), inner.welcome);
         // Toast strip above the row.

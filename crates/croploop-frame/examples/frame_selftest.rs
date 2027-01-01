@@ -2,10 +2,11 @@
 //! frame. A click-counting target window sits under the frame;
 //! 100 interior clicks (50 normal + 50 fast-entry teleport+click)
 //! must all reach the target, border/toolbar clicks must land on
-//! the frame, a 3 s delayed start must count down and emit
-//! `Record` (beta.3 hardware regression: it stuck on
-//! "Recording in 3…"), peak working set ≤60 MB, cold start to
-//! frame ≤1 s. Prints a JSON verdict; exit 0 pass, 1 fail,
+//! the frame, a 3 s delayed start must count down the full
+//! delay before emitting `Record` (beta.3 hardware
+//! regression: it stuck on "Recording in 3…"), peak working
+//! set ≤60 MB, cold start to frame ≤1 s. Prints a JSON
+//! verdict; exit 0 pass, 1 fail,
 //! 2 unsupported.
 //!
 //! The test must never hang CI: a watchdog thread force-exits
@@ -29,12 +30,13 @@ fn main() {
 
 #[cfg(windows)]
 mod win {
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::OnceLock;
     use std::time::{Duration, Instant};
 
     use croploop_core::Region;
     use croploop_frame::{
-        hit_zone, interior_inset, toolbar_layout, window_rect, FrameConfig, FrameIntent,
+        hit_zone, interior_inset, toolbar_layout_fitted, window_rect, FrameConfig, FrameIntent,
         FrameMetrics, FrameState, FrameWindow, ToolbarControl, ToolbarDisplay, ToolbarSettings,
         Zone,
     };
@@ -55,6 +57,21 @@ mod win {
     static TARGET_CLICKS: AtomicU32 = AtomicU32::new(0);
     static FRAME_CLICKS: AtomicU32 = AtomicU32::new(0);
     static RECORD_INTENTS: AtomicU32 = AtomicU32::new(0);
+    /// When the (first) `Record` intent reached the callback,
+    /// in milliseconds on [`epoch`]'s clock; `u64::MAX` until
+    /// it fires. Captured in the callback itself, not when the
+    /// pump next notices, so the delayed-start phase can assert
+    /// the full delay elapsed before `Record` was emitted.
+    static RECORD_AT_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+    fn epoch() -> Instant {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        *EPOCH.get_or_init(Instant::now)
+    }
+
+    fn now_ms() -> u64 {
+        u64::try_from(epoch().elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
 
     // Target 800x600 at (100,100); selection region 484x384 at
     // (214,214), so the selection window (region plus border
@@ -184,6 +201,43 @@ mod win {
         }
     }
 
+    /// Screen point at the centre of a toolbar control, from
+    /// the layout the toolbar window is actually showing. The
+    /// window's own width is the fitted width: on a narrow
+    /// work area (or a small CI display at high scaling) the
+    /// row shrinks uniformly to fit, so a point computed from
+    /// the natural layout lands on a neighbouring control —
+    /// for Record that can mean a menu control, whose modal
+    /// popup then waits for input that never comes. Fitting
+    /// the layout into the measured window width reproduces
+    /// the on-screen geometry in both cases. Re-measured on
+    /// every call, so a moved/resized toolbar is followed.
+    /// (No toast/welcome strip is showing in this run, so the
+    /// row starts at the window top.)
+    fn control_point(
+        toolbar_hwnd: HWND,
+        settings: &ToolbarSettings,
+        control: ToolbarControl,
+    ) -> (i32, i32) {
+        let mut rect = windows::Win32::Foundation::RECT::default();
+        let _ = unsafe { GetWindowRect(toolbar_hwnd, &mut rect) };
+        let layout = toolbar_layout_fitted(
+            croploop_frame::ToolbarState::Idle,
+            settings,
+            REGION,
+            &ToolbarDisplay::default(),
+            FrameMetrics::for_dpi(unsafe {
+                windows::Win32::UI::HiDpi::GetDpiForWindow(toolbar_hwnd)
+            }),
+            Some(rect.right - rect.left),
+        );
+        let item = layout.item(control).expect("toolbar control").rect;
+        (
+            rect.left + item.x + item.width as i32 / 2,
+            rect.top + item.y + item.height as i32 / 2,
+        )
+    }
+
     fn peak_working_set_mb() -> f64 {
         let mut counters = PROCESS_MEMORY_COUNTERS_EX {
             cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
@@ -240,16 +294,19 @@ mod win {
             )
             .expect("target window");
 
+            // Delayed start armed for the countdown phase at
+            // the end of the run. Kept in a variable so the
+            // click-point layout below is computed for the
+            // settings the toolbar is actually showing.
+            let settings = ToolbarSettings {
+                delay_secs: 3,
+                ..ToolbarSettings::default()
+            };
             let mut frame = FrameWindow::new(
                 FrameConfig {
                     region: REGION,
                     state: FrameState::Idle,
-                    // Delayed start armed for the countdown
-                    // phase at the end of the run.
-                    settings: ToolbarSettings {
-                        delay_secs: 3,
-                        ..ToolbarSettings::default()
-                    },
+                    settings,
                     ..FrameConfig::default()
                 },
                 Box::new(|event| match event.intent {
@@ -257,6 +314,15 @@ mod win {
                         FRAME_CLICKS.fetch_add(1, Ordering::SeqCst);
                     }
                     FrameIntent::Record => {
+                        // First Record only: a duplicate must
+                        // not move the timestamp the delay
+                        // assertion is measured from.
+                        let _ = RECORD_AT_MS.compare_exchange(
+                            u64::MAX,
+                            now_ms(),
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        );
                         RECORD_INTENTS.fetch_add(1, Ordering::SeqCst);
                     }
                     _ => {}
@@ -288,22 +354,10 @@ mod win {
                 y: border_point.1,
             }) == frame_hwnd;
             // Toolbar point: centre of the drag handle in the
-            // separate floating toolbar window.
+            // separate floating toolbar window, from the
+            // fitted layout (see `control_point`).
             let toolbar_hwnd = HWND(frame.toolbar_raw_handle() as *mut std::ffi::c_void);
-            let mut toolbar_rect = windows::Win32::Foundation::RECT::default();
-            let _ = GetWindowRect(toolbar_hwnd, &mut toolbar_rect);
-            let layout = toolbar_layout(
-                croploop_frame::ToolbarState::Idle,
-                &ToolbarSettings::default(),
-                REGION,
-                &ToolbarDisplay::default(),
-                FrameMetrics::for_dpi(windows::Win32::UI::HiDpi::GetDpiForWindow(toolbar_hwnd)),
-            );
-            let drag = layout.item(ToolbarControl::Drag).expect("drag handle").rect;
-            let toolbar_point = (
-                toolbar_rect.left + drag.x + drag.width as i32 / 2,
-                toolbar_rect.top + drag.y + drag.height as i32 / 2,
-            );
+            let toolbar_point = control_point(toolbar_hwnd, &settings, ToolbarControl::Drag);
             let hit_toolbar = WindowFromPoint(POINT {
                 x: toolbar_point.0,
                 y: toolbar_point.1,
@@ -359,17 +413,18 @@ mod win {
             // armed; no Record intent may fire immediately, and
             // exactly one must arrive once the countdown
             // elapses (generous ceiling for a loaded CI box).
+            // The Record point is re-measured from the fitted
+            // layout at click time (see `control_point`): the
+            // natural layout's Record centre is not where
+            // Record sits on a fitted toolbar.
             eprintln!("[frame_selftest] delayed-start countdown");
-            let mut toolbar_rect = windows::Win32::Foundation::RECT::default();
-            let _ = GetWindowRect(toolbar_hwnd, &mut toolbar_rect);
-            let record = layout
-                .item(ToolbarControl::Record)
-                .expect("record control")
-                .rect;
-            let record_point = (
-                toolbar_rect.left + record.x + record.width as i32 / 2,
-                toolbar_rect.top + record.y + record.height as i32 / 2,
-            );
+            let record_point = control_point(toolbar_hwnd, &settings, ToolbarControl::Record);
+            // Timestamped before the click is sent, so the
+            // elapsed time at the Record callback includes
+            // input delivery on top of the armed 3 s delay:
+            // the full delay must have elapsed by then, not
+            // merely "some time later".
+            let record_click_ms = now_ms();
             click(record_point.0, record_point.1, false);
             pump(500);
             let countdown_held = RECORD_INTENTS.load(Ordering::SeqCst) == 0;
@@ -379,6 +434,13 @@ mod win {
                 pump(250);
             }
             let countdown_started = RECORD_INTENTS.load(Ordering::SeqCst) == 1;
+            let record_at_ms = RECORD_AT_MS.load(Ordering::SeqCst);
+            let countdown_elapsed_ms = if record_at_ms == u64::MAX {
+                0
+            } else {
+                record_at_ms.saturating_sub(record_click_ms)
+            };
+            let countdown_full_delay = countdown_started && countdown_elapsed_ms >= 3_000;
 
             let memory_mb = peak_working_set_mb();
             let passed = interior_points == 100
@@ -387,10 +449,11 @@ mod win {
                 && toolbar_received == 10
                 && countdown_held
                 && countdown_started
+                && countdown_full_delay
                 && memory_mb <= 60.0
                 && cold_start_ms <= 1000;
             println!(
-                "{{\n  \"test\": \"m2-frame-selftest\",\n  \"platform\": \"windows\",\n  \"passed\": {passed},\n  \"interior_clicks_sent\": 100,\n  \"interior_points_clear_of_frame\": {interior_points},\n  \"interior_clicks_received_by_target\": {interior_received},\n  \"border_clicks_received_by_frame\": {border_received},\n  \"toolbar_clicks_received_by_frame\": {toolbar_received},\n  \"countdown_held_before_deadline\": {countdown_held},\n  \"countdown_reached_recording\": {countdown_started},\n  \"hit_test_interior_is_target\": {hit_interior},\n  \"hit_test_border_is_frame\": {hit_border},\n  \"hit_test_toolbar_is_frame\": {hit_toolbar},\n  \"peak_working_set_mb\": {memory_mb:.2},\n  \"memory_budget_mb\": 60,\n  \"cold_start_ms\": {cold_start_ms},\n  \"cold_start_budget_ms\": 1000\n}}"
+                "{{\n  \"test\": \"m2-frame-selftest\",\n  \"platform\": \"windows\",\n  \"passed\": {passed},\n  \"interior_clicks_sent\": 100,\n  \"interior_points_clear_of_frame\": {interior_points},\n  \"interior_clicks_received_by_target\": {interior_received},\n  \"border_clicks_received_by_frame\": {border_received},\n  \"toolbar_clicks_received_by_frame\": {toolbar_received},\n  \"countdown_held_before_deadline\": {countdown_held},\n  \"countdown_reached_recording\": {countdown_started},\n  \"countdown_elapsed_ms_at_record\": {countdown_elapsed_ms},\n  \"countdown_full_delay_elapsed\": {countdown_full_delay},\n  \"hit_test_interior_is_target\": {hit_interior},\n  \"hit_test_border_is_frame\": {hit_border},\n  \"hit_test_toolbar_is_frame\": {hit_toolbar},\n  \"peak_working_set_mb\": {memory_mb:.2},\n  \"memory_budget_mb\": 60,\n  \"cold_start_ms\": {cold_start_ms},\n  \"cold_start_budget_ms\": 1000\n}}"
             );
             eprintln!("[frame_selftest] done, passed={passed}");
             frame.close();
