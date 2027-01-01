@@ -156,6 +156,17 @@ impl CaptureMode {
             CaptureMode::FullScreen => "Full screen",
         }
     }
+
+    /// Next mode in menu order, wrapping. The M key cycles
+    /// through these so the mode stays reachable even when a
+    /// very narrow work area leaves the Mode control cramped.
+    pub fn next(self) -> Self {
+        match self {
+            CaptureMode::Region => CaptureMode::Window,
+            CaptureMode::Window => CaptureMode::FullScreen,
+            CaptureMode::FullScreen => CaptureMode::Region,
+        }
+    }
 }
 
 /// Encoder quality choice shown in the toolbar. The app maps this
@@ -1257,6 +1268,27 @@ pub fn toolbar_layout(
     display: &ToolbarDisplay,
     m: FrameMetrics,
 ) -> ToolbarLayout {
+    toolbar_layout_fitted(state, settings, region, display, m, None)
+}
+
+/// [`toolbar_layout`] fitted into `max_width` physical pixels
+/// (the anchor monitor's work-area width). When the natural
+/// row is wider than the work area — a small monitor at high
+/// scaling — every control, gap and pad shrinks by the same
+/// factor so the whole row, Mode included, stays on that
+/// monitor and clickable instead of spilling off both sides
+/// when centred. Labels ellipsise in the narrower controls;
+/// tooltips still name every control. A `max_width` at or
+/// above the natural width (or `None`) gives the natural
+/// layout unchanged.
+pub fn toolbar_layout_fitted(
+    state: ToolbarState,
+    settings: &ToolbarSettings,
+    region: Region,
+    display: &ToolbarDisplay,
+    m: FrameMetrics,
+    max_width: Option<i32>,
+) -> ToolbarLayout {
     use ToolbarControl as C;
     let settings = settings.normalised();
     let pad = m.scaled(6.0);
@@ -1380,17 +1412,60 @@ pub fn toolbar_layout(
         }
     }
 
+    // Natural width first, so an oversized row can shrink
+    // uniformly to fit the work area (see above). The factor
+    // applies to pads/gaps as well as controls, and the last
+    // control absorbs rounding so the fitted width never
+    // exceeds `max_width`.
+    let natural: i32 = 2 * pad
+        + spec
+            .iter()
+            .enumerate()
+            .map(|(index, (_, width, _, _, group))| {
+                let spacing = if index == 0 {
+                    0
+                } else if *group {
+                    group_gap
+                } else {
+                    gap
+                };
+                spacing + m.scaled(*width)
+            })
+            .sum::<i32>();
+    let fit = match max_width {
+        Some(max) if max > 0 && natural > max => max as f64 / natural as f64,
+        _ => 1.0,
+    };
+    let shrink = |value: i32| -> i32 {
+        if fit >= 1.0 {
+            value
+        } else {
+            ((value as f64 * fit).round() as i32).max(1)
+        }
+    };
+    let pad = shrink(pad);
+    let gap = shrink(gap);
+    let group_gap = shrink(group_gap);
+
     let mut items = Vec::new();
     let mut separators = Vec::new();
     let mut x = pad;
-    for (control, width, label, tooltip, group) in spec {
+    let count = spec.len();
+    for (index, (control, width, label, tooltip, group)) in spec.into_iter().enumerate() {
         if group && !items.is_empty() {
             separators.push(x + group_gap / 2 - gap);
             x += group_gap;
         } else if !items.is_empty() {
             x += gap;
         }
-        let w = m.scaled(width);
+        let mut w = shrink(m.scaled(width));
+        if fit < 1.0 && index + 1 == count {
+            // Absorb rounding in the last control so the row
+            // ends exactly at (never past) the fitted width.
+            if let Some(max) = max_width {
+                w = (max - pad - x).max(1);
+            }
+        }
         items.push(ToolbarItem {
             control,
             rect: Region::new(x, item_y, w as u32, item_h as u32),
@@ -2254,6 +2329,55 @@ mod tests {
             clamp_toolbar_position((-50, 5000), (720, 48), Region::new(0, 0, 1920, 1040)),
             (0, 992)
         );
+    }
+
+    #[test]
+    fn fitted_toolbar_keeps_every_control_inside_work_area() {
+        // Idle row at 200% scaling is far wider than a small
+        // monitor's work area; centred, its left end (Mode)
+        // would spill off-screen. Fitted, the whole row —
+        // Mode included — stays inside the work area.
+        let m = FrameMetrics::for_dpi(192);
+        let settings = ToolbarSettings::default();
+        let region = Region::new(0, 0, 1280, 720);
+        let display = ToolbarDisplay::default();
+        let natural = toolbar_layout(ToolbarState::Idle, &settings, region, &display, m);
+        assert!(natural.width > 1366, "natural {}", natural.width);
+        for max in [1366, 1024, 800] {
+            let fitted = toolbar_layout_fitted(
+                ToolbarState::Idle,
+                &settings,
+                region,
+                &display,
+                m,
+                Some(max),
+            );
+            assert_eq!(fitted.width, max);
+            assert_eq!(fitted.items.len(), natural.items.len());
+            let mut previous_end = 0;
+            for item in &fitted.items {
+                assert!(item.rect.x >= previous_end, "{:?} overlap", item.control);
+                assert!(item.rect.width >= 8, "{:?} too narrow", item.control);
+                assert!(item.rect.x + item.rect.width as i32 <= max);
+                previous_end = item.rect.x + item.rect.width as i32;
+            }
+            let mode = fitted.item(ToolbarControl::Mode).unwrap();
+            assert!(mode.rect.x >= 0 && mode.rect.x + mode.rect.width as i32 <= max);
+        }
+        // A max width above the natural width changes nothing.
+        let roomy = toolbar_layout_fitted(
+            ToolbarState::Idle,
+            &settings,
+            region,
+            &display,
+            m,
+            Some(natural.width + 100),
+        );
+        assert_eq!(roomy, natural);
+        // Mode cycling wraps in menu order (M key).
+        assert_eq!(CaptureMode::Region.next(), CaptureMode::Window);
+        assert_eq!(CaptureMode::Window.next(), CaptureMode::FullScreen);
+        assert_eq!(CaptureMode::FullScreen.next(), CaptureMode::Region);
     }
 
     #[test]

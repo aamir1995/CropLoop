@@ -43,8 +43,10 @@ sizes for the same content are unchanged. See
   states, and preset/quality warnings (large file, degraded
   quality) are subtitles in the menus themselves. The toolbar
   can be dragged across monitors, clamped fully inside the
-  work area of whichever monitor its centre is over (centred
-  on it instead if wider than that work area), and its
+  work area of whichever monitor its centre is over (on a
+  monitor narrower than the toolbar, its controls shrink to
+  fit so Mode and every other control stay reachable, and
+  the M key cycles the capture mode), and its
   single last position is remembered (not one per monitor);
   the rectangle, by contrast, stays clamped to its own
   monitor.

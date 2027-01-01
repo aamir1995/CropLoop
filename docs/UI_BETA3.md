@@ -119,11 +119,13 @@ control, and a drag handle at the left end. Idle layout:
   handles where it can. It can be dragged across monitors:
   while dragging, the clamp switches to the work area of
   whichever monitor the toolbar's centre is over, so it ends
-  up wholly inside that monitor — unless the toolbar is wider
-  than that work area (small monitor, high scaling), when it
-  is centred on the work area instead, spilling equally on
-  both sides so the anchor monitor keeps the largest share
-  of the window. Outside a drag, placement is anchored on
+  up wholly inside that monitor. If the natural toolbar is
+  wider than that work area (small monitor, high scaling),
+  its controls shrink uniformly to fit the work area, so
+  Mode and every other control stay on that monitor and
+  clickable (labels ellipsise; tooltips still name each
+  control) instead of spilling off both sides. Outside a
+  drag, placement is anchored on
   the tracked anchor work area, so morphing between narrow
   and wide layouts (countdown vs idle) or rescaling on a
   mixed-DPI monitor re-clamps within the same work area
@@ -178,7 +180,8 @@ dialogue releases the controls and keeps the offer.
 ## Keyboard and accessibility
 
 - Native toolbar and rectangle: R record, P pause/resume,
-  S stop. While the selection overlay is open those keys do
+  S stop, M cycles the capture mode (Region → Window →
+  Full screen, idle only). While the selection overlay is open those keys do
   nothing — the overlay takes Esc only (cancelling the
   selection). Esc first closes the custom-size
   entry if that is open — even with the toolbar or
@@ -210,7 +213,7 @@ dialogue releases the controls and keeps the offer.
   order reaching individual controls (preset, frame rate, gear and
   the rest need a pointer). What exists is a focus ring around the
   whole toolbar, plus a tooltip on every control; keyboard control
-  is limited to the transport keys, Esc and rectangle nudging
+  is limited to the transport keys, M, Esc and rectangle nudging
   above. Colour is never the only state signal: recording also
   changes the border style and shows the seconds tag, and paused
   shows a pause glyph.
@@ -228,7 +231,10 @@ the new shell:
   in the current process, however the intent was queued
   (toolbar button or R key); explicit Record again / Delete
   are the discard paths. Relaunching while running only
-  raises the shell — it never queues a Record. After a full restart
+  raises the shell — it never queues a Record, and it does
+  not resolve or discard the unsaved take: Record stays
+  refused afterwards until the take is resolved as above.
+  After a full restart
   the spool is a recovery offer and does not block recording.
 - The toolbar stays locked while a save dialogue is open,
   including Retry and recovery dialogues; cancelling never deletes

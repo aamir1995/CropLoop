@@ -62,7 +62,7 @@ use crate::{
     fullscreen_warning, handle_hit_rects, handle_rects, hit_zone, intersect_region,
     normalise_delay, nudge_region, pick_window_candidate, place_toolbar, preset_menu_label,
     quality_menu_label, resize_region_clamped, select_toolbar_work_area, size_readout_rect,
-    toolbar_anchor_point, toolbar_layout, toolbar_row_position, toolbar_top_strip_height,
+    toolbar_anchor_point, toolbar_layout_fitted, toolbar_row_position, toolbar_top_strip_height,
     toolbar_window_height, toolbar_window_position, transition, window_pick_region, window_rect,
     CaptureMode, CountdownTick, CountdownTimer, Edge, FrameCallback, FrameConfig, FrameError,
     FrameEvent, FrameIntent, FrameMetrics, FrameState, QualityChoice, ToolbarControl,
@@ -117,16 +117,6 @@ const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
 const RECORD_RED: COLORREF = rgb(216, 43, 43);
 const PAUSED_AMBER: COLORREF = rgb(245, 166, 0);
 
-fn state_code(state: FrameState) -> usize {
-    match state {
-        FrameState::Idle => 0,
-        FrameState::Recording => 1,
-        FrameState::Paused => 2,
-        FrameState::Countdown => 3,
-        FrameState::Encoding => 4,
-    }
-}
-
 fn state_from_code(code: usize) -> Option<FrameState> {
     match code {
         0 => Some(FrameState::Idle),
@@ -143,7 +133,11 @@ fn state_from_code(code: usize) -> Option<FrameState> {
 /// message only wakes the frame thread.
 #[derive(Debug)]
 enum Command {
+    Show { settings: bool },
+    SetState(FrameState),
     SetToolbarState(ToolbarState),
+    SetRegionSize(u32, u32),
+    Close,
     SetRegion(Region),
     SetSettings(ToolbarSettings),
     SetElapsed(u64),
@@ -380,6 +374,12 @@ struct Inner {
     /// matches an enumerated work area (monitor removed,
     /// taskbar resized).
     toolbar_anchor_work: Option<Region>,
+    /// Anchor work-area width the toolbar row is fitted into,
+    /// refreshed by every sync before sizing: on a monitor
+    /// narrower than the natural row the controls shrink to
+    /// fit instead of spilling off both sides. `None` until
+    /// the first sync (natural width).
+    toolbar_fit_width: Option<i32>,
     has_region: bool,
     selection_visible: bool,
     dark: bool,
@@ -448,12 +448,13 @@ impl Inner {
     }
 
     fn layout(&self) -> crate::ToolbarLayout {
-        toolbar_layout(
+        toolbar_layout_fitted(
             self.state.into(),
             &self.settings,
             self.region,
             &self.display,
             self.toolbar_metrics,
+            self.toolbar_fit_width,
         )
     }
 
@@ -990,7 +991,6 @@ fn sync_toolbar(inner: &mut Inner) {
     if inner.hwnd_toolbar.0.is_null() {
         return;
     }
-    let (width, height) = inner.toolbar_size();
     // Strips above the row grow the window upward so the row
     // stays put; the custom strip below grows it downward.
     // The window position is derived from the intended row on
@@ -1017,6 +1017,12 @@ fn sync_toolbar(inner: &mut Inner) {
         _ => select_toolbar_work_area(inner.toolbar_row, &work_areas),
     };
     inner.toolbar_anchor_work = anchor;
+    // Fit the row into the anchor work area before sizing: a
+    // row wider than its monitor shrinks uniformly so every
+    // control (Mode included) stays on that monitor instead
+    // of spilling off both sides when centred.
+    inner.toolbar_fit_width = anchor.map(|work| work.width as i32);
+    let (width, height) = inner.toolbar_size();
     inner.toolbar_pos = place_toolbar(
         inner.toolbar_row,
         inner.toolbar_metrics,
@@ -1853,7 +1859,13 @@ fn mode_menu(inner: &mut Inner) {
         start_overlay(inner, OverlayPurpose::DragSelect, previous_mode);
         return;
     }
-    let mode = modes[chosen - 1];
+    apply_mode(inner, modes[chosen - 1], previous_mode);
+}
+
+/// Apply a chosen capture mode (menu choice or M-key cycle):
+/// report the change, then start that mode's selection flow.
+/// Idle only; callers check.
+fn apply_mode(inner: &mut Inner, mode: CaptureMode, previous_mode: CaptureMode) {
     if mode != inner.settings.mode {
         inner.settings.mode = mode;
         inner.emit(FrameIntent::ModeChanged(mode));
@@ -2017,7 +2029,20 @@ fn toolbar_control_clicked(inner: &mut Inner, control: ToolbarControl) {
 
 fn apply_command(inner: &mut Inner, command: Command) {
     match command {
+        Command::Show { settings } => {
+            show_shell(inner);
+            if settings {
+                inner.emit(FrameIntent::OpenSettings);
+            }
+        }
+        Command::SetState(state) => apply_state(inner, state),
         Command::SetToolbarState(state) => apply_state(inner, state.into()),
+        Command::SetRegionSize(width, height) => {
+            if !inner.state.resize_locked() && width > 0 && height > 0 {
+                apply_preset_choice(inner, width, height);
+            }
+        }
+        Command::Close => destroy_shell(inner),
         Command::SetRegion(region) => {
             if inner.overlay.is_some() {
                 close_overlay(inner);
@@ -2093,6 +2118,7 @@ fn handle_key(inner: &mut Inner, vk: u16, repeat: bool) -> bool {
     const VK_R: u16 = 0x52;
     const VK_P: u16 = 0x50;
     const VK_S: u16 = 0x53;
+    const VK_M: u16 = 0x4D;
     if vk == VK_ESCAPE.0 {
         // Ignore auto-repeat: holding Esc must perform at most
         // one step (e.g. cancel the overlay), not cascade into
@@ -2121,6 +2147,17 @@ fn handle_key(inner: &mut Inner, vk: u16, repeat: bool) -> bool {
         return false;
     }
     match vk {
+        VK_M if !repeat => {
+            // Cycle Region → Window → Full screen, so the mode
+            // stays reachable by keyboard even on a monitor too
+            // narrow for a comfortable Mode control.
+            if inner.state != FrameState::Idle {
+                return false;
+            }
+            let previous_mode = inner.settings.mode;
+            apply_mode(inner, previous_mode.next(), previous_mode);
+            true
+        }
         VK_R if !repeat => {
             start_record(inner);
             true
@@ -2904,6 +2941,10 @@ extern "system" fn selection_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 }
             }
             WM_APP_SHOW => {
+                // A relaunch post bypasses the command queue;
+                // apply anything already queued first so it
+                // cannot overtake an earlier setter.
+                drain_commands(inner);
                 show_shell(inner);
                 if w.0 == 1 {
                     inner.emit(FrameIntent::OpenSettings);
@@ -2911,12 +2952,14 @@ extern "system" fn selection_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 LRESULT(0)
             }
             WM_APP_SET_STATE => {
+                drain_commands(inner);
                 if let Some(state) = state_from_code(w.0) {
                     apply_state(inner, state);
                 }
                 LRESULT(0)
             }
             WM_APP_SET_REGION_SIZE => {
+                drain_commands(inner);
                 if !inner.state.resize_locked() && w.0 > 0 && l.0 > 0 {
                     apply_preset_choice(inner, w.0 as u32, l.0 as u32);
                 }
@@ -2927,6 +2970,7 @@ extern "system" fn selection_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 LRESULT(0)
             }
             WM_APP_CLOSE => {
+                drain_commands(inner);
                 destroy_shell(inner);
                 LRESULT(0)
             }
@@ -3507,6 +3551,7 @@ impl FrameWindow {
                 toolbar_pos: config.toolbar_position.unwrap_or((0, 0)),
                 toolbar_row: config.toolbar_position.unwrap_or((0, 0)),
                 toolbar_anchor_work: None,
+                toolbar_fit_width: None,
                 has_region: config.restored_region,
                 selection_visible: true,
                 dark: false,
@@ -3757,34 +3802,44 @@ impl FrameWindow {
     /// Set the region (clamped to its monitor) and report the
     /// applied region as `RegionChanged`.
     pub fn set_region(&mut self, region: Region) {
+        drain_commands(self.inner_mut());
         apply_command(self.inner_mut(), Command::SetRegion(region));
     }
 
     pub fn set_state(&mut self, state: FrameState) {
+        drain_commands(self.inner_mut());
         apply_state(self.inner_mut(), state);
     }
 
     pub fn set_toolbar_state(&mut self, state: ToolbarState) {
+        // Queued handle commands were issued first; applying
+        // this directly would let it overtake them.
+        drain_commands(self.inner_mut());
         apply_state(self.inner_mut(), state.into());
     }
 
     pub fn set_toolbar_settings(&mut self, settings: ToolbarSettings) {
+        drain_commands(self.inner_mut());
         apply_command(self.inner_mut(), Command::SetSettings(settings));
     }
 
     pub fn show_toast(&mut self, message: &str) {
+        drain_commands(self.inner_mut());
         show_toast_inner(self.inner_mut(), message.to_string());
     }
 
     pub fn set_welcome_prompt(&mut self, show: bool) {
+        drain_commands(self.inner_mut());
         apply_command(self.inner_mut(), Command::Welcome(show));
     }
 
     pub fn start_drag_select(&mut self) {
+        drain_commands(self.inner_mut());
         apply_command(self.inner_mut(), Command::StartDragSelect);
     }
 
     pub fn close(&mut self) {
+        drain_commands(self.inner_mut());
         destroy_shell(self.inner_mut());
     }
 
@@ -3824,10 +3879,14 @@ impl FrameWindow {
 }
 
 /// Cloneable, `Send` handle for driving the shell from another
-/// thread. Every method posts to the selection window; payload
-/// setters go through a shared queue drained on the frame
-/// thread, so no shell state is ever touched off-thread. Posting
-/// to a destroyed window simply fails and is ignored.
+/// thread. Every method goes through one shared queue drained
+/// in call order on the frame thread (the window message only
+/// wakes it), so no setter can overtake another — in
+/// particular `set_toolbar_state` cannot be reordered against
+/// `set_state`, `show`, `set_region_size` or `close`, which
+/// previously posted directly while it queued. No shell state
+/// is touched off-thread; posting to a destroyed window simply
+/// fails and is ignored.
 #[derive(Debug, Clone)]
 pub struct FrameHandle {
     hwnd: isize,
@@ -3857,13 +3916,13 @@ impl FrameHandle {
     /// Show the shell and bring it topmost. With no region
     /// selected yet this starts the drag-select overlay.
     pub fn show(&self) {
-        self.post(WM_APP_SHOW, 0, 0);
+        self.command(Command::Show { settings: false });
     }
 
     /// Set the displayed state (border colour, toolbar morph,
     /// rectangle visibility during encoding).
     pub fn set_state(&self, state: FrameState) {
-        self.post(WM_APP_SET_STATE, state_code(state), 0);
+        self.command(Command::SetState(state));
     }
 
     /// Set the toolbar morph state; equivalent to
@@ -3883,7 +3942,7 @@ impl FrameHandle {
     /// resize is locked; the applied size is reported back as
     /// `RegionChanged`.
     pub fn set_region_size(&self, width: u32, height: u32) {
-        self.post(WM_APP_SET_REGION_SIZE, width as usize, height as isize);
+        self.command(Command::SetRegionSize(width, height));
     }
 
     /// Seed/sync quick settings without emitting intents (the
@@ -3936,7 +3995,7 @@ impl FrameHandle {
 
     /// Destroy the shell windows; the message loop then exits.
     pub fn close(&self) {
-        self.post(WM_APP_CLOSE, 0, 0);
+        self.command(Command::Close);
     }
 }
 

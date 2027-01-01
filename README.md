@@ -49,7 +49,9 @@ are in [docs/BETA.md](docs/BETA.md). Changes are listed in
   cursor toggle, a gear for rare settings, and close. It is
   draggable — including across monitors, clamped fully inside
   the work area of whichever monitor its centre is over
-  (centred on it instead if wider than that work area) — and
+  (on a monitor narrower than the toolbar, its controls
+  shrink to fit so every control stays reachable; the M key
+  also cycles the capture mode) — and
   remembers its single last position (not one per monitor). It
   morphs in place while recording, paused and encoding.
   Settings, help, diagnostics and recovery live in a compact gear sheet; the result is a small

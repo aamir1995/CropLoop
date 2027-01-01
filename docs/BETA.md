@@ -162,11 +162,12 @@ blocked — recover or discard the offer when you are ready.
 | Ctrl+Alt+Shift+P | Pause / resume | While recording only |
 | Ctrl+Alt+Shift+S | Stop | While recording only |
 | R / P / S | Record / pause-resume / stop | Toolbar or rectangle focused |
+| M | Cycle capture mode (Region → Window → Full screen) | Toolbar or rectangle focused, idle |
 | Esc | Close the custom-size entry if it is open; otherwise cancel selection or countdown; when idle, close the shell (quitting, unless a result card is still open — see note below); while recording, paused or encoding it does nothing | Native toolbar / rectangle / selection overlay |
 | Esc | First press leaves a focused input, or cancels an armed Delete/recovery-discard confirmation, without closing; otherwise close the gear sheet or result card only — except while encoding, when it goes to (or stays on) the result card, and when the shell was already closed with the card open, when closing the card quits CropLoop (see note below) | Webview surface focused |
 | Arrow keys | Nudge rectangle 1 px (Shift: 10 px) | Rectangle focused |
 
-While the selection overlay is open, R/P/S do nothing; the
+While the selection overlay is open, R/P/S/M do nothing; the
 overlay takes Esc only, cancelling the selection. The
 pause/stop hotkeys are registered only while a recording is in
 progress and released when it stops, so they do not clash with your
@@ -333,7 +334,8 @@ Honest list for 0.2.0-beta.3:
   [PLAN.md](PLAN.md) §4; treat them as targets, not guarantees, for
   this beta.
 - **No per-control keyboard traversal on the native toolbar yet.**
-  Keyboard support there is the transport keys (R / P / S), Esc and
+  Keyboard support there is the transport keys (R / P / S), M (cycle
+  capture mode), Esc and
   arrow-key nudging, with a focus ring around the whole toolbar and
   tooltips on controls; there is no visual-row focus order reaching
   individual controls such as the preset, frame-rate or gear
@@ -403,11 +405,17 @@ version/build and display setup:
       clamp switches to that monitor's work area and the toolbar
       ends up wholly inside it (it does not straddle the edge,
       and it is not confined to the monitor where the drag
-      started). Exception: a toolbar wider than that work area
-      (small monitor, high scaling) cannot fit, so it is
-      centred on the work area instead, spilling equally on
-      both sides; it should stay centred on that monitor as it
-      morphs narrow/wide, not jump to a neighbour. Its last position is remembered as a single
+      started). On a monitor narrower than the natural
+      toolbar (small monitor, high scaling) the controls
+      shrink to fit that work area instead of spilling off
+      both sides: every control, Mode included, stays visible
+      and clickable on that monitor (labels may ellipsise),
+      it stays on that monitor as it morphs narrow/wide
+      rather than jumping to a neighbour, and the M key
+      cycles the capture mode as a keyboard fallback. (There
+      is no centred-spill state to check any more; centring
+      only ever applied to a toolbar that could not fit, and
+      fitting replaces it.) Its last position is remembered as a single
       position, not one per monitor, and on relaunch it is
       restored clamped into the work area of the monitor
       containing (or nearest) that position,
@@ -454,8 +462,9 @@ version/build and display setup:
       cancelling a save dialogue keeps the take and unlocks
       the toolbar. Relaunching while CropLoop is still
       running only raises the toolbar and rectangle — it does
-      not start (or attempt) a recording, so there is no
-      relaunch Record to refuse. After fully
+      not start a recording and does not resolve the take, so
+      Record is still refused after the relaunch until the
+      take is resolved. After fully
       quitting and restarting, Record is not refused:
       the kept recording appears as a recovery offer in the
       gear sheet instead.
@@ -496,7 +505,7 @@ version/build and display setup:
       shown, and with the result card open; note your CPU model.
 - [ ] **Hotkey conflicts:** Ctrl+Alt+Shift+P/S while your usual apps
       are running; any conflict message; custom hotkeys from the
-      gear sheet; R/P/S and Esc with the toolbar/rectangle focused.
+      gear sheet; R/P/S, M and Esc with the toolbar/rectangle focused.
 - [ ] **Clipboard:** Copy from the result card, then paste into
       Explorer and into a browser (e.g. a web upload/comment box).
 - [ ] **Relaunch while recording:** launch CropLoop again
