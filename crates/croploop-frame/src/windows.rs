@@ -60,10 +60,10 @@ use crate::{
     apply_preset, clamp_region, clamp_toolbar_position, default_toolbar_position, delay_menu_label,
     drag_region, elapsed_tag_rect, finalise_drag_region, format_elapsed, format_size_readout,
     fullscreen_warning, handle_hit_rects, handle_rects, hit_zone, intersect_region,
-    normalise_delay, nudge_region, pick_window_candidate, preset_menu_label, quality_menu_label,
-    resize_region_clamped, size_readout_rect, toolbar_layout, toolbar_row_position,
-    toolbar_top_strip_height, toolbar_window_height, toolbar_window_position, transition,
-    window_pick_region, window_rect, CaptureMode, CountdownTick, CountdownTimer, Edge,
+    normalise_delay, nudge_region, pick_window_candidate, place_toolbar, preset_menu_label,
+    quality_menu_label, resize_region_clamped, size_readout_rect, toolbar_layout,
+    toolbar_row_position, toolbar_top_strip_height, toolbar_window_height, toolbar_window_position,
+    transition, window_pick_region, window_rect, CaptureMode, CountdownTick, CountdownTimer, Edge,
     FrameCallback, FrameConfig, FrameError, FrameEvent, FrameIntent, FrameMetrics, FrameState,
     QualityChoice, ToolbarControl, ToolbarDisplay, ToolbarSettings, ToolbarState, Zone,
     DELAY_OPTIONS, FPS_OPTIONS, MIN_REGION, PRESETS, WM_APP_SHOW,
@@ -506,6 +506,31 @@ fn monitor_areas_of(monitor: HMONITOR) -> (Region, Region) {
     }
     let fallback = Region::new(0, 0, 1920, 1080);
     (fallback, fallback)
+}
+
+/// Work areas of every monitor, for anchor-based toolbar
+/// placement ([`crate::place_toolbar`]).
+fn monitor_work_areas() -> Vec<Region> {
+    unsafe extern "system" fn collect(
+        monitor: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let areas = unsafe { &mut *(data.0 as *mut Vec<Region>) };
+        areas.push(monitor_areas_of(monitor).1);
+        BOOL(1)
+    }
+    let mut areas: Vec<Region> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect),
+            LPARAM(&mut areas as *mut Vec<Region> as isize),
+        );
+    }
+    areas
 }
 
 /// Full monitor rect the region sits on (clamp bounds; the
@@ -959,18 +984,41 @@ fn sync_toolbar(inner: &mut Inner) {
     // the work area, so a toast clamped at the top edge pushes
     // the displayed row down temporarily without moving the
     // intended row it returns to when the toast expires.
-    let intended = toolbar_window_position(
+    // The owning work area is selected from the row anchor
+    // alone, not the window centre: morphing between narrow
+    // (countdown) and wide (idle) widths, or rescaling on a
+    // mixed-DPI monitor, must not move the computed centre
+    // across a monitor boundary and bounce the toolbar
+    // between work areas. Dragging still crosses monitors —
+    // it adopts the clamped row on the destination monitor,
+    // which then anchors placement there.
+    let work_areas = monitor_work_areas();
+    inner.toolbar_pos = place_toolbar(
         inner.toolbar_row,
         inner.toolbar_metrics,
         inner.toast.is_some(),
         inner.welcome,
-    );
-    let centre = POINT {
-        x: intended.0 + width / 2,
-        y: intended.1 + height / 2,
-    };
-    let work = monitor_areas_at(centre).1;
-    inner.toolbar_pos = clamp_toolbar_position(intended, (width, height), work);
+        (width, height),
+        &work_areas,
+    )
+    .unwrap_or_else(|| {
+        // Enumeration returned nothing (should not happen):
+        // fall back to the monitor nearest the row anchor.
+        let anchor = POINT {
+            x: inner.toolbar_row.0,
+            y: inner.toolbar_row.1,
+        };
+        clamp_toolbar_position(
+            toolbar_window_position(
+                inner.toolbar_row,
+                inner.toolbar_metrics,
+                inner.toast.is_some(),
+                inner.welcome,
+            ),
+            (width, height),
+            monitor_areas_at(anchor).1,
+        )
+    });
     unsafe {
         let _ = SetWindowPos(
             inner.hwnd_toolbar,

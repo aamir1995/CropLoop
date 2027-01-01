@@ -70,9 +70,11 @@ the record of the single-window snapshot architecture it builds on.
   1920×1080, plus a Custom entry showing the actual size after a
   manual resize. Choosing a preset posts a new
   `FrameHandle::set_region_size` message; the frame applies it like
-  a toolbar preset (clamped to the full rect of the monitor the
-  region's centre is on — not the work area, and not across to a
-  neighbouring monitor — and ignored while resize is locked)
+  a toolbar preset (in beta.2, clamped to the work area of the
+  monitor the region's centre is on — excluding the taskbar, and
+  not across to a neighbouring monitor — and ignored while resize
+  is locked; beta.3 instead clamps presets to the monitor's full
+  rect, see [UI_BETA3.md](UI_BETA3.md))
   and reports the applied size back as `RegionChanged`,
   which updates the dropdown and warnings. Sizes are validated in
   the controller, and the command reports an error (shown in the

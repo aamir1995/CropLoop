@@ -62,10 +62,12 @@ sizes for the same content are unchanged. See
   dialogue when ask-before-saving is enabled.
 - Settings carry over unchanged from beta.2; no action is needed on
   upgrade. Data-integrity behaviour is preserved: an unsaved
-  spool-only take blocks a new recording until Retry, Done,
-  Record again or Discard resolves it (merely closing the card
-  does not), save dialogues lock the toolbar without
-  deleting the take, and recovery offers keep their busy-state handling.
+  spool-only take blocks a new recording in the same session
+  until Retry, Done, Record again or Discard resolves it
+  (merely closing the card does not; after a full restart it
+  is a recovery offer and does not block recording), save
+  dialogues lock the toolbar without deleting the take, and
+  recovery offers keep their busy-state handling.
 - Encoder explicitly unchanged in this release; file-size work is
   paused for the shell redesign.
 

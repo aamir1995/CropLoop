@@ -116,11 +116,15 @@ control, and a drag handle at the left end. Idle layout:
   the next recording; they lock while recording.
 - The toolbar remembers its last position (a single position,
   not one per monitor) and avoids covering the rectangle's
-  handles where it can; it can be dragged around within the
-  work area of the monitor where the drag started — the drag
-  is clamped to that work area, so the toolbar stops at its
-  edge rather than crossing to another monitor — and stays
-  always on top.
+  handles where it can. It can be dragged across monitors:
+  while dragging, the clamp switches to the work area of
+  whichever monitor the toolbar's centre is over, so it ends
+  up wholly inside that monitor. Outside a drag, placement is
+  anchored on the row's top-left, so morphing between narrow
+  and wide layouts (countdown vs idle) or rescaling on a
+  mixed-DPI monitor re-clamps within the same work area
+  instead of bouncing between monitors. It stays always on
+  top.
 
 ## Recording states
 
@@ -186,7 +190,11 @@ dialogue releases the controls and keeps the offer.
   1 px (Shift: 10 px) when it has focus; numeric size entry
   remains the precise path.
 - Webview surfaces (gear sheet, result card): Esc only closes that
-  surface; it is not the native cancel action. In particular, Esc
+  surface; it is not the native cancel action. A first Esc while
+  an input is focused just leaves the field, and a first Esc
+  while a Delete or recovery-discard confirmation is armed just
+  cancels that confirmation; neither closes the surface, and a
+  second Esc then closes it. In particular, Esc
   in the gear sheet while recording or paused closes the sheet and
   preserves the recording — it does not cancel or discard the
   take.
@@ -210,9 +218,11 @@ dialogue releases the controls and keeps the offer.
 The earlier review fixes are preserved exactly, re-expressed in
 the new shell:
 
-- Record is rejected while an unsaved spool-only take exists,
-  however the intent was queued (toolbar, hotkey, relaunch);
-  explicit Record again / Delete are the discard paths.
+- Record is rejected while an unsaved spool-only take exists
+  in the current process, however the intent was queued
+  (toolbar, hotkey, relaunch while running); explicit Record
+  again / Delete are the discard paths. After a full restart
+  the spool is a recovery offer and does not block recording.
 - The toolbar stays locked while a save dialogue is open,
   including Retry and recovery dialogues; cancelling never deletes
   the take and always releases busy states.

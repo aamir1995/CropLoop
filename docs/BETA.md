@@ -143,13 +143,17 @@ Recordings stop automatically at a safety limit (2 minutes by
 default) and are saved rather than discarded. If CropLoop closes
 unexpectedly mid-recording, the unfinished recording is offered for
 recovery or discard on the next launch — it is never silently
-deleted. While an unsaved take exists (for example after
-cancelling the encoding or the save dialogue, when no GIF was
-written yet), starting a new recording is refused until you
-Retry to save it, or resolve it with Done, Record again or
-Discard (the Delete button's label when there is no GIF yet),
-so a take is never overwritten by accident. Merely closing
-the result card does not resolve it.
+deleted. While an unsaved take exists in the current session
+(for example after cancelling the encoding or the save
+dialogue, when no GIF was written yet), starting a new
+recording is refused until you Retry to save it, or resolve
+it with Done, Record again or Discard (the Delete button's
+label when there is no GIF yet), so a take is never
+overwritten by accident. Merely closing the result card does
+not resolve it. This guard is per-session: after CropLoop
+fully quits and restarts, the kept recording is a recovery
+offer in the gear sheet instead, and a new recording is not
+blocked — recover or discard the offer when you are ready.
 
 ### Hotkeys
 
@@ -159,7 +163,7 @@ the result card does not resolve it.
 | Ctrl+Alt+Shift+S | Stop | While recording only |
 | R / P / S | Record / pause-resume / stop | Toolbar or rectangle focused |
 | Esc | Close the custom-size entry if it is open; otherwise cancel selection or countdown; when idle, close the shell (quitting, unless a result card is still open — see note below); while recording, paused or encoding it does nothing | Native toolbar / rectangle / selection overlay |
-| Esc | Close the gear sheet or result card only — except while encoding, when it goes to (or stays on) the result card, and when the shell was already closed with the card open, when closing the card quits CropLoop (see note below) | Webview surface focused |
+| Esc | First press leaves a focused input, or cancels an armed Delete/recovery-discard confirmation, without closing; otherwise close the gear sheet or result card only — except while encoding, when it goes to (or stays on) the result card, and when the shell was already closed with the card open, when closing the card quits CropLoop (see note below) | Webview surface focused |
 | Arrow keys | Nudge rectangle 1 px (Shift: 10 px) | Rectangle focused |
 
 The pause/stop hotkeys are registered only while a recording is in
@@ -193,11 +197,15 @@ saved GIF stays, and an unsaved take's temporary file is left
 for the recovery offer on next launch rather than deleted.
 
 In a webview surface (the gear sheet or result card) Esc only
-closes that surface and never discards a take — with two
-exceptions: while encoding it goes to (or stays on) the result
-card, where progress and Cancel live, instead of closing; and
-in the shell-already-closed case above, closing the card is
-what quits. In particular, Esc in the gear sheet while
+closes that surface and never discards a take — with these
+exceptions: a first Esc while an input is focused (save
+folder, hotkeys) just leaves the field, and a first Esc while
+a Delete or recovery-discard confirmation is armed just
+cancels that confirmation; neither closes the surface, and a
+second Esc then closes it. While encoding Esc goes to (or
+stays on) the result card, where progress and Cancel live,
+instead of closing; and in the shell-already-closed case
+above, closing the card is what quits. In particular, Esc in the gear sheet while
 recording or paused closes the sheet and preserves the
 recording — it does not cancel or discard the take.
 If another app already owns one of them,
@@ -275,9 +283,10 @@ CropLoop is local-only:
   the take (Done and Record again keep the saved GIF; Delete
   removes it too). Merely closing the result card keeps the
   saved GIF and the take, and an unsaved take is never
-  silently deleted — it blocks a new recording until you
-  Retry, or explicitly resolve it with Done, Record again or
-  Discard.
+  silently deleted — in the same session it blocks a new
+  recording until you Retry, or explicitly resolve it with
+  Done, Record again or Discard; after a full restart it is
+  a recovery offer instead and does not block recording.
 
 Because recordings can contain anything on your screen, take the
 same care sharing GIFs (and bug reports) as you would with
@@ -432,11 +441,15 @@ version/build and display setup:
       diagnostics work and close back to the toolbar. With the gear
       sheet open during a recording, Esc closes the sheet only and
       the recording continues (it is not cancelled or discarded).
-- [ ] **Unsaved-take guard:** with an unsaved take present, Record
-      (toolbar, hotkey and relaunch) is refused until Retry, Done,
-      Record again or Discard resolves it (merely closing the
-      card does not); cancelling a save dialogue keeps the take
-      and unlocks the toolbar.
+- [ ] **Unsaved-take guard:** with an unsaved take present in
+      the current session, Record (toolbar, hotkey, and
+      relaunching while CropLoop is still running) is refused
+      until Retry, Done, Record again or Discard resolves it
+      (merely closing the card does not); cancelling a save
+      dialogue keeps the take and unlocks the toolbar. After
+      fully quitting and restarting, Record is not refused:
+      the kept recording appears as a recovery offer in the
+      gear sheet instead.
 - [ ] **File size unchanged:** a 1920×1080 recording of similar
       content is about the same size as beta.2 at the same quality
       and frame rate (encoder unchanged); text stays crisp at
@@ -448,7 +461,12 @@ version/build and display setup:
       clamped there and cannot be dragged or resized across
       onto the other monitor (unlike the toolbar, which can be
       dragged across and then clamps to the destination
-      monitor's work area). No tearing; region stays where
+      monitor's work area). With the toolbar near a monitor
+      boundary, start a delayed recording and cancel the
+      countdown with Esc: the toolbar may re-clamp inside its
+      monitor as it morphs narrow/wide, but it should not jump
+      to the neighbouring monitor or bounce between them. No
+      tearing; region stays where
       you put it; and at the primary monitor's DPI scaling the
       rectangle handles, size readout and toolbar stay usable
       and correctly sized. (Recording itself is primary-monitor

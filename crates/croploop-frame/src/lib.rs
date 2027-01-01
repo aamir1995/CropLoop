@@ -1041,6 +1041,57 @@ pub fn toolbar_window_position(
     )
 }
 
+/// Work area that owns a toolbar row, chosen from the row's
+/// top-left anchor alone — never from the window's centre or
+/// size. The toolbar morphs between widths (idle, countdown,
+/// recording) and rescales on mixed-DPI monitors; selecting by
+/// centre lets a width change move the computed centre across a
+/// monitor boundary, clamp into the neighbouring work area,
+/// and bounce back on the next morph/DPI change. The anchor
+/// only moves when the user drags the toolbar (or at launch),
+/// so placement for a given row is idempotent. An anchor
+/// outside every work area (stale persisted position, removed
+/// monitor) falls back to the nearest work area.
+pub fn select_toolbar_work_area(row_position: (i32, i32), work_areas: &[Region]) -> Option<Region> {
+    let distance_squared = |work: &Region| -> i64 {
+        let nearest_x = row_position.0.clamp(work.x, work.x + work.width as i32 - 1);
+        let nearest_y = row_position
+            .1
+            .clamp(work.y, work.y + work.height as i32 - 1);
+        let dx = i64::from(row_position.0 - nearest_x);
+        let dy = i64::from(row_position.1 - nearest_y);
+        dx * dx + dy * dy
+    };
+    // Containing work area wins (distance 0); ties keep the
+    // first, so repeated selection is stable.
+    work_areas
+        .iter()
+        .copied()
+        .min_by_key(|work| distance_squared(work))
+}
+
+/// Placed toolbar window position for an intended row: window
+/// top-left derived from the row, clamped into the work area
+/// the row anchor selects. Size changes (state morphs, DPI
+/// rescale) re-clamp within that same work area instead of
+/// re-selecting a monitor, so they cannot bounce the toolbar
+/// between mixed-DPI monitors.
+pub fn place_toolbar(
+    row_position: (i32, i32),
+    m: FrameMetrics,
+    toast: bool,
+    welcome: bool,
+    size: (i32, i32),
+    work_areas: &[Region],
+) -> Option<(i32, i32)> {
+    let work = select_toolbar_work_area(row_position, work_areas)?;
+    Some(clamp_toolbar_position(
+        toolbar_window_position(row_position, m, toast, welcome),
+        size,
+        work,
+    ))
+}
+
 /// Toolbar controls, left to right per state. Display-only
 /// controls (`Elapsed`, `SizeEstimate`, `Progress`, `Countdown`)
 /// are not clickable.
@@ -2048,6 +2099,53 @@ mod tests {
             ),
             row
         );
+    }
+
+    #[test]
+    fn toolbar_placement_anchor_prevents_mixed_dpi_bounce() {
+        // Two side-by-side monitors; the row anchor sits on the
+        // left one near the boundary. A narrow countdown
+        // toolbar's centre is on the left, a wide idle
+        // toolbar's centre crosses to the right — selecting the
+        // monitor by centre (the old behaviour) would clamp
+        // into the right work area, and the DPI rescale that
+        // follows could bounce it back.
+        let left = Region::new(0, 0, 1920, 1040);
+        let right = Region::new(1920, 0, 1920, 1040);
+        let work_areas = [left, right];
+        let row = (1700, 900);
+        let m = FrameMetrics::default();
+        assert_eq!(select_toolbar_work_area(row, &work_areas), Some(left));
+        // Narrow (countdown) and wide (idle) widths both place
+        // inside the left work area, and repeating placement
+        // for the same row/size is a fixed point.
+        let narrow = place_toolbar(row, m, false, false, (300, 48), &work_areas);
+        assert_eq!(narrow, Some((1620, 900)));
+        let wide = place_toolbar(row, m, false, false, (700, 48), &work_areas);
+        assert_eq!(wide, Some((1220, 900)));
+        assert_eq!(
+            place_toolbar(row, m, false, false, (700, 48), &work_areas),
+            wide
+        );
+        // A DPI rescale (metrics and size grow) still selects
+        // the anchor's work area.
+        let m192 = FrameMetrics::for_dpi(192);
+        assert_eq!(
+            place_toolbar(row, m192, false, false, (1400, 96), &work_areas),
+            Some((520, 900))
+        );
+        // An anchor dragged onto the right monitor selects it,
+        // and a stale anchor outside every work area falls back
+        // to the nearest one.
+        assert_eq!(
+            select_toolbar_work_area((2000, 900), &work_areas),
+            Some(right)
+        );
+        assert_eq!(
+            select_toolbar_work_area((-500, 900), &work_areas),
+            Some(left)
+        );
+        assert_eq!(select_toolbar_work_area(row, &[]), None);
     }
 
     #[test]
