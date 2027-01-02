@@ -610,11 +610,16 @@ function applyState(next: UiState): void {
  * re-export that writes a new copy and keeps the original:
  *
  * - "gentle": same dimensions, same quality look, motion a
- *   little less smooth — roughly 0.7x the current file.
- * - "half": half the width and height — roughly 0.35x. Only offered while the result would stay
- *   readable, and never when the picture is already at half
- *   the recorded size, so a GIF is never halved twice or pushed
- *   below readable quality.
+ *   little less smooth — roughly 0.7x the current file, or
+ *   roughly 0.87x from a Small original, which is already
+ *   gently compressed (measured 0.85–0.91x, docs/ENCODER.md).
+ * - "half": half the width and height — roughly 0.35x, or
+ *   roughly 0.5x from a Small original (measured 0.39–0.71x;
+ *   roughly 0.58x, measured 0.46–0.80x, from a gentle copy,
+ *   which is also labelled Small). Only offered while the
+ *   result would stay readable, and never when the picture
+ *   is already at half the recorded size, so a GIF is never
+ *   halved twice or pushed below readable quality.
  *
  * A GIF that is itself a gentle copy (backend-recorded
  * `smallerMode`) is never offered gentle again: same
@@ -667,16 +672,23 @@ function smallerChoices(result: ResultInfo): SmallerChoice[] {
   // again would break the readable floor. No choices.
   if (alreadyHalfDimensions(result)) return [];
   const choices: SmallerChoice[] = [];
+  // A Small original is already gently compressed, so both
+  // copies save proportionally less against it than against
+  // Balanced/Sharp; the generic factors would promise sizes
+  // the benchmarks do not reach (docs/ENCODER.md).
+  const fromSmall = result.quality === "Small";
   if (result.smallerMode !== "gentle") {
+    const factor = fromSmall ? 0.87 : 0.7;
+    const range: [number, number] = fromSmall ? [0.8, 0.95] : [0.55, 0.85];
     choices.push({
       mode: "gentle",
-      factor: 0.7,
-      range: [0.55, 0.85],
+      factor,
+      range,
       title: "A bit smaller, same quality look",
       description:
         `Same size ${result.width}×${result.height}, motion a little less smooth. ` +
-        `Roughly ${formatBytes(result.sizeBytes * 0.55)}–` +
-        `${formatBytes(result.sizeBytes * 0.85)}.`,
+        `Roughly ${formatBytes(result.sizeBytes * range[0])}–` +
+        `${formatBytes(result.sizeBytes * range[1])}.`,
       width: result.width,
       height: result.height,
     });
@@ -690,15 +702,25 @@ function smallerChoices(result: ResultInfo): SmallerChoice[] {
     halfWidth * halfHeight >= 320 * 180 &&
     Math.min(halfWidth, halfHeight) >= 160;
   if (!alreadyHalfDimensions(result) && halfStaysReadable) {
+    // A gentle copy is labelled Small too, and halving it
+    // saves less again because it is already thinned.
+    const factor =
+      result.smallerMode === "gentle" ? 0.58 : fromSmall ? 0.5 : 0.35;
+    const range: [number, number] =
+      result.smallerMode === "gentle"
+        ? [0.45, 0.85]
+        : fromSmall
+          ? [0.35, 0.75]
+          : [0.25, 0.5];
     choices.push({
       mode: "half",
-      factor: 0.35,
-      range: [0.25, 0.5],
+      factor,
+      range,
       title: "Half the dimensions, much smaller",
       description:
         `${halfWidth}×${halfHeight}. Text will look ` +
-        `softer. Roughly ${formatBytes(result.sizeBytes * 0.25)}–` +
-        `${formatBytes(result.sizeBytes * 0.5)}.`,
+        `softer. Roughly ${formatBytes(result.sizeBytes * range[0])}–` +
+        `${formatBytes(result.sizeBytes * range[1])}.`,
       width: halfWidth,
       height: halfHeight,
     });

@@ -244,8 +244,8 @@ and ratio per clip; spool sizes: terminal 79.5 KiB, docs
 
 The spread is the honest part: the lossless spool compresses
 flat UI far better than GIF (ratio above 1 on docs/ui1080 at
-Balanced/Sharp), while preset thinning, palette cuts and
-preset thinning and palette cuts put busy content far below its spool.
+Balanced/Sharp), while preset thinning and palette cuts put
+busy content far below its spool.
 Capture frame rate moves the ratio too (recording above the
 preset cap grows the spool, not the GIF). The prediction is
 therefore a labelled-approximate guide, typically within
@@ -312,7 +312,10 @@ Balanced at equal-or-better PSNR except ui1080 (−1.1 dB);
 Gentle is 0.53–0.73× Balanced and also saves ~9–15% against
 a Small original; Half is 0.29–0.45× Balanced. The card's
 estimates (~0.7× gentle, ~0.35× half, shown as ranges) sit
-inside those measured spans.
+inside those measured spans; from a Small original it uses
+~0.87× gentle (0.80–0.95× range) and ~0.5× half
+(0.35–0.75×), and from a gentle copy ~0.58× half
+(0.45–0.85×), covering the Small-relative spans above.
 
 ## Presets
 

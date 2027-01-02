@@ -6,12 +6,14 @@ the small floating toolbar, get a small, sharp GIF. No account, no
 watermark, no upload, and no video formats — GIF only, done well.
 
 This guide covers the Windows beta, **0.2.0-beta.6**, which is
-**Windows only**. Beta.3 is a shell redesign: a resizable dotted
-selection rectangle and one compact floating toolbar, with no main
-window during capture, plus Region / Window / Full screen modes
-and a delayed start (see [UI_BETA3.md](UI_BETA3.md)). The encoder
-is unchanged from beta.2, so file sizes for the same content are
-unchanged. macOS and Linux builds are planned for later stages
+**Windows only**. It keeps the resizable dotted selection
+rectangle and one compact floating toolbar, with no main window
+during capture, plus Region / Window / Full screen modes and a
+delayed start (see [UI_BETA6.md](UI_BETA6.md)). Beta.6 makes
+encoding toolbar-only and reworks Small / Make smaller around a
+readable-quality floor: Small is now full resolution but less
+smooth, so Small files are larger than the half-resolution
+Small of earlier betas. macOS and Linux builds are planned for later stages
 (see the staged delivery in [PLAN.md](PLAN.md)); agent mode
 (a CLI/MCP front-end for AI agents, sharing the same recording core)
 is planned for a later stage. Neither is in this build.
@@ -431,8 +433,8 @@ version/build and display setup:
       containing (or nearest) that position,
       tooltips on every control, preset dropdown
       applies exact sizes (readout shows the applied size) with
-      large-file warnings in the menu, quality menu shows the Small
-      downscale warning, quick settings persist across a restart
+      large-file warnings in the menu, quality menu describes Small
+      as full size but less smooth, quick settings persist across a restart
       and lock while recording, dark/light follows Windows.
 - [ ] **Capture modes:** Region as placed; Window hover highlight
       and click snap (rectangle still adjustable, and stays put if
@@ -478,10 +480,14 @@ version/build and display setup:
       quitting and restarting, Record is not refused:
       the kept recording appears as a recovery offer in the
       gear sheet instead.
-- [ ] **File size unchanged:** a 1920×1080 recording of similar
-      content is about the same size as beta.2 at the same quality
-      and frame rate (encoder unchanged); text stays crisp at
-      Balanced.
+- [ ] **File size / Small quality:** a 1920×1080 recording at
+      Balanced keeps text crisp at about the expected size; Small
+      records at full 1920×1080 (not half resolution) with readable
+      colours and text, giving up smoothness instead, so its file
+      is larger than half-resolution Small in earlier betas — that
+      is intended, not a regression. Make smaller from the result
+      card writes a labelled copy (same dimensions, or half
+      dimensions) and keeps the original.
 - [ ] **Multi-monitor / DPI:** with monitors at different
       scaling, drag and resize the rectangle towards a
       neighbouring monitor and confirm it stops at the edge of
