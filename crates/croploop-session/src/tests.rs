@@ -815,6 +815,49 @@ fn overlay_chunks_do_not_shift_timing_or_thinning() {
 }
 
 #[test]
+fn missing_end_recovery_keeps_trailing_click_timestamp() {
+    // Recovered spool with no End chunk: a pixel frame at 0 cs
+    // and a click overlay at 150 cs must recover to 152 cs, not
+    // truncate to the last pixel frame (2 cs) when overlay-only
+    // entries are removed before delay quantization.
+    let dir = TempDir::new("missing-end-click");
+    let spool = dir.path().join("recovered.spool");
+    let region = Region::new(0, 0, 64, 36);
+    {
+        let file = create_spool_file(&spool).unwrap();
+        let mut writer = SpoolWriter::new(file, region).unwrap();
+        let bgra = vec![0x40u8; (64 * 36 * 4) as usize];
+        writer
+            .write_frame(0, &bgra, OverlayMetadata::default())
+            .unwrap();
+        writer
+            .write_overlay(
+                150,
+                OverlayMetadata {
+                    cursor: Some((32, 18)),
+                    click: true,
+                },
+            )
+            .unwrap();
+        // No finish(): the End chunk is missing, as after a crash.
+    }
+    let contents = read_spool_file(&spool).unwrap();
+    assert_eq!(contents.stop_pts_cs, None);
+    assert!(contents.frames.iter().any(|f| f.overlay_only));
+    let result = encode_spool_file(
+        &spool,
+        &dir.path().join("recovered.gif"),
+        Quality::Small,
+        false,
+        &mut |_, _| true,
+    )
+    .unwrap();
+    assert_eq!(result.frames, 1);
+    let secs = result.duration.as_secs_f64();
+    assert!((secs - 1.52).abs() < 0.001, "duration {secs}");
+}
+
+#[test]
 fn overlay_write_failure_stops_capture_and_saves_take() {
     let dir = TempDir::new("overlay-write-fail");
     let (mut s, log) = session(&dir, synthetic(100, None), |_| {});

@@ -373,6 +373,13 @@ pub fn encode_spool_file(
     // counts. Clicks are collected from every chunk first; the
     // ring is composited into the pixel frame covering its time.
     let clicks = click_highlight::collect_clicks(&contents.frames);
+    // Preserve the last recorded timestamp before filtering: a
+    // recovered spool without an End chunk falls back to it for
+    // the stop clock, and a trailing click overlay may be the
+    // latest chunk (a static take whose last event was a click).
+    // Dropping it first would truncate the recovered duration
+    // to the last pixel frame and lose the click's ring.
+    let last_recorded_cs = contents.frames.iter().map(|f| f.pts_cs).max();
     contents.frames.retain(|f| !f.overlay_only);
     if contents.frames.is_empty() {
         return Err(SessionError::Spool("spool contains no frames".to_string()));
@@ -386,7 +393,11 @@ pub fn encode_spool_file(
         .collect();
     let stop_secs = match contents.stop_pts_cs {
         Some(stop_cs) => stop_cs as f64 / 100.0,
-        None => pts_secs[pts_secs.len() - 1] + f64::from(MIN_DELAY_CS) / 100.0,
+        None => {
+            let last_cs = last_recorded_cs
+                .unwrap_or_else(|| contents.frames[contents.frames.len() - 1].pts_cs);
+            last_cs as f64 / 100.0 + f64::from(MIN_DELAY_CS) / 100.0
+        }
     };
     let delays = quantize_delays(&pts_secs, stop_secs);
     let total_delay_cs: u64 = delays.iter().map(|&d| u64::from(d)).sum();
