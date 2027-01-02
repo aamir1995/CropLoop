@@ -236,11 +236,18 @@ and ratio per clip; spool sizes: terminal 79.5 KiB, docs
 1,043.5, smooth 13,009.8, ui1080 2,425.2, motion1080
 377,517.7, mixed1080 82,847.2):
 
-| Preset | Ratio | Measured per-clip range |
+That beta.5 calibration table is historical — beta.6
+recalibrated Small for its full-resolution preset and the
+toolbar now shows a range, so the current values are:
+
+| Preset | Ratio | Displayed range |
 |---|---:|---:|
-| Small | 0.10 | 0.014–0.53 |
-| Balanced | 0.35 | 0.089–2.0 |
-| Sharp | 0.62 | 0.30–2.6 |
+| Small | 0.27 | 0.07–1.20 |
+| Balanced | 0.35 | 0.08–2.10 |
+| Sharp | 0.62 | 0.29–2.70 |
+
+(Historical beta.5 point ratios: Small 0.10, Balanced 0.35,
+Sharp 0.62.)
 
 The spread is the honest part: the lossless spool compresses
 flat UI far better than GIF (ratio above 1 on docs/ui1080 at
@@ -307,7 +314,7 @@ box-downscaled with the encoder's own filter):
 | motion1080 | 30,984.1 / 27.8 | 41,625.8 / 25.8 | 26,263.4 / 27.8 | 12,134.1 / 27.5 |
 | mixed1080 | 5,837.8 / 34.3 | 7,359.3 / 32.3 | 4,950.7 / 34.3 | 2,384.7 / 34.3 |
 
-Small is 0.71–0.96×
+Small is 0.59–0.96×
 Balanced at equal-or-better PSNR except ui1080 (−1.1 dB);
 Gentle is 0.53–0.73× Balanced and also saves ~9–15% against
 a Small original; Half is 0.29–0.45× Balanced. The card's

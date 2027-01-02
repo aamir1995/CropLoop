@@ -487,7 +487,10 @@ version/build and display setup:
       is larger than half-resolution Small in earlier betas — that
       is intended, not a regression. Make smaller from the result
       card writes a labelled copy (same dimensions, or half
-      dimensions) and keeps the original.
+      dimensions) and keeps the original. If a copy does not
+      come out strictly smaller, CropLoop removes it, keeps the
+      original and says no copy was made — that is intended,
+      not a failure.
 - [ ] **Multi-monitor / DPI:** with monitors at different
       scaling, drag and resize the rectangle towards a
       neighbouring monitor and confirm it stops at the edge of
