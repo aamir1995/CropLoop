@@ -584,6 +584,23 @@ pub fn format_size_estimate(bytes: u64) -> String {
     }
 }
 
+/// Approximate finished-size range for the recording toolbar,
+/// e.g. `~1.2–2.4 MB`. A range is the honest label: the
+/// spool-to-GIF ratio varies several-fold with content, so a
+/// single figure promised precision the estimate does not have.
+pub fn format_size_estimate_range(low: u64, high: u64) -> String {
+    let (low, high) = (low.min(high), low.max(high));
+    const KB: f64 = 1_000.0;
+    const MB: f64 = 1_000_000.0;
+    if high as f64 >= MB {
+        format!("~{:.1}–{:.1} MB", low as f64 / MB, high as f64 / MB)
+    } else if high as f64 >= KB {
+        format!("~{:.0}–{:.0} KB", low as f64 / KB, high as f64 / KB)
+    } else {
+        format!("~{low}–{high} B")
+    }
+}
+
 /// Live size readout on the rectangle, e.g. `1280 × 720`.
 pub fn format_size_readout(region: Region) -> String {
     format!("{} × {}", region.width, region.height)
@@ -616,8 +633,9 @@ pub fn preset_menu_label(preset: (u32, u32)) -> String {
 /// Quality warning for the current region, shown in the menu.
 pub fn quality_warning(quality: QualityChoice, region: Region) -> Option<&'static str> {
     match quality {
-        // Small encodes at half size: softer detail.
-        QualityChoice::Small => Some("half size, softer detail"),
+        // Small keeps full size with gentler compression
+        // (beta.6); the cost is smoothness, not resolution.
+        QualityChoice::Small => Some("full size, less smooth"),
         QualityChoice::Balanced => None,
         QualityChoice::Sharp => {
             if area_at_least(region, 1280, 720) {
@@ -1440,7 +1458,7 @@ impl ToolbarControl {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ToolbarDisplay {
     pub elapsed_secs: u64,
-    pub size_estimate: Option<u64>,
+    pub size_estimate: Option<(u64, u64)>,
     pub countdown_secs: Option<u32>,
     /// 0.0–1.0, or `None` for indeterminate encoding progress.
     pub encoding_progress: Option<f32>,
@@ -1603,10 +1621,10 @@ pub fn toolbar_layout_fitted(
             );
             push(
                 C::SizeEstimate,
-                88.0,
+                132.0,
                 display
                     .size_estimate
-                    .map(format_size_estimate)
+                    .map(|(low, high)| format_size_estimate_range(low, high))
                     .unwrap_or_else(|| "~—".to_string()),
                 None,
                 false,
@@ -1791,7 +1809,7 @@ mod stub {
         pub fn set_region_size(&self, _width: u32, _height: u32) {}
         pub fn set_toolbar_settings(&self, _settings: ToolbarSettings) {}
         pub fn set_elapsed(&self, _elapsed_secs: u64) {}
-        pub fn set_size_estimate(&self, _bytes: Option<u64>) {}
+        pub fn set_size_estimate(&self, _bytes: Option<(u64, u64)>) {}
         pub fn set_encoding_progress(&self, _progress: Option<f32>) {}
         pub fn show_toast(&self, _message: &str) {}
         pub fn set_welcome_prompt(&self, _show: bool) {}
@@ -2173,7 +2191,7 @@ mod tests {
         let region = Region::new(0, 0, 1280, 720);
         let display = ToolbarDisplay {
             elapsed_secs: 7,
-            size_estimate: Some(1_800_000),
+            size_estimate: Some((1_200_000, 2_400_000)),
             countdown_secs: Some(3),
             encoding_progress: Some(0.42),
         };
@@ -2241,7 +2259,10 @@ mod tests {
         }
         let recording = toolbar_layout(ToolbarState::Recording, &settings, region, &display, m);
         assert_eq!(recording.item(C::Elapsed).unwrap().label, "00:07");
-        assert_eq!(recording.item(C::SizeEstimate).unwrap().label, "~1.8 MB");
+        assert_eq!(
+            recording.item(C::SizeEstimate).unwrap().label,
+            "~1.2–2.4 MB"
+        );
         assert!(!recording.item(C::Elapsed).unwrap().enabled);
         let encoding = toolbar_layout(ToolbarState::Encoding, &settings, region, &display, m);
         assert_eq!(encoding.item(C::Progress).unwrap().label, "Encoding… 42%");
@@ -2282,7 +2303,7 @@ mod tests {
         let small = Region::new(0, 0, 640, 360);
         assert_eq!(
             quality_menu_label(QualityChoice::Small, big),
-            "Small — half size, softer detail"
+            "Small — full size, less smooth"
         );
         assert_eq!(quality_menu_label(QualityChoice::Balanced, big), "Balanced");
         assert_eq!(
@@ -2319,6 +2340,11 @@ mod tests {
         assert_eq!(format_size_estimate(500), "~500 B");
         assert_eq!(format_size_estimate(12_400), "~12 KB");
         assert_eq!(format_size_estimate(1_800_000), "~1.8 MB");
+        assert_eq!(
+            format_size_estimate_range(1_200_000, 2_400_000),
+            "~1.2–2.4 MB"
+        );
+        assert_eq!(format_size_estimate_range(24_000, 12_000), "~12–24 KB");
         assert_eq!(
             format_size_readout(Region::new(0, 0, 1280, 720)),
             "1280 × 720"
@@ -2899,7 +2925,7 @@ mod tests {
         let handle = FrameHandle;
         handle.set_toolbar_state(ToolbarState::Encoding);
         handle.set_elapsed(7);
-        handle.set_size_estimate(Some(1_000));
+        handle.set_size_estimate(Some((500, 1_000)));
         handle.set_encoding_progress(Some(0.5));
         handle.show_toast("hello");
         handle.set_welcome_prompt(true);

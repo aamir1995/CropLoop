@@ -107,45 +107,52 @@ pub struct EncoderSettings {
 }
 
 impl Quality {
-    /// Preset settings. Trade-offs are honest and monotonic: Small
-    /// gives up resolution and frame rate; Sharp keeps full
-    /// resolution/rate and near-lossless colour, paying in bytes
-    /// on motion content. Balanced is the default for sharing:
-    /// full resolution (text stays crisp), UI-like content encoded
-    /// as before, and video-like content switched to the busy
-    /// knobs (63-entry palette, perceptual threshold 14, 12 fps
-    /// cap) which roughly halve motion files.
+    /// Preset settings. Trade-offs are honest and monotonic in
+    /// file size: every preset keeps full resolution (text stays
+    /// crisp); Small gives up frame rate and tolerates a little
+    /// more colour drift, Sharp keeps full rate and near-lossless
+    /// colour, paying in bytes on motion content. Balanced is the
+    /// default for sharing: UI-like content encoded as before,
+    /// and video-like content switched to the busy knobs
+    /// (63-entry palette, perceptual threshold 14, 12 fps cap)
+    /// which roughly halve motion files. Halving the dimensions
+    /// is no longer a preset; it is the explicit
+    /// [`MakeSmallerMode::HalfDimensions`] copy a user asks for
+    /// after recording, labelled as such.
     ///
-    /// Beta.5 rebalance: beta.3 thresholds (Sharp 5, Balanced
-    /// 8/18, Small 16/20) ghosted on hardware; beta.4 (0, 4/10,
-    /// 8/12) fixed quality but grew busy Balanced files 13–15%
-    /// and Small was still unusable, which pointed at its palette
-    /// rather than its threshold. The values below sit between:
-    /// measured sizes are at or near beta.3 on most clips with
-    /// beta.4 PSNR, and Small's base palette doubles to 127
-    /// usable colours (busy content keeps 63, where the larger
-    /// palette measured +30% size). See docs/ENCODER.md for the
-    /// beta.3/beta.4/beta.5 table.
+    /// Beta.6 Small: the half-resolution Small of earlier betas
+    /// read as unusable on hardware (soft text, washed colour),
+    /// so Small is now full-resolution gentle compression with a
+    /// quality floor — thresholds at most 6 base / 10 busy
+    /// (below the ghosting values of beta.3), palette 256 base /
+    /// 128 busy (never the washed-out 63) — and the size saving
+    /// comes from the frame-rate caps (8 fps, 6 busy). Measured
+    /// against Balanced on the benchmark: docs 1,132 vs
+    /// 1,410 KiB at the same 42.2 dB PSNR, ui1080 2,885 vs
+    /// 4,863 KiB at 40.8 vs 41.9 dB, mixed1080 5,838 vs
+    /// 7,359 KiB at 34.3 vs 32.3 dB (the 127-colour busy palette
+    /// beats Balanced's 63 on quality; the 6 fps busy cap is
+    /// what keeps the file smaller despite it — at 8 fps busy
+    /// Small measured *larger* than Balanced on mixed1080). A
+    /// 128-colour base palette was measured and rejected for the
+    /// preset: it saved a further ~9–11% on UI clips but cost
+    /// ~2 dB; it is used by [`MakeSmallerMode::Gentle`] instead,
+    /// where the user has explicitly asked for a smaller copy.
     pub fn settings(&self) -> EncoderSettings {
         match self {
             Quality::Small => EncoderSettings {
-                // 1920x1080 -> 960x540.
-                scale: 0.5,
-                // 127 usable colours for UI-like content: at 63
-                // Small read as unusable on hardware even after
-                // the beta.4 threshold cut, and doubling the base
-                // palette measured +0.3–0.9 dB on UI/docs clips
-                // for +10–13% size. Busy content keeps 63, where
-                // 127 measured +29–33% size.
-                max_colors: 128,
+                // Full resolution: gentle compression, not a
+                // smaller picture. See the preset doc above.
+                scale: 1.0,
+                max_colors: 256,
                 quant_step: 4,
-                change_threshold: 12,
+                change_threshold: 6,
                 perceptual_threshold: true,
                 adaptive_palette: true,
-                busy_max_colors: 64,
-                busy_change_threshold: 16,
-                busy_max_fps: 8,
-                max_fps: 10,
+                busy_max_colors: 128,
+                busy_change_threshold: 10,
+                busy_max_fps: 6,
+                max_fps: 8,
             },
             Quality::Balanced => EncoderSettings {
                 scale: 1.0,
@@ -190,19 +197,23 @@ impl Quality {
 
     /// Predicted final GIF size as a fraction of spool bytes,
     /// calibrated on the encoder benchmark (geometric mean of
-    /// GIF/spool across the six benchmark clips at the beta.5
-    /// settings; see docs/ENCODER.md). This is a rough estimate
-    /// for the while-recording size label, not a promise: the
-    /// measured per-clip ratio spans roughly 0.01–0.53 (Small),
-    /// 0.09–2.0 (Balanced) and 0.30–2.6 (Sharp), because the
-    /// lossless spool compresses flat UI far better than GIF
-    /// does, while lossy preset thinning/palette cuts busy
+    /// GIF/spool across the six benchmark clips; Balanced/Sharp
+    /// unchanged since beta.5, Small recalibrated for the
+    /// full-resolution beta.6 preset, whose ratio rises because
+    /// the picture is no longer halved). This is a rough
+    /// estimate for the while-recording size label, not a
+    /// promise: the measured per-clip ratio spans orders of
+    /// magnitude, because the lossless spool compresses flat UI
+    /// far better than GIF does (the GIF can exceed the spool
+    /// there), while lossy preset thinning/palette cuts busy
     /// content far below its spool. Capture frame rate moves it
     /// too: recording faster than the preset cap grows the spool
-    /// without growing the GIF. Label it approximate in the UI.
+    /// without growing the GIF. Label it approximate in the UI,
+    /// and prefer [`Quality::predicted_gif_bytes_range`] where
+    /// the label has room for a range.
     pub fn predicted_gif_ratio(&self) -> f64 {
         match self {
-            Quality::Small => 0.10,
+            Quality::Small => 0.27,
             Quality::Balanced => 0.35,
             Quality::Sharp => 0.62,
         }
@@ -210,10 +221,144 @@ impl Quality {
 
     /// Predicted final GIF bytes from spool bytes so far, using
     /// [`Quality::predicted_gif_ratio`] (always below 1, so the
-    /// prediction never exceeds the spool size and cannot
-    /// overflow).
+    /// point prediction never exceeds the spool size).
     pub fn predicted_gif_bytes(&self, spool_bytes: u64) -> u64 {
         (spool_bytes as f64 * self.predicted_gif_ratio()).round() as u64
+    }
+
+    /// Calibrated `(low, high)` predicted-ratio range bracketing
+    /// [`Quality::predicted_gif_ratio`]. Content moves the
+    /// spool-to-GIF ratio several-fold either way (flat UI
+    /// finishes *above* its spool size; busy content far below
+    /// it), so a point estimate alone misleads; the range is
+    /// the full GIF/spool span measured across the six
+    /// benchmark clips, rounded outward (Small 0.070–1.189,
+    /// Balanced 0.089–2.005, Sharp 0.295–2.624). It is a rough
+    /// bracket for the while-recording label (`~low–high`), not
+    /// a bound: extreme content can finish outside it. The
+    /// high end can exceed 1 (a finished GIF larger than the
+    /// spool so far) on flat-UI content.
+    pub fn predicted_gif_ratio_range(&self) -> (f64, f64) {
+        match self {
+            Quality::Small => (0.07, 1.20),
+            Quality::Balanced => (0.08, 2.10),
+            Quality::Sharp => (0.29, 2.70),
+        }
+    }
+
+    /// `(low, high)` predicted final GIF bytes from spool bytes
+    /// so far, using [`Quality::predicted_gif_ratio_range`].
+    /// Zero spool predicts `(0, 0)`; the point estimate from
+    /// [`Quality::predicted_gif_bytes`] always lies inside.
+    pub fn predicted_gif_bytes_range(&self, spool_bytes: u64) -> (u64, u64) {
+        let (low, high) = self.predicted_gif_ratio_range();
+        (
+            (spool_bytes as f64 * low).round() as u64,
+            (spool_bytes as f64 * high).round() as u64,
+        )
+    }
+}
+
+/// An explicit "make a smaller copy" re-export, chosen by the
+/// user on the result card after recording. Unlike the
+/// [`Quality`] presets (chosen before recording), these are
+/// applied to a finished take and always write a *copy* beside
+/// the original, which is kept (the session layer owns the file
+/// naming and the only-adopt-if-smaller rule). Both modes keep
+/// a quality floor — no ghosting thresholds, no washed-out
+/// palette — because a smaller copy that looks broken is worse
+/// than the large original. The result of either mode is
+/// labelled [`Quality::Small`] (see
+/// [`MakeSmallerMode::quality_label`]): it is the bottom
+/// quality step, and the copy's dimensions in the result say
+/// honestly whether the picture itself was halved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MakeSmallerMode {
+    /// Same dimensions, same quality look, meaningfully smaller
+    /// than Balanced/Sharp: 128-colour palette (base and busy),
+    /// thresholds 6/10, frame-rate caps 8 fps / 5 busy. The
+    /// saving comes from palette and frame rate, never from
+    /// ghosting thresholds (>6/10) or a palette under 128.
+    /// Measured against Balanced: docs 1,031 vs 1,410 KiB
+    /// (0.73x, 39.8 vs 42.2 dB), ui1080 2,565 vs 4,863 KiB
+    /// (0.53x, 38.9 vs 41.9 dB), mixed1080 4,951 vs 7,359 KiB
+    /// (0.67x, 34.3 vs 32.3 dB). Against a Small original it
+    /// still saves roughly 9–15%, so the copy normally
+    /// progresses; when it does not, the session layer discards
+    /// it and keeps the current file.
+    Gentle,
+    /// Half the width and height, labelled as such by the
+    /// caller (the result dimensions halve; the file name takes
+    /// the `-half` suffix). Quality floor at the smaller size:
+    /// thresholds 4/8, palette 256 base / 128 busy, and the
+    /// Balanced frame-rate caps (15 fps / 12 busy) so the copy
+    /// is much smaller, not merely smaller: measured against
+    /// Balanced, docs 632 vs 1,410 KiB (0.45x), ui1080 2,049 vs
+    /// 4,863 KiB (0.42x), mixed1080 2,385 vs 7,359 KiB (0.32x),
+    /// at scaled PSNR 41.3/41.2/34.3 dB. Text will look softer
+    /// at half size; that is the trade the user is choosing,
+    /// and the caller must not offer it when the picture is
+    /// already at half the recorded size.
+    HalfDimensions,
+}
+
+impl MakeSmallerMode {
+    /// Encoder settings for this mode.
+    pub fn settings(&self) -> EncoderSettings {
+        match self {
+            MakeSmallerMode::Gentle => EncoderSettings {
+                scale: 1.0,
+                max_colors: 128,
+                quant_step: 4,
+                change_threshold: 6,
+                perceptual_threshold: true,
+                adaptive_palette: true,
+                busy_max_colors: 128,
+                busy_change_threshold: 10,
+                busy_max_fps: 5,
+                max_fps: 8,
+            },
+            MakeSmallerMode::HalfDimensions => EncoderSettings {
+                scale: 0.5,
+                max_colors: 256,
+                quant_step: 4,
+                change_threshold: 4,
+                perceptual_threshold: true,
+                adaptive_palette: true,
+                busy_max_colors: 128,
+                busy_change_threshold: 8,
+                busy_max_fps: 12,
+                max_fps: 15,
+            },
+        }
+    }
+
+    /// Output scale relative to the recorded region: 1.0 for
+    /// [`MakeSmallerMode::Gentle`], 0.5 for
+    /// [`MakeSmallerMode::HalfDimensions`].
+    pub fn scale(&self) -> f64 {
+        self.settings().scale
+    }
+
+    /// File-name suffix for the copy, inserted before the
+    /// extension by the session layer (`name-smaller.gif`,
+    /// `name-half.gif`), so the copy is recognisable beside the
+    /// original it was made from.
+    pub fn file_suffix(&self) -> &'static str {
+        match self {
+            MakeSmallerMode::Gentle => "-smaller",
+            MakeSmallerMode::HalfDimensions => "-half",
+        }
+    }
+
+    /// Quality label recorded on the copy's result: always
+    /// [`Quality::Small`], the bottom quality step, for both
+    /// modes. The label alone does not say whether dimensions
+    /// were halved — the result's width/height against the
+    /// recorded region do — so callers must not infer "already
+    /// half size" from the label alone.
+    pub fn quality_label(&self) -> Quality {
+        Quality::Small
     }
 }
 
@@ -287,20 +432,26 @@ mod tests {
 
     #[test]
     fn quality_presets_are_monotonic() {
-        // Small must never produce larger output settings than Sharp.
+        // Every preset is full-resolution; Small must never use
+        // a higher frame-rate cap or a lower change threshold
+        // than Sharp. The one deliberate non-monotonic knob is
+        // Small's busy palette (128, above Balanced's 64): the
+        // quality floor forbids the washed-out 63-colour busy
+        // palette, and Small's lower busy frame-rate cap is
+        // what keeps its files smaller despite it (pinned by
+        // the busy size-ordering test below).
         let (s, b, sh) = (
             Quality::Small.settings(),
             Quality::Balanced.settings(),
             Quality::Sharp.settings(),
         );
-        assert!(s.scale <= b.scale && b.scale <= sh.scale);
+        assert_eq!((s.scale, b.scale, sh.scale), (1.0, 1.0, 1.0));
         assert!(s.max_colors <= b.max_colors && b.max_colors <= sh.max_colors);
         assert!(s.quant_step >= b.quant_step && b.quant_step >= sh.quant_step);
         assert!(s.change_threshold >= b.change_threshold);
         assert!(b.change_threshold >= sh.change_threshold);
-        assert!(s.busy_max_colors <= b.busy_max_colors);
         assert!(b.busy_max_colors <= sh.busy_max_colors);
-        assert!(s.busy_change_threshold >= b.busy_change_threshold);
+        assert!(s.busy_change_threshold <= b.busy_change_threshold);
         assert!(b.busy_change_threshold >= sh.busy_change_threshold);
         assert!(s.busy_max_fps <= b.busy_max_fps);
         assert!(b.busy_max_fps <= sh.busy_max_fps);
@@ -311,12 +462,14 @@ mod tests {
     }
 
     #[test]
-    fn beta5_preset_thresholds_and_small_palette_are_pinned() {
-        // The beta.5 rebalance is a measured compromise between
-        // beta.3 (ghosting, right sizes) and beta.4 (clean,
-        // larger, Small unusable); pin the exact knobs so a
-        // casual tweak has to re-run the benchmark table in
-        // docs/ENCODER.md instead of drifting silently.
+    fn beta6_small_and_make_smaller_floors_are_pinned() {
+        // Beta.6 Small is full-resolution gentle compression
+        // with a quality floor (thresholds at most 6/10, palette
+        // at least 128/128), and the make-smaller modes keep
+        // the same floor. Pin the exact measured knobs so a
+        // casual tweak has to re-run the benchmark instead of
+        // drifting silently back to ghosting thresholds, a
+        // washed palette, or a half-size Small.
         let (s, b, sh) = (
             Quality::Small.settings(),
             Quality::Balanced.settings(),
@@ -324,19 +477,54 @@ mod tests {
         );
         assert_eq!((sh.change_threshold, sh.busy_change_threshold), (3, 3));
         assert_eq!((b.change_threshold, b.busy_change_threshold), (4, 14));
-        assert_eq!((s.change_threshold, s.busy_change_threshold), (12, 16));
-        // Small usability fix: doubled base palette, busy kept.
-        assert_eq!((s.max_colors, s.busy_max_colors), (128, 64));
-        assert_eq!(s.scale, 0.5);
+        assert_eq!(s.scale, 1.0);
+        assert_eq!((s.max_colors, s.busy_max_colors), (256, 128));
+        assert_eq!((s.change_threshold, s.busy_change_threshold), (6, 10));
+        assert_eq!((s.max_fps, s.busy_max_fps), (8, 6));
+
+        let gentle = MakeSmallerMode::Gentle.settings();
+        assert_eq!(gentle.scale, 1.0);
+        assert_eq!((gentle.max_colors, gentle.busy_max_colors), (128, 128));
+        assert_eq!(
+            (gentle.change_threshold, gentle.busy_change_threshold),
+            (6, 10)
+        );
+        assert_eq!((gentle.max_fps, gentle.busy_max_fps), (8, 5));
+
+        let half = MakeSmallerMode::HalfDimensions.settings();
+        assert_eq!(half.scale, 0.5);
+        assert_eq!((half.max_colors, half.busy_max_colors), (256, 128));
+        assert_eq!((half.change_threshold, half.busy_change_threshold), (4, 8));
+        assert_eq!((half.max_fps, half.busy_max_fps), (15, 12));
+
+        // The floor itself, stated as bounds so the intent
+        // survives any future retune within it.
+        for settings in [s, gentle] {
+            assert!(settings.change_threshold <= 6);
+            assert!(settings.busy_change_threshold <= 10);
+            assert!(settings.max_colors >= 128);
+            assert!(settings.busy_max_colors >= 128);
+        }
+        assert!(half.change_threshold <= 4 && half.busy_change_threshold <= 8);
+        assert_eq!(MakeSmallerMode::Gentle.file_suffix(), "-smaller");
+        assert_eq!(MakeSmallerMode::HalfDimensions.file_suffix(), "-half");
+        assert_eq!(MakeSmallerMode::Gentle.quality_label(), Quality::Small);
+        assert_eq!(
+            MakeSmallerMode::HalfDimensions.quality_label(),
+            Quality::Small
+        );
+        assert_eq!(MakeSmallerMode::Gentle.scale(), 1.0);
+        assert_eq!(MakeSmallerMode::HalfDimensions.scale(), 0.5);
     }
 
     #[test]
     fn predicted_gif_bytes_scales_with_preset() {
-        // Calibrated ratios (docs/ENCODER.md): monotonic in
-        // preset, linear in spool bytes, and zero spool
-        // predicts zero.
+        // Calibrated ratios: monotonic in preset, linear in
+        // spool bytes, and zero spool predicts zero. Small's
+        // ratio rose with the full-resolution beta.6 preset
+        // (it was 0.10 at half resolution).
         let spool = 10_000_000u64;
-        assert_eq!(Quality::Small.predicted_gif_bytes(spool), 1_000_000);
+        assert_eq!(Quality::Small.predicted_gif_bytes(spool), 2_700_000);
         assert_eq!(Quality::Balanced.predicted_gif_bytes(spool), 3_500_000);
         assert_eq!(Quality::Sharp.predicted_gif_bytes(spool), 6_200_000);
         assert_eq!(Quality::Balanced.predicted_gif_bytes(0), 0);
@@ -348,6 +536,34 @@ mod tests {
     }
 
     #[test]
+    fn predicted_gif_range_brackets_point_estimate() {
+        // The range is the honest label: it must bracket the
+        // point estimate for every preset, stay ordered, and
+        // predict (0, 0) for an empty spool. The high end may
+        // exceed the spool size (flat UI finishes above its
+        // spool); that is calibrated, not a bug.
+        for quality in [Quality::Small, Quality::Balanced, Quality::Sharp] {
+            assert_eq!(quality.predicted_gif_bytes_range(0), (0, 0));
+            let spool = 10_000_000u64;
+            let (low, high) = quality.predicted_gif_bytes_range(spool);
+            let point = quality.predicted_gif_bytes(spool);
+            assert!(
+                low < point && point < high,
+                "{quality:?}: {low} {point} {high}"
+            );
+            let (low_ratio, high_ratio) = quality.predicted_gif_ratio_range();
+            assert!(low_ratio < quality.predicted_gif_ratio());
+            assert!(quality.predicted_gif_ratio() < high_ratio);
+        }
+        // Ranges are ordered across presets at both ends.
+        let (small_low, small_high) = Quality::Small.predicted_gif_bytes_range(10_000_000);
+        let (balanced_low, balanced_high) = Quality::Balanced.predicted_gif_bytes_range(10_000_000);
+        let (sharp_low, sharp_high) = Quality::Sharp.predicted_gif_bytes_range(10_000_000);
+        assert!(small_low < balanced_low && balanced_low < sharp_low);
+        assert!(small_high < balanced_high && balanced_high < sharp_high);
+    }
+
+    #[test]
     fn preset_sizes_are_ordered_on_busy_content() {
         // Relative-size regression on a busy (video-like)
         // fixture: deterministic per-frame noise, so every
@@ -356,11 +572,14 @@ mod tests {
         // perceptual threshold, 12 fps cap) while Sharp keeps
         // full rate and redraws everything. The assertions are
         // deliberately tolerant ratios, not exact byte counts:
-        // encoder tuning may move the sizes, but Small must
-        // stay well under Balanced (half resolution) and
-        // Balanced well under Sharp (busy knobs) — an ordering
-        // inversion or a lost busy/scale knob is the regression
-        // this pins, not a few percent of drift.
+        // encoder tuning may move the sizes, but full-resolution
+        // Small must stay under Balanced (its 6 fps busy cap
+        // outweighs its larger 128-colour busy palette — at
+        // 8 fps busy it measured larger than Balanced on
+        // mixed1080), Gentle under Small, HalfDimensions well
+        // under Balanced, and Balanced well under Sharp — an
+        // ordering inversion or a lost busy/fps knob is the
+        // regression this pins, not a few percent of drift.
         let frames: Vec<EncodeFrame> = (0..21u32)
             .map(|seed| {
                 let mut bgra = Vec::with_capacity(192 * 192 * 4);
@@ -381,21 +600,36 @@ mod tests {
                 }
             })
             .collect();
-        let size = |quality: Quality| {
-            let mut enc = DirtyRectEncoder::new();
+        let size = |settings: EncoderSettings| {
+            let mut enc = DirtyRectEncoder::with_settings(settings);
             let mut out = Vec::new();
-            enc.encode(frames.clone().into_iter(), quality, &mut out, &mut |_| true)
-                .unwrap();
+            enc.encode(
+                frames.clone().into_iter(),
+                Quality::Balanced,
+                &mut out,
+                &mut |_| true,
+            )
+            .unwrap();
             out.len()
         };
         let (small, balanced, sharp) = (
-            size(Quality::Small),
-            size(Quality::Balanced),
-            size(Quality::Sharp),
+            size(Quality::Small.settings()),
+            size(Quality::Balanced.settings()),
+            size(Quality::Sharp.settings()),
+        );
+        let gentle = size(MakeSmallerMode::Gentle.settings());
+        let half = size(MakeSmallerMode::HalfDimensions.settings());
+        assert!(
+            small < balanced,
+            "Small ({small}) should be smaller than Balanced ({balanced}) on busy content"
         );
         assert!(
-            small * 2 <= balanced,
-            "Small ({small}) should be at most half of Balanced ({balanced}) on busy content"
+            gentle < small,
+            "Gentle ({gentle}) should be smaller than Small ({small}) on busy content"
+        );
+        assert!(
+            half * 2 <= balanced,
+            "HalfDimensions ({half}) should be at most half of Balanced ({balanced}) on busy content"
         );
         assert!(
             balanced * 4 <= sharp * 3,

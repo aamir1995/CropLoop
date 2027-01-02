@@ -245,7 +245,7 @@ and ratio per clip; spool sizes: terminal 79.5 KiB, docs
 The spread is the honest part: the lossless spool compresses
 flat UI far better than GIF (ratio above 1 on docs/ui1080 at
 Balanced/Sharp), while preset thinning, palette cuts and
-half-resolution Small put busy content far below its spool.
+preset thinning and palette cuts put busy content far below its spool.
 Capture frame rate moves the ratio too (recording above the
 preset cap grows the spool, not the GIF). The prediction is
 therefore a labelled-approximate guide, typically within
@@ -253,18 +253,59 @@ about 3×, not a promise; it replaces a raw-spool figure that
 was systematically several times too large on busy content.
 
 
+### Beta.6: readable-quality floor, full-resolution Small
+
+Beta.5 hardware test: Balanced/Sharp fine, but Make smaller
+(Balanced → half-resolution Small, threshold 12/16, busy
+palette 63) cut files by ~90% into ghosting, washed colours
+and half resolution, and the Small preset was still garbage.
+Beta.6 sets a quality floor no preset or smaller copy crosses
+(change threshold ≤6 base / ≤10 busy, palette ≥127 usable
+colours) and pays for size with frame rate instead:
+
+- **Small: full resolution**, palette 256/128, threshold 6/10
+  perceptual, frame-rate cap 8 fps (busy 6). The busy cap is
+  load-bearing: at 8 fps busy the 127-colour busy palette made
+  mixed1080 larger than Balanced (7,582 vs 7,359 KiB); at
+  6 fps it is 5,838 KiB. A 128 base palette was rejected
+  (−9–11% size, −2 dB on UI clips).
+- **Make smaller, gentle** (same dimensions): palette 128/128,
+  threshold 6/10, cap 8/5 fps. **Half dimensions**: scale 1/2,
+  palette 256/128, threshold 4/8, cap 15/12 fps. Both write a
+  copy and keep the original.
+
+Sizes in KiB / PSNR in dB (Half PSNR against the source
+box-downscaled with the encoder's own filter):
+
+| Clip | Small | Balanced | Gentle | Half |
+|---|---:|---:|---:|---:|
+| terminal | 26.6 / 48.2 | 27.6 / 48.2 | — | — |
+| docs | 1,131.6 / 42.2 | 1,410.0 / 42.2 | 1,030.7 / 39.8 | 631.8 / 41.3 |
+| smooth | 1,918.6 / 26.3 | 2,690.1 / 24.0 | — | — |
+| ui1080 | 2,884.6 / 40.8 | 4,863.1 / 41.9 | 2,564.7 / 38.9 | 2,048.5 / 41.2 |
+| motion1080 | 30,984.1 / 27.8 | 41,625.8 / 25.8 | 26,263.4 / 27.8 | 12,134.1 / 27.5 |
+| mixed1080 | 5,837.8 / 34.3 | 7,359.3 / 32.3 | 4,950.7 / 34.3 | 2,384.7 / 34.3 |
+
+Small is 0.71–0.96×
+Balanced at equal-or-better PSNR except ui1080 (−1.1 dB);
+Gentle is 0.53–0.73× Balanced and also saves ~9–15% against
+a Small original; Half is 0.29–0.45× Balanced. The card's
+estimates (~0.7× gentle, ~0.35× half, shown as ranges) sit
+inside those measured spans.
+
 ## Presets
 
 | Knob | Small | Balanced (default) | Sharp |
 |---|---|---|---|
-| Scale | 1/2 (1080p → 960×540) | 1.0 | 1.0 |
-| Palette cap (incl. transparent) | 128, busy 64 | 256, busy 64 | 256 |
+| Scale | 1.0 (full size) | 1.0 | 1.0 |
+| Palette cap (incl. transparent) | 256, busy 128 | 256, busy 64 | 256 |
 | Quantisation step | 4 | 4 | 4 |
-| Change threshold | 12 perceptual, busy 16 | 4 max-channel, busy 14 perceptual | 3 perceptual |
-| Frame-rate cap | 10 fps, busy 8 | 15 fps, busy 12 | 30 fps |
+| Change threshold | 6 perceptual, busy 10 | 4 max-channel, busy 14 perceptual | 3 perceptual |
+| Frame-rate cap | 8 fps, busy 6 | 15 fps, busy 12 | 30 fps |
 
-Honest trade-offs: Small gives up resolution and frame rate
-(and colours on busy content) — it is the sharing preset.
+Honest trade-offs: Small gives up frame rate (full resolution,
+readable colours) — it is the sharing preset. Half dimensions
+exist only as an explicitly labelled Make smaller copy.
 Balanced keeps full resolution so text stays crisp; UI-like
 content is encoded exactly as before, while video-like content
 spends fidelity (63 colours, perceptual threshold 14, 12 fps)
@@ -273,13 +314,13 @@ and near-lossless colour with a threshold of 3 (beta.5); on
 motion content it remains large, because that is what maximum
 fidelity costs.
 
-Expected sizes from the beta.5 table above (8 s, 1920×1080@20):
-UI scroll/text ≈ 1.3 MB Small / 4.9 MB Balanced / 6.4 MB Sharp;
-static UI + moving inset ≈ 1.2 / 7.4 / 24 MB; full-frame motion
-with grain ≈ 6.0 / 42 / 128 MB. The motion clip is deliberately
+Expected sizes from the beta.6 table above (8 s, 1920×1080@20):
+UI scroll/text ≈ 2.9 MB Small / 4.9 MB Balanced / 6.4 MB Sharp;
+static UI + moving inset ≈ 5.8 / 7.4 / 24 MB; full-frame motion
+with grain ≈ 31 / 42 / 128 MB (Half copy ≈ 12 MB). The motion clip is deliberately
 brutal (every pixel has ±6 grain and the whole frame moves);
 real video is kinder, but full-frame 1080p motion in GIF is
-inherently large and Small (or a smaller region) is the answer
+inherently large and a half-dimensions copy (or a smaller region) is the answer
 there.
 
 ## Benchmark

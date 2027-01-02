@@ -104,9 +104,9 @@ use croploop_frame::{
     FrameMetrics, FrameState, QualityChoice, ToolbarDisplay, ToolbarSettings, ToolbarState,
 };
 use croploop_session::{
-    auto_save_path, config_dir, default_save_dir, encode_spool_file, parse_hotkey,
-    quality_step_down, scan_recovery, settings_path, RecordSession, RecoveryOffer, SessionConfig,
-    SessionEvent, SessionState, Settings, TakeResult,
+    auto_save_path, claim_smaller_copy_path, config_dir, default_save_dir, encode_spool_file,
+    encode_spool_file_with_settings, parse_hotkey, scan_recovery, settings_path, MakeSmallerMode,
+    RecordSession, RecoveryOffer, SessionConfig, SessionEvent, SessionState, Settings, TakeResult,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{
@@ -146,6 +146,10 @@ pub struct ResultInfo {
     pub spool_path: String,
     pub width: u32,
     pub height: u32,
+    /// Recorded region size before any output scaling, so the
+    /// card can label half-dimension copies honestly.
+    pub source_width: u32,
+    pub source_height: u32,
     pub duration_ms: u64,
     pub dropped_frames: u64,
     pub frames: u64,
@@ -161,6 +165,8 @@ impl From<&TakeResult> for ResultInfo {
             spool_path: t.spool_path.to_string_lossy().into_owned(),
             width: t.width,
             height: t.height,
+            source_width: t.region.width,
+            source_height: t.region.height,
             duration_ms: t.duration.as_millis() as u64,
             dropped_frames: t.dropped_frames,
             frames: t.frames,
@@ -488,9 +494,11 @@ fn encode_progress_fraction(frames_done: u64, frames_total: u64) -> Option<f32> 
 }
 
 /// What collapsing the panel (Esc / collapse button) means.
-/// Encoding keeps the panel expanded on the result view, so
-/// progress + Cancel stay in front of the user (they also live
-/// on the toolbar); with a frame to fall back to, collapsing
+/// Encoding progress + Cancel live on the toolbar only
+/// (beta.6: the big panel duplicating them was the bug), so
+/// with a live frame collapsing during encoding just destroys
+/// the webview; only with no frame to show progress on does
+/// the panel stay. With a frame to fall back to, collapsing
 /// only destroys the webview and the take stays available on
 /// reopen; with no frame, collapsing quits. Collapsing never
 /// discards a take in any branch.
@@ -502,9 +510,9 @@ enum CloseAction {
 }
 
 fn close_action(encoding: bool, frame_alive: bool, quit_after_close: bool) -> CloseAction {
-    if encoding {
+    if encoding && !frame_alive {
         CloseAction::KeepForEncoding
-    } else if frame_alive && !quit_after_close {
+    } else if frame_alive && (encoding || !quit_after_close) {
         CloseAction::DestroyWindow
     } else {
         CloseAction::Quit
@@ -902,7 +910,7 @@ enum ControllerCmd {
     CloseResult,
     DeleteTake(Sender<Result<(), String>>),
     SaveSettings(SettingsPatch, Sender<Result<(), String>>),
-    ReexportSmaller,
+    ReexportSmaller(MakeSmallerMode),
     RetryEncode,
     RecoverTake(PathBuf, Sender<Result<(), String>>),
     DiscardRecovery(PathBuf),
@@ -1067,17 +1075,29 @@ fn allow_gif_asset(app: &AppHandle, gif_path: &Path) {
     }
 }
 
-/// Predicted finished-GIF size from spool bytes, using the
-/// encoder's measured per-quality ratio; toolbar labels `~`.
-fn predicted_final_size(quality: Quality, spool_bytes: u64) -> u64 {
-    quality.predicted_gif_bytes(spool_bytes)
+/// Predicted finished-GIF size range from spool bytes, using
+/// the encoder's measured per-quality ratios; the toolbar
+/// labels it `~low–high`. A range, not a point: content moves
+/// the spool-to-GIF ratio several-fold.
+fn predicted_final_size_range(quality: Quality, spool_bytes: u64) -> (u64, u64) {
+    quality.predicted_gif_bytes_range(spool_bytes)
 }
 
-/// Expanded-panel height in logical px (all views share it, so
-/// switching result <-> gear sections never resizes the panel;
-/// taller content scrolls inside). Clamped to the space on the
+/// Expanded-panel height in logical px for gear sections;
+/// taller content scrolls inside. Clamped to the space on the
 /// side the panel grows towards.
 const PANEL_HEIGHT_LOGICAL: f64 = 540.0;
+/// Result-card height: compact (beta.6). The card is preview +
+/// facts + actions only — encoding progress no longer lives
+/// here — so it no longer needs the gear sheet's height.
+const RESULT_PANEL_HEIGHT_LOGICAL: f64 = 440.0;
+
+fn panel_height_logical(view: UiView) -> f64 {
+    match view {
+        UiView::Result => RESULT_PANEL_HEIGHT_LOGICAL,
+        _ => PANEL_HEIGHT_LOGICAL,
+    }
+}
 /// Fallback panel width in logical px when there is no toolbar
 /// to match (`--settings` / no frame): close to the full
 /// toolbar row's natural width.
@@ -1108,6 +1128,8 @@ struct PanelAnchor {
     state: ToolbarState,
     welcome: bool,
     toast: bool,
+    /// Desired panel height for the view being shown.
+    height_logical: f64,
 }
 
 /// Placed expanded panel in physical px.
@@ -1224,11 +1246,11 @@ fn panel_placement(
 
 /// Centred fallback placement (`--settings` / no frame): a
 /// borderless panel in the middle of the work area.
-fn panel_fallback_placement(work: Region, scale: f64) -> PanelPlacement {
+fn panel_fallback_placement(work: Region, scale: f64, height_logical: f64) -> PanelPlacement {
     let width = ((PANEL_FALLBACK_WIDTH_LOGICAL * scale).round() as i32)
         .min(work.width as i32)
         .max(1);
-    let height = ((PANEL_HEIGHT_LOGICAL * scale).round() as i32)
+    let height = ((height_logical * scale).round() as i32)
         .min(work.height as i32)
         .max(1);
     PanelPlacement {
@@ -1291,7 +1313,7 @@ fn resolve_panel_placement(app: &AppHandle, anchor: PanelAnchor) -> PanelPlaceme
                     strip_height: toolbar_top_strip_height(metrics, anchor.toast, anchor.welcome),
                 },
                 work,
-                (PANEL_HEIGHT_LOGICAL * scale).round() as i32,
+                (anchor.height_logical * scale).round() as i32,
                 metrics.scaled(6.0),
             );
         }
@@ -1300,16 +1322,24 @@ fn resolve_panel_placement(app: &AppHandle, anchor: PanelAnchor) -> PanelPlaceme
     // fallback on the primary monitor, or a plain default rect
     // when even that is unknown.
     if let Ok(Some(monitor)) = app.primary_monitor() {
-        return panel_fallback_placement(work_of(&monitor), monitor.scale_factor());
+        return panel_fallback_placement(
+            work_of(&monitor),
+            monitor.scale_factor(),
+            anchor.height_logical,
+        );
     }
     if let Some(monitor) = monitors.first() {
-        return panel_fallback_placement(work_of(monitor), monitor.scale_factor());
+        return panel_fallback_placement(
+            work_of(monitor),
+            monitor.scale_factor(),
+            anchor.height_logical,
+        );
     }
     PanelPlacement {
         x: 0,
         y: 0,
         width: PANEL_FALLBACK_WIDTH_LOGICAL as i32,
-        height: PANEL_HEIGHT_LOGICAL as i32,
+        height: anchor.height_logical as i32,
         grows_up: false,
         anchored: false,
     }
@@ -1682,7 +1712,9 @@ impl Controller {
     /// persisted one; with no live frame the panel falls back
     /// to a centred borderless sheet.
     fn show_view(&self, view: UiView) {
-        show_main_window(&self.app, &self.snapshot, view, self.panel_anchor());
+        let mut anchor = self.panel_anchor();
+        anchor.height_logical = panel_height_logical(view);
+        show_main_window(&self.app, &self.snapshot, view, anchor);
     }
 
     fn panel_anchor(&self) -> PanelAnchor {
@@ -1706,6 +1738,9 @@ impl Controller {
             state: toolbar_state_for_phase(self.phase),
             welcome: self.welcome_visible,
             toast: self.toast_visible,
+            height_logical: panel_height_logical(
+                self.snapshot.lock().expect("snapshot lock").requested_view,
+            ),
         }
     }
 
@@ -1819,7 +1854,7 @@ impl Controller {
             .and_then(|session| session.spool_path().map(Path::to_path_buf))
             .or_else(|| self.last_spool.clone())
             .and_then(|spool| std::fs::metadata(spool).ok())
-            .map(|metadata| predicted_final_size(self.settings.quality, metadata.len()));
+            .map(|metadata| predicted_final_size_range(self.settings.quality, metadata.len()));
         frame.set_size_estimate(estimate);
     }
 
@@ -2064,7 +2099,7 @@ impl Controller {
                 }
                 let _ = ack.send(outcome);
             }
-            ControllerCmd::ReexportSmaller => self.reexport_smaller(),
+            ControllerCmd::ReexportSmaller(mode) => self.reexport_smaller(mode),
             ControllerCmd::RetryEncode => self.retry_encode(),
             ControllerCmd::RecoverTake(path, ack) => {
                 let _ = ack.send(self.recover_take(path));
@@ -2618,8 +2653,8 @@ impl Controller {
             self.quit_after_result_close,
         ) {
             CloseAction::KeepForEncoding => {
-                // Progress + cancel live on the toolbar and in
-                // the expanded result panel; keep it expanded.
+                // No live toolbar to carry progress + Cancel;
+                // keep the panel expanded as the only surface.
                 self.show_view(UiView::Result);
                 true
             }
@@ -3067,7 +3102,7 @@ impl Controller {
                 let mut progress = progress_reporter(&app, &snapshot, &cancel, frame.as_ref());
                 let result = match kind {
                     EncodeKind::Fresh | EncodeKind::Retry => session.encode(&mut progress),
-                    EncodeKind::Reexport => session.reexport_smaller(&mut progress),
+                    EncodeKind::Reexport(mode) => session.reexport_smaller(mode, &mut progress),
                 };
                 let outcome = encode_outcome(result, &cancel);
                 let _ = tx.send(ControllerCmd::EncodeDone {
@@ -3102,10 +3137,12 @@ impl Controller {
 
     /// Mark encoding active, reset progress, publish the cancel
     /// flag, and put the toolbar in its Encoding morph (progress
-    /// and Cancel there; rectangle hidden). The panel expands
-    /// on the result view so encoding progress + Cancel are in
-    /// the expanded toolbar too, and the finished result lands
-    /// in the same panel when the encode settles.
+    /// and Cancel there; rectangle hidden). Encoding is
+    /// toolbar-only (beta.6): any expanded panel is destroyed
+    /// so nothing duplicates the toolbar strip, and the compact
+    /// result card expands from the toolbar when the encode
+    /// settles. With no live frame there is no toolbar, so the
+    /// panel stays as the only progress surface.
     fn begin_encoding(&mut self) -> Arc<AtomicBool> {
         self.encoding = true;
         {
@@ -3121,7 +3158,11 @@ impl Controller {
             frame.set_encoding_progress(None);
             frame.set_selection_visible(false);
         }
-        self.show_view(UiView::Result);
+        if self.frame_alive && !self.frame_closing {
+            destroy_main_window(&self.app, &self.snapshot);
+        } else {
+            self.show_view(UiView::Result);
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         *self.cancel_slot.lock().expect("cancel slot lock") = Some(cancel.clone());
         cancel
@@ -3355,8 +3396,11 @@ impl Controller {
             return true;
         }
         if self.encoding {
-            // Keep the progress view; cancel_encode is the way out.
-            self.show_view(UiView::Result);
+            // Encoding is toolbar-only; Done cannot discard the
+            // take mid-encode, and no panel should reopen.
+            if self.frame_alive && !self.frame_closing {
+                destroy_main_window(&self.app, &self.snapshot);
+            }
             return true;
         }
         self.discard_result_spool();
@@ -3438,37 +3482,78 @@ impl Controller {
         Ok(())
     }
 
-    fn reexport_smaller(&mut self) {
+    fn reexport_smaller(&mut self, mode: MakeSmallerMode) {
         if self.encoding || matches!(self.phase, Phase::Recording | Phase::Paused) {
             return;
         }
         if let Some(session) = self.session.take() {
             if session.state() == SessionState::Result {
                 self.phase = Phase::Encoding;
-                self.spawn_session_encode(session, EncodeKind::Reexport);
+                self.spawn_session_encode(session, EncodeKind::Reexport(mode));
                 return;
             }
             self.session = Some(session);
         }
-        // No session (recovered take): step quality down ourselves,
-        // thinning when already Small, writing over the same GIF
-        // (encode_spool_file only replaces it on success).
+        // No session (recovered take): same copy semantics as
+        // the session path — original kept, copy adopted only
+        // when strictly smaller.
         if let Some(info) = self.last_result.clone() {
-            let current = parse_quality(&info.quality).unwrap_or(Quality::Balanced);
-            let (quality, thin) = match quality_step_down(current) {
-                Some(q) => (q, false),
-                None => (Quality::Small, true),
-            };
             self.phase = Phase::Encoding;
-            self.spawn_file_encode(
-                PathBuf::from(&info.spool_path),
-                PathBuf::from(&info.gif_path),
-                quality,
-                thin,
-            );
+            self.spawn_smaller_file_encode(info, mode);
         } else {
             self.report_error("nothing to re-export");
         }
+    }
+
+    /// Make-smaller copy for a take with no session object.
+    fn spawn_smaller_file_encode(&mut self, info: ResultInfo, mode: MakeSmallerMode) {
+        let cancel = self.begin_encoding();
+        let app = self.app.clone();
+        let snapshot = self.snapshot.clone();
+        let tx = self.tx.clone();
+        let frame = self.frame.clone();
+        std::thread::Builder::new()
+            .name("croploop-encode".into())
+            .spawn(move || {
+                let mut progress = progress_reporter(&app, &snapshot, &cancel, frame.as_ref());
+                let outcome = (|| -> EncodeOutcome {
+                    let copy_path = match claim_smaller_copy_path(Path::new(&info.gif_path), mode) {
+                        Ok(path) => path,
+                        Err(e) => return EncodeOutcome::Failed(e.to_string()),
+                    };
+                    let encoded = encode_spool_file_with_settings(
+                        Path::new(&info.spool_path),
+                        &copy_path,
+                        mode.settings(),
+                        mode.quality_label(),
+                        false,
+                        &mut progress,
+                    );
+                    match encoded {
+                        Ok(result) if result.size_bytes < info.size_bytes => {
+                            let mut adopted = ResultInfo::from(&result);
+                            adopted.source_width = info.source_width;
+                            adopted.source_height = info.source_height;
+                            adopted.duration_ms = info.duration_ms;
+                            adopted.dropped_frames = info.dropped_frames;
+                            EncodeOutcome::Finished(adopted)
+                        }
+                        Ok(_) => {
+                            let _ = std::fs::remove_file(&copy_path);
+                            EncodeOutcome::Finished(info)
+                        }
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&copy_path);
+                            encode_outcome(Err(e), &cancel)
+                        }
+                    }
+                })();
+                let _ = tx.send(ControllerCmd::EncodeDone {
+                    session: None,
+                    outcome,
+                });
+            })
+            .expect("spawn encode worker");
     }
 
     /// Lock the toolbar in its Encoding morph while a modal
@@ -3751,7 +3836,7 @@ impl Controller {
 enum EncodeKind {
     Fresh,
     Retry,
-    Reexport,
+    Reexport(MakeSmallerMode),
 }
 
 /// Convert the frame's screen-space region to the capture source's
@@ -4392,20 +4477,26 @@ fn get_encode_state(shared: State<'_, Shared>) -> EncodeStateInfo {
     }
 }
 
-/// Start re-exporting one quality step smaller on the encode
+/// Start making a smaller copy (`gentle` same dimensions, or
+/// `half` half dimensions; original always kept) on the encode
 /// worker. Returns the *current* result immediately; the new one
 /// arrives via `encode-progress` / `encode-finished` events (and
 /// `get_encode_state` / `get_result`). Blocking the command thread
 /// for a full encode would freeze IPC, so this is deliberately
 /// fire-and-report.
 #[tauri::command]
-fn reexport_smaller(shared: State<'_, Shared>) -> Result<ResultInfo, String> {
+fn reexport_smaller(shared: State<'_, Shared>, mode: String) -> Result<ResultInfo, String> {
+    let mode = match mode.as_str() {
+        "gentle" => MakeSmallerMode::Gentle,
+        "half" => MakeSmallerMode::HalfDimensions,
+        _ => return Err("unknown smaller mode".into()),
+    };
     let snap = shared.snapshot();
     let current = snap.result.ok_or("no result to re-export")?;
     if snap.encoding {
         return Err("encoding already in progress".into());
     }
-    shared.send(ControllerCmd::ReexportSmaller);
+    shared.send(ControllerCmd::ReexportSmaller(mode));
     Ok(current)
 }
 
@@ -4936,16 +5027,13 @@ mod tests {
     }
 
     #[test]
-    fn predicted_final_size_uses_quality_ratio() {
-        assert_eq!(predicted_final_size(Quality::Balanced, 0), 0);
-        assert_eq!(
-            predicted_final_size(Quality::Balanced, 10_000_000),
-            3_500_000
-        );
-        assert!(
-            predicted_final_size(Quality::Small, 10_000_000)
-                < predicted_final_size(Quality::Sharp, 10_000_000)
-        );
+    fn predicted_final_size_range_brackets_point_estimate() {
+        assert_eq!(predicted_final_size_range(Quality::Balanced, 0), (0, 0));
+        let (low, high) = predicted_final_size_range(Quality::Balanced, 10_000_000);
+        assert!(low < 3_500_000 && high > 3_500_000, "{low}..{high}");
+        let (small_low, _) = predicted_final_size_range(Quality::Small, 10_000_000);
+        let (_, sharp_high) = predicted_final_size_range(Quality::Sharp, 10_000_000);
+        assert!(small_low < sharp_high);
     }
 
     #[test]
@@ -5044,12 +5132,13 @@ mod tests {
     #[test]
     fn panel_fallback_is_centred_and_clamped() {
         let work = Region::new(100, 50, 1000, 800);
-        let placed = panel_fallback_placement(work, 1.5);
+        let placed = panel_fallback_placement(work, 1.5, PANEL_HEIGHT_LOGICAL);
         assert!(!placed.anchored);
         assert_eq!(placed.width, 1000);
         assert_eq!(placed.height, 800);
         assert_eq!((placed.x, placed.y), (100, 50));
-        let roomy = panel_fallback_placement(Region::new(0, 0, 3840, 2080), 2.0);
+        let roomy =
+            panel_fallback_placement(Region::new(0, 0, 3840, 2080), 2.0, PANEL_HEIGHT_LOGICAL);
         assert_eq!(roomy.width, 1440);
         assert_eq!(roomy.height, 1080);
         assert_eq!(roomy.x, (3840 - 1440) / 2);
@@ -5132,11 +5221,10 @@ mod tests {
 
     #[test]
     fn closing_webview_never_strands_or_loses_a_take() {
-        // Encoding: progress/cancel must stay reachable.
-        assert_eq!(
-            close_action(true, true, false),
-            CloseAction::KeepForEncoding
-        );
+        // Encoding with a live toolbar: progress/cancel are on
+        // the toolbar, so the panel collapses like any other.
+        assert_eq!(close_action(true, true, false), CloseAction::DestroyWindow);
+        // Encoding with no frame: panel is the only surface.
         assert_eq!(
             close_action(true, false, true),
             CloseAction::KeepForEncoding

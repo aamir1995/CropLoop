@@ -5,7 +5,7 @@ drag a dotted rectangle over what you want to show, press record on
 the small floating toolbar, get a small, sharp GIF. No account, no
 watermark, no upload, and no video formats — GIF only, done well.
 
-This guide covers the Windows beta, **0.2.0-beta.5**, which is
+This guide covers the Windows beta, **0.2.0-beta.6**, which is
 **Windows only**. Beta.3 is a shell redesign: a resizable dotted
 selection rectangle and one compact floating toolbar, with no main
 window during capture, plus Region / Window / Full screen modes
@@ -32,7 +32,7 @@ the things we most need verified on real machines.
 ## Installing
 
 1. Go to the project's **GitHub Releases** page and find the
-   `0.2.0-beta.5` release. (If you are reading this before that
+   `0.2.0-beta.6` release. (If you are reading this before that
    release is published, the installer will appear there once it is;
    check the Releases page rather than downloading CropLoop from
    anywhere else.)
@@ -234,17 +234,16 @@ in place, and the previous region is restored on the next launch.
 Warnings are subtitles in the menus themselves: large presets and
 Full screen warn about file size (large region, high frame rate
 and Sharp together produce very large GIFs), and Small warns that
-it downscales the output to half size with a degraded-quality
-trade-off. Check them before recording a large region.
+it keeps full size but is less smooth. Check them before recording a large region.
 
 Rare settings live behind the gear (⚙) on the toolbar: save
 folder, ask-before-saving, hotkeys, the welcome-prompt toggle,
 help, copy diagnostics, and recovery offers for unfinished takes.
 The gear sheet normally closes back to the toolbar; Esc in the
 sheet closes it only, preserving any recording in progress
-(while encoding, Esc goes to the result card instead, and if
-the shell was already closed behind an open card, closing the
-sheet quits — see the Esc note under Hotkeys).
+(encoding progress is on the toolbar only and opens nothing;
+if the shell was already closed behind an open card, closing
+the sheet quits — see the Esc note under Hotkeys).
 
 Tick **"Ask before saving"** in the gear sheet if you would rather
 choose the file each time: after Stop, a standard Windows save
@@ -259,7 +258,7 @@ Record again or Discard brings the shell back instead.
 
 To be clear about the result-card actions: **Done** and
 **Record again** keep the saved GIF, discard the temporary
-recording file (so Smaller is no longer possible) and return
+recording file (so Make smaller is no longer possible) and return
 to the rectangle and toolbar — unless the shell was already
 closed as above, in which case Done quits and Record again
 brings the shell back. **Delete** (labelled **Discard** when
@@ -300,7 +299,7 @@ screenshots.
 
 ## Known limitations
 
-Honest list for 0.2.0-beta.5:
+Honest list for 0.2.0-beta.6:
 
 - **Windows only.** No macOS or Linux build yet; they are later
   stages. Agent mode (CLI/MCP/headless) is also planned for a later
@@ -353,7 +352,7 @@ Honest list for 0.2.0-beta.5:
 Please report bugs as **GitHub issues** on the project repository
 (use the bug report template). A useful report includes:
 
-- CropLoop version (e.g. 0.2.0-beta.5) and where you downloaded it.
+- CropLoop version (e.g. 0.2.0-beta.6) and where you downloaded it.
 - Windows version and build (Settings → System → About, or run
   `winver`).
 - The output of **Copy diagnostics** in the gear sheet (review it

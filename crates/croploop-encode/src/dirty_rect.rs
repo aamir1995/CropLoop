@@ -525,11 +525,27 @@ mod tests {
     }
 
     #[test]
-    fn small_preset_scales_down() {
+    fn small_preset_keeps_full_resolution() {
+        // Beta.6: Small is full-resolution gentle compression;
+        // halving the picture is only the explicit
+        // HalfDimensions make-smaller copy.
         let (out, _, _) = encode(vec![solid(1920, 1080, [10, 20, 30], 10)], Quality::Small);
         // Logical screen width/height at bytes 6..10, little-endian.
-        assert_eq!(u16::from_le_bytes([out[6], out[7]]), 960);
-        assert_eq!(u16::from_le_bytes([out[8], out[9]]), 540);
+        assert_eq!(u16::from_le_bytes([out[6], out[7]]), 1920);
+        assert_eq!(u16::from_le_bytes([out[8], out[9]]), 1080);
+
+        let mut enc =
+            DirtyRectEncoder::with_settings(crate::MakeSmallerMode::HalfDimensions.settings());
+        let mut half = Vec::new();
+        enc.encode(
+            vec![solid(1920, 1080, [10, 20, 30], 10)].into_iter(),
+            Quality::Small,
+            &mut half,
+            &mut |_| true,
+        )
+        .unwrap();
+        assert_eq!(u16::from_le_bytes([half[6], half[7]]), 960);
+        assert_eq!(u16::from_le_bytes([half[8], half[9]]), 540);
     }
 
     #[test]
@@ -546,8 +562,9 @@ mod tests {
         assert_eq!(enc.coalesced, 1);
 
         // A 4-level R/G shift is within Balanced's max-channel
-        // threshold (4), so Balanced coalesces; Sharp has no
-        // change threshold and redraws any changed pixel.
+        // threshold (4), so Balanced coalesces; Sharp's
+        // perceptual threshold (3) is below the shift's weighted
+        // RMS (~4.4), so Sharp redraws it.
         let frames = vec![
             solid(32, 32, [100, 100, 100], 5),
             solid(32, 32, [106, 104, 100], 5),
@@ -558,8 +575,8 @@ mod tests {
         assert_eq!(stats.frames_written, 2);
 
         // A blue-only shift of 12 levels is within Small's
-        // perceptual threshold (weighted RMS ~5.7 <= 8), where a
-        // max-channel threshold of 8 would redraw; Sharp still
+        // perceptual threshold (weighted RMS ~5.7 <= 6), where a
+        // max-channel threshold of 6 would redraw; Sharp still
         // redraws it.
         let frames = vec![
             solid(32, 32, [100, 100, 100], 5),
@@ -957,26 +974,22 @@ mod tests {
 
     #[test]
     fn small_preset_keeps_colour_rich_ui_text_readable() {
-        // Regression (beta.4 hardware test): Small was unusable
-        // on UI/text content even after its change threshold was
-        // cut, because its 63-colour base palette merged the
-        // many exact colours a colour-rich editor/dashboard
-        // uses (syntax highlighting, tags, status colours); the
-        // fix doubled the base palette to 127 usable colours.
-        // The busy-content size-ordering test cannot see this
-        // (busy content keeps the 63-colour palette on purpose),
-        // and the pinned-settings test only checks constants,
-        // so pin the decoded result here instead: ink pixels
-        // must survive Small encoding close to their source
-        // colour, and a subtle selection/hover brightening
-        // must actually be redrawn rather than suppressed as
-        // ghosting. The colour count is amplified for a tiny
-        // fixture (96 ink colours, where a real UI clip has
-        // hundreds to thousands of distinct colours), so the
-        // 63-vs-127 palette gap is decisive at 640x400 instead
-        // of needing a full-size benchmark clip.
-        const W: usize = 320; // output width: Small halves 640
-        const H: usize = 200; // output height: Small halves 400
+        // Regression (beta.4/beta.5 hardware tests): Small was
+        // unusable on UI/text content when it halved the
+        // picture and merged colours into a small palette.
+        // Beta.6 Small is full-resolution with a 255-colour
+        // base palette and a threshold of 6; pin the decoded
+        // result, not just the constants: ink pixels must
+        // survive Small encoding close to their source colour
+        // at the recorded size, and a subtle selection/hover
+        // brightening must actually be redrawn rather than
+        // suppressed as ghosting. The colour count is amplified
+        // for a tiny fixture (96 ink colours, where a real UI
+        // clip has hundreds to thousands of distinct colours),
+        // so a palette cut back to 63 colours is decisive at
+        // 320x200 instead of needing a full-size benchmark clip.
+        const W: usize = 320; // Small keeps the recorded width
+        const H: usize = 200; // Small keeps the recorded height
         const ROWS: usize = 12;
         const WORDS_PER_ROW: usize = 8;
         const SELECTED_ROW: usize = 5;
@@ -1006,10 +1019,10 @@ mod tests {
 
         // One editor/dashboard-like scene at output resolution;
         // `selection` is the selected row's background, which
-        // brightens by 16 levels between the two frames (the
-        // smallest quantised step above Small's threshold, so
-        // a threshold raised back to the ghosting beta.3 value
-        // of 16 leaves it stale).
+        // brightens by 16 levels between the two frames (well
+        // above Small's threshold of 6, so a threshold raised
+        // back to the ghosting beta.3 value of 16 leaves it
+        // stale).
         let scene = |selection: [u8; 3]| -> Vec<[u8; 3]> {
             let mut px = vec![[242, 242, 242]; W * H];
             // Header bar with title text bars.
@@ -1070,26 +1083,19 @@ mod tests {
         };
 
         let scenes = [scene([206, 206, 206]), scene([222, 222, 222])];
-        // Source frames are the scene at 2x, so Small's box
-        // downscale reproduces the scene exactly and the only
-        // error left is palette/threshold error.
+        // Source frames are the scene itself: Small encodes at
+        // full resolution, so the only error left is
+        // palette/threshold error.
         let frames: Vec<EncodeFrame> = scenes
             .iter()
             .map(|scene| {
-                let mut bgra = Vec::with_capacity(W * 2 * H * 2 * 4);
-                for y in 0..H {
-                    for _ in 0..2 {
-                        for x in 0..W {
-                            let rgb = scene[y * W + x];
-                            for _ in 0..2 {
-                                bgra.extend_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
-                            }
-                        }
-                    }
+                let mut bgra = Vec::with_capacity(W * H * 4);
+                for rgb in scene {
+                    bgra.extend_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
                 }
                 EncodeFrame {
-                    width: (W * 2) as u32,
-                    height: (H * 2) as u32,
+                    width: W as u32,
+                    height: H as u32,
                     delay_cs: 10,
                     bgra,
                 }
@@ -1113,7 +1119,7 @@ mod tests {
                 "expected one or two written frames, got {}",
                 decoded.len()
             );
-            assert_eq!(decoded[0].len(), W * H, "Small halves the region");
+            assert_eq!(decoded[0].len(), W * H, "Small keeps full resolution");
             // A coalesced second frame means the first frame is
             // still displayed at that point; measure it as such
             // so a suppressed change reports as stale pixels

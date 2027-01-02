@@ -392,7 +392,7 @@ dependencies = [
 
 [[package]]
 name = "croploop"
-version = "0.2.0-beta.5"
+version = "0.2.0-beta.6"
 dependencies = [
  "croploop-capture",
  "croploop-core",
@@ -409,7 +409,7 @@ dependencies = [
 
 [[package]]
 name = "croploop-capture"
-version = "0.2.0-beta.5"
+version = "0.2.0-beta.6"
 dependencies = [
  "croploop-core",
  "windows 0.58.0",
@@ -417,11 +417,11 @@ dependencies = [
 
 [[package]]
 name = "croploop-core"
-version = "0.2.0-beta.5"
+version = "0.2.0-beta.6"
 
 [[package]]
 name = "croploop-encode"
-version = "0.2.0-beta.5"
+version = "0.2.0-beta.6"
 dependencies = [
  "croploop-core",
  "croploop-spool",
@@ -429,7 +429,7 @@ dependencies = [
 
 [[package]]
 name = "croploop-frame"
-version = "0.2.0-beta.5"
+version = "0.2.0-beta.6"
 dependencies = [
  "croploop-core",
  "windows 0.58.0",
@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "croploop-session"
-version = "0.2.0-beta.5"
+version = "0.2.0-beta.6"
 dependencies = [
  "croploop-capture",
  "croploop-core",
@@ -447,7 +447,7 @@ dependencies = [
 
 [[package]]
 name = "croploop-spool"
-version = "0.2.0-beta.5"
+version = "0.2.0-beta.6"
 dependencies = [
  "croploop-core",
  "flate2",

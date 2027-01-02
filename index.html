@@ -8,18 +8,20 @@
   </head>
   <body>
     <!--
-      Beta.5 expanded-panel surfaces only: the result (after Stop,
-      including encoding progress + Cancel) and the gear sections
-      (settings / help / diagnostics / recovery), expanded in place
-      from the floating toolbar as a borderless panel of the same
-      width — no separate window, no window chrome. Capture itself
-      — the selection rectangle and floating toolbar — is native and
-      never a webview, so there is no capture view and no bottom
-      control bar here. Esc (or the collapse button) collapses the
-      panel back to the compact toolbar. Welcome is a
-      minimal prompt kept only so a backend that still requests that
-      view cannot strand the user; the first-run prompt normally
-      lives above the native toolbar.
+      Beta.6 expanded-panel surfaces only: the compact result card
+      (once a GIF is ready) and the gear sections (settings / help /
+      diagnostics / recovery), expanded in place from the floating
+      toolbar as a borderless panel of the same width — no separate
+      window, no window chrome. Encoding progress lives on the
+      toolbar only: nothing opens for it, and this panel never
+      renders a progress section. Capture itself — the selection
+      rectangle and floating toolbar — is native and never a
+      webview, so there is no capture view and no bottom control
+      bar here. Esc (or the collapse button) collapses the panel
+      back to the compact toolbar. Welcome is a minimal prompt kept
+      only so a backend that still requests that view cannot strand
+      the user; the first-run prompt normally lives above the
+      native toolbar.
 
       The backend requests a view via the ui-state snapshot
       (get_ui_state / ui-state-changed, view + viewSeq); navigation
@@ -88,12 +90,13 @@
       </nav>
 
       <div class="stage" id="stage">
-        <!-- Result (expanded panel): one plain-language card.
-             Encoding progress + Cancel live here, inside the
-             expanded toolbar panel — there is no separate
-             encoding window. When the GIF is ready the card is
-             preview, size first, where it was saved, then the
-             actions in everyday order. -->
+        <!-- Result (expanded panel): one compact plain-language
+             card that grows from the toolbar once the GIF is
+             ready — preview, size first, where it was saved, then
+             the actions in everyday order. Encoding never opens
+             this panel and is never rendered here beyond one
+             minimal line; its progress and Cancel are on the
+             toolbar strip. -->
         <main id="view-result" class="view" hidden>
           <h2 id="result-heading" tabindex="-1">Recording</h2>
 
@@ -114,28 +117,13 @@
             </p>
           </section>
 
-          <!-- Making the GIF: progress bar, percentage and Cancel,
-               in this panel. Cancelling keeps the recording. -->
-          <section id="encode-section" class="encode-section" hidden>
-            <div
-              id="progress-track"
-              class="progress-track"
-              role="progressbar"
-              aria-label="Making your GIF"
-              aria-valuemin="0"
-              aria-valuemax="100"
-            >
-              <div id="progress-fill" class="progress-fill"></div>
-            </div>
-            <div class="encode-row">
-              <p id="progress-label" class="progress-label">Making your GIF…</p>
-              <button type="button" id="cancel-encode" class="btn">Cancel</button>
-            </div>
-            <p class="hint">
-              Cancelling keeps the recording, so you can try again without
-              re-recording.
-            </p>
-          </section>
+          <!-- Encoding is toolbar-only. If this panel happens to
+               be open while an encode runs, this one line is all
+               it shows — no progress bar, no Cancel, no card. -->
+          <p id="encoding-note" class="notice" hidden>
+            Encoding is on the toolbar — this card will update when
+            your GIF is ready.
+          </p>
 
           <div id="preview-wrap" class="preview-wrap" hidden>
             <img id="preview" alt="Preview of your GIF" />
@@ -207,22 +195,32 @@
             <button type="button" id="close-result" class="btn" hidden>Done</button>
           </div>
 
-          <!-- Make smaller: plain choices with rough estimated
-               sizes, filled in from the current GIF. No preset
-               names. -->
+          <!-- Make smaller: one honest choice, then Make copy.
+               Choices with rough estimated sizes and dimensions
+               are filled in from the current GIF. The copy is a
+               new file; the original is always kept. No preset
+               names, never below readable
+               quality. -->
           <section
             id="smaller-section"
             class="smaller-section"
-            aria-label="Make this GIF smaller"
+            aria-label="Make a smaller copy of this GIF"
             hidden
           >
-            <h3>How much smaller?</h3>
+            <h3>Make a smaller copy</h3>
             <div id="smaller-choices" class="smaller-choices"></div>
             <p class="hint">
-              Estimates are rough — the real size depends on the picture.
-              The smaller GIF replaces this one in the same place, and
-              you can make it smaller again afterwards.
+              Estimates are rough ranges — the real size depends on
+              the picture. Neither choice goes below
+              readable quality, and halving the dimensions is only
+              offered while the result would stay readable.
             </p>
+            <div class="make-copy-row">
+              <p class="hint make-copy-hint">Your original is always kept.</p>
+              <button type="button" id="make-copy" class="btn btn-primary">
+                Make copy
+              </button>
+            </div>
           </section>
 
           <!-- Delete asks inline, in the card — no pop-up. -->
@@ -249,7 +247,8 @@
             Make smaller is no longer possible afterwards. Pressing Esc
             just tucks this panel away and keeps everything — reopen it
             any time from <strong>Last recording</strong> in the gear
-            panel. Your GIF stays where it was saved either way.
+            panel. Your GIF — and any original or smaller copy — stays
+            where it was saved either way.
           </p>
           <p id="result-status" class="status" role="status" aria-live="polite"></p>
         </main>
@@ -376,8 +375,9 @@
             <p class="hint">
               Otherwise CropLoop starts with just the selection rectangle and
               floating toolbar — no window. This panel expands from the gear
-              on the toolbar; the result expands after Stop, and Esc
-              collapses either back to the toolbar.
+              on the toolbar; after Stop, encoding stays on the toolbar
+              and the result card expands only once the GIF is ready.
+              Esc collapses either back to the toolbar.
             </p>
           </fieldset>
 
@@ -440,9 +440,9 @@
                 panel (gear sections or result) it simply collapses back
                 to the compact toolbar, keeping any recording
                 running and any finished take available under
-                <strong>Last recording</strong>. While encoding, the panel
-                stays expanded so progress and Cancel stay in front of
-                you. Arrow keys nudge the
+                <strong>Last recording</strong>. While encoding, progress
+                and Cancel are on the toolbar strip and nothing else
+                opens. Arrow keys nudge the
                 rectangle by 1&nbsp;px (Shift: 10&nbsp;px) when it has
                 focus.
               </li>
@@ -456,14 +456,20 @@
 
             <h3>After Stop</h3>
             <p>
-              The toolbar expands into the result panel and the GIF is
-              made there — the progress bar, percentage and Cancel are in
-              the panel (and on the toolbar), and cancelling keeps the
-              recording so you can try again. The finished card shows the
-              preview, the file size, and where the GIF was saved, with
-              Copy GIF, Open folder, Make smaller, Record again, Delete
-              and Done. Make smaller offers plain choices with estimated
-              sizes and re-makes the GIF without re-recording. By default GIFs save to
+              Encoding stays on the toolbar — the strip shows the
+              progress and Cancel, and nothing else opens; cancelling
+              keeps the recording so you can try again. Only when the
+              GIF is ready does a compact card grow from the toolbar,
+              showing the preview, the file size, and where the GIF was
+              saved, with Copy GIF, Open folder, Make smaller, Record
+              again, Delete and Done. Make smaller offers two honest
+              choices with rough estimated sizes — a bit smaller at the
+              same dimensions and quality look, or half the dimensions
+              for a much smaller file — and <strong>Make copy</strong>
+              writes a new, smaller copy without re-recording. Your
+              original is always kept, neither choice goes below readable quality, and
+              halving is only offered while the result would stay
+              readable. By default GIFs save to
               <code>Pictures/CropLoop</code> with a timestamped name; change
               the folder under Settings, or tick “Ask before saving” to pick
               the file each time.
@@ -484,7 +490,8 @@
               For sharing, prefer the smallest region that shows the point
               and 10&nbsp;fps. If a finished GIF is still large, Make
               smaller on its card shows what each choice would roughly
-              bring it down to. While recording, the size on the toolbar
+              bring a copy down to — the original stays untouched either
+              way. While recording, the size on the toolbar
               is a rough prediction of the finished GIF, not the raw
               recording.
             </p>
