@@ -5,7 +5,7 @@ drag a dotted rectangle over what you want to show, press record on
 the small floating toolbar, get a small, sharp GIF. No account, no
 watermark, no upload, and no video formats — GIF only, done well.
 
-This guide covers the Windows beta, **0.2.0-beta.4**, which is
+This guide covers the Windows beta, **0.2.0-beta.5**, which is
 **Windows only**. Beta.3 is a shell redesign: a resizable dotted
 selection rectangle and one compact floating toolbar, with no main
 window during capture, plus Region / Window / Full screen modes
@@ -32,7 +32,7 @@ the things we most need verified on real machines.
 ## Installing
 
 1. Go to the project's **GitHub Releases** page and find the
-   `0.2.0-beta.4` release. (If you are reading this before that
+   `0.2.0-beta.5` release. (If you are reading this before that
    release is published, the installer will appear there once it is;
    check the Releases page rather than downloading CropLoop from
    anywhere else.)
@@ -300,7 +300,7 @@ screenshots.
 
 ## Known limitations
 
-Honest list for 0.2.0-beta.4:
+Honest list for 0.2.0-beta.5:
 
 - **Windows only.** No macOS or Linux build yet; they are later
   stages. Agent mode (CLI/MCP/headless) is also planned for a later
@@ -320,9 +320,9 @@ Honest list for 0.2.0-beta.4:
   large GIFs unless quality/frame rate are lowered.
 - **GIF only.** No MP4/WebM or other video formats, no audio, no
   webcam. A GIF editor may come later; there is none in this beta.
-- **Click highlights are not in yet**, and cursor/click overlay
-  metadata is not composited into the GIF. The cursor itself can be
-  shown or hidden.
+- Click highlights are on by default (gear toggle): a ring at
+  each click is composited into the GIF. Cursor shown or hidden
+  separately.
 - **A yellow capture border may be visible** around the recorded
   region while recording. Removing it needs a consent capability
   the unpackaged beta installer is not expected to have, so the
@@ -353,7 +353,7 @@ Honest list for 0.2.0-beta.4:
 Please report bugs as **GitHub issues** on the project repository
 (use the bug report template). A useful report includes:
 
-- CropLoop version (e.g. 0.2.0-beta.4) and where you downloaded it.
+- CropLoop version (e.g. 0.2.0-beta.5) and where you downloaded it.
 - Windows version and build (Settings → System → About, or run
   `winver`).
 - The output of **Copy diagnostics** in the gear sheet (review it

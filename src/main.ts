@@ -1,9 +1,12 @@
-// CropLoop frontend: expanded result / gear panel only (beta.4).
+// CropLoop frontend: expanded result / gear panel only (beta.5).
 //
 // Capture is native — the selection rectangle and floating toolbar
 // are never a webview — so this code runs only in the single lazy
 // borderless panel (label "main") expanded from the toolbar: the
-// result after Stop (encoding progress + Cancel included) or the
+// result after Stop (making-the-GIF progress + Cancel included,
+// then the plain-language result card: preview, size first, saved
+// location, Copy GIF, Open folder, Make smaller with estimated
+// sizes, Record again, Delete with an inline confirm, Done) or the
 // gear sections (settings / help / diagnostics / recovery). Esc
 // collapses the panel back to the compact toolbar; the backend
 // decides what a collapse means and never discards a take for it.
@@ -57,6 +60,7 @@ interface SettingsInfo {
   fps: number;
   quality: Quality;
   cursorEnabled: boolean;
+  clickHighlights: boolean;
   saveDir: string | null;
   pauseHotkey: string;
   stopHotkey: string;
@@ -141,7 +145,7 @@ function formatBytes(bytes: number): string {
 }
 
 function formatDuration(durationMs: number): string {
-  return `${(Math.max(0, durationMs) / 1000).toFixed(1)} s`;
+  return `${(Math.max(0, durationMs) / 1000).toFixed(1)} seconds`;
 }
 
 /** mm:ss clock (h:mm:ss past an hour), for the recording notice. */
@@ -204,6 +208,7 @@ const demoSettings: SettingsInfo = {
   fps: 10,
   quality: "Balanced",
   cursorEnabled: true,
+  clickHighlights: true,
   saveDir: null,
   pauseHotkey: "Ctrl+Alt+Shift+P",
   stopHotkey: "Ctrl+Alt+Shift+S",
@@ -271,8 +276,36 @@ let loaded = false;
 // Result-card local state (not backend truth).
 let resultBusy = false;
 let cancelBusy = false;
-let deleteArmed = false;
-let deleteArmTimer: number | undefined;
+// Delete asks inline in the card; this is only whether that
+// confirm is showing, never a step towards deleting by itself.
+let deleteConfirmOpen = false;
+// Make-smaller choices expanded in the card, plus any extra
+// one-step re-exports still owed by a two-step choice (the
+// backend re-exports one step at a time; see startMakeSmaller).
+// The baseline is the result the in-flight step started from: a
+// step only earns the next one if it actually advanced that
+// result (see handleSmallerTransition), because the backend
+// keeps the current GIF unchanged when a re-export would not
+// shrink it — chaining blindly would just repeat the same step.
+interface SmallerBaseline {
+  gifPath: string;
+  spoolPath: string;
+  quality: Quality;
+  sizeBytes: number;
+  frames: number;
+  width: number;
+  height: number;
+  encodeStatus: EncodeStatus;
+}
+let smallerOpen = false;
+let pendingSmallerSteps = 0;
+let smallerBaseline: SmallerBaseline | null = null;
+let smallerSawEncoding = false;
+// Result signature for which no smaller option remains (a step
+// kept the GIF unchanged, or frames were already thinned):
+// estimates for it would promise a shrink that cannot happen.
+let smallerExhaustedSignature: string | null = null;
+let smallerSignature: string | null = null;
 let previewSrc = "";
 
 // Gear-sheet settings local state.
@@ -294,7 +327,10 @@ let gearSaveCount = 0;
 // fields and onboardingSeen are refreshed from every snapshot,
 // as this window never patches them.
 type SettingsPatch = Partial<
-  Pick<SettingsInfo, "saveDir" | "askFirst" | "pauseHotkey" | "stopHotkey">
+  Pick<
+    SettingsInfo,
+    "saveDir" | "askFirst" | "clickHighlights" | "pauseHotkey" | "stopHotkey"
+  >
 >;
 let acknowledgedSettings: SettingsInfo | null = null;
 let settingsSaveQueue: Promise<void> = Promise.resolve();
@@ -420,6 +456,8 @@ function applyState(next: UiState): void {
   appliedStateSeq = Math.max(appliedStateSeq, next.stateSeq);
   const firstLoad = !loaded;
   const previousSeq = appliedViewSeq;
+  const previous = ui;
+  const wasEncoding = previous?.encoding ?? false;
   ui = next;
   loaded = true;
   // Seed the acknowledged settings once; afterwards the fields
@@ -463,19 +501,341 @@ function applyState(next: UiState): void {
   for (const recovery of next.recovery) paintRecoveryItem(recovery.spoolPath);
   renderRecentErrors();
   el<HTMLInputElement>("#show-welcome").checked = !next.settings.onboardingSeen;
+  // Make-smaller chain + result status follow state transitions,
+  // not just clicks: the persistent "Making a smaller GIF…"
+  // status must not outlive the encode it describes, and a
+  // status about a previous take must not greet the next one.
+  if (!handleSmallerTransition(next)) {
+    const settled =
+      wasEncoding &&
+      !next.encoding &&
+      (next.encodeStatus === "ready" ||
+        next.encodeStatus === "cancelled" ||
+        next.encodeStatus === "failed");
+    const recordingStarted =
+      (next.phase === "recording" || next.phase === "paused") &&
+      previous?.phase !== "recording" &&
+      previous?.phase !== "paused";
+    const takeReplaced =
+      !!previous?.result &&
+      !!next.result &&
+      previous.result.spoolPath !== next.result.spoolPath &&
+      !next.encoding;
+    if (settled || recordingStarted || takeReplaced) setResultStatus("");
+  }
   // The welcome "don't show again" checkbox keeps its own state
   // (default ticked); it is persisted on toggle / Get started.
 }
 
-function smallerLabel(quality: Quality): string {
+/**
+ * Make-smaller choices in plain language, with rough estimated
+ * sizes. Each step is one backend re-export (one quality step
+ * down, or thinning frames at the bottom step); a two-step choice
+ * chains them via pendingSmallerSteps. The factors are rough
+ * proportions of the current file for each step, labelled with ~
+ * wherever shown — the real size depends on the picture. No
+ * preset names reach the card.
+ */
+interface SmallerChoice {
+  steps: number;
+  factor: number;
+  title: string;
+  description: string;
+}
+
+function smallerChoices(quality: Quality): SmallerChoice[] {
   switch (quality) {
     case "Sharp":
-      return "Re-export smaller (Sharp → Balanced)";
+      return [
+        {
+          steps: 1,
+          factor: 0.6,
+          title: "A bit smaller",
+          description: "Same picture size, a little less fine detail. Still looks crisp.",
+        },
+        {
+          steps: 2,
+          factor: 0.6 * 0.35,
+          title: "Much smaller",
+          description:
+            "Half the width and height, with a little less fine detail. Text may look softer.",
+        },
+      ];
     case "Balanced":
-      return "Re-export smaller (Balanced → Small)";
+      return [
+        {
+          steps: 1,
+          factor: 0.35,
+          title: "Smaller",
+          description:
+            "Half the width and height. Text may look softer, but it is fine for most sharing.",
+        },
+        {
+          steps: 2,
+          factor: 0.35 * 0.6,
+          title: "Smallest",
+          description:
+            "Half the width and height, and fewer frames each second, so motion looks less smooth.",
+        },
+      ];
     case "Small":
-      return "Re-export smaller (half frame rate)";
+      // Already half picture size; thinning frames is the one
+      // step left, and repeating it would remake the same file.
+      return [
+        {
+          steps: 1,
+          factor: 0.6,
+          title: "Smaller",
+          description:
+            "Fewer frames each second, so motion looks a little less smooth. The picture size stays the same.",
+        },
+      ];
   }
+}
+
+/** Rough size after the strongest Make smaller choice, for the
+ * large-file suggestion. */
+function smallestEstimate(result: ResultInfo): number {
+  const choices = smallerChoices(result.quality);
+  return result.sizeBytes * choices[choices.length - 1].factor;
+}
+
+/** Identity of one exact result, for the exhausted check: a new
+ * take (different spool) never inherits it, even at the same
+ * size and quality. */
+function resultSignature(result: ResultInfo): string {
+  return JSON.stringify([
+    result.gifPath,
+    result.spoolPath,
+    result.quality,
+    result.sizeBytes,
+    result.frames,
+    result.width,
+    result.height,
+  ]);
+}
+
+function smallerExhausted(result: ResultInfo | null): boolean {
+  return !!result && smallerExhaustedSignature === resultSignature(result);
+}
+
+function qualityRank(quality: Quality): number {
+  return quality === "Sharp" ? 2 : quality === "Balanced" ? 1 : 0;
+}
+
+/**
+ * Did a re-export step actually advance the result it started
+ * from? Progress is a quality step down, fewer frames (the
+ * thinning step), or a smaller picture — at no larger a file
+ * size. An unchanged result (the backend kept the current GIF
+ * because the re-export would not shrink it) and a larger file
+ * are both no progress: chaining the next step then would
+ * repeat the same step or compound a worse file. Equal size
+ * with a quality step down still counts — the next step is a
+ * different, stronger encode, not a repeat.
+ */
+function smallerStepProgressed(base: SmallerBaseline, result: ResultInfo): boolean {
+  return (
+    result.gifPath === base.gifPath &&
+    result.spoolPath === base.spoolPath &&
+    result.sizeBytes <= base.sizeBytes &&
+    (qualityRank(result.quality) < qualityRank(base.quality) ||
+      result.frames < base.frames ||
+      result.width < base.width ||
+      result.height < base.height)
+  );
+}
+
+/** The step returned the result it started from, untouched. */
+function smallerStepUnchanged(base: SmallerBaseline, result: ResultInfo): boolean {
+  return (
+    result.gifPath === base.gifPath &&
+    result.spoolPath === base.spoolPath &&
+    result.quality === base.quality &&
+    result.sizeBytes === base.sizeBytes &&
+    result.frames === base.frames &&
+    result.width === base.width &&
+    result.height === base.height
+  );
+}
+
+/** Drop any in-flight / owed Make smaller step without touching
+ * the status line (callers set the message that fits). */
+function abandonSmallerChain(): void {
+  pendingSmallerSteps = 0;
+  smallerBaseline = null;
+  smallerSawEncoding = false;
+}
+
+/** Rebuild the choice buttons only when what they show changes,
+ * so state refreshes cannot drop keyboard focus mid-card. The
+ * signature covers the whole result and the exhausted flag, so
+ * estimates are rebuilt — or removed — when either changes,
+ * not just when quality or size does. */
+function renderSmallerChoices(result: ResultInfo | null, disabled: boolean): void {
+  const exhausted = smallerExhausted(result);
+  const signature = result
+    ? `${resultSignature(result)}|${disabled}|${exhausted}`
+    : "none";
+  if (signature === smallerSignature) return;
+  smallerSignature = signature;
+  const wrap = el<HTMLDivElement>("#smaller-choices");
+  wrap.replaceChildren();
+  // No choices (and no estimates) when none can shrink this GIF.
+  if (!result || exhausted) return;
+  for (const choice of smallerChoices(result.quality)) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "smaller-choice";
+    btn.disabled = disabled;
+    const title = document.createElement("span");
+    title.className = "smaller-choice-title";
+    title.textContent = choice.title;
+    const estimate = document.createElement("span");
+    estimate.className = "smaller-choice-estimate";
+    estimate.textContent = `about ~${formatBytes(result.sizeBytes * choice.factor)}`;
+    const description = document.createElement("span");
+    description.className = "smaller-choice-desc";
+    description.textContent = choice.description;
+    btn.append(title, estimate, description);
+    btn.addEventListener("click", () => startMakeSmaller(choice.steps));
+    wrap.append(btn);
+  }
+}
+
+/**
+ * Start making the GIF smaller by `steps` backend steps. The
+ * first runs now; any extra step is owed only if this one
+ * actually advances the result (handleSmallerTransition).
+ * Progress + Cancel show in this same panel. The baseline also
+ * guards the gap before the encoding snapshot arrives, when
+ * `ui.encoding` is still false and a second click could
+ * otherwise dispatch a duplicate step.
+ */
+function startMakeSmaller(steps: number): void {
+  if (resultBusy || ui?.encoding || !ui?.result || smallerBaseline) return;
+  if (steps < 1 || smallerExhausted(ui.result)) return;
+  const { result } = ui;
+  const baseline: SmallerBaseline = {
+    gifPath: result.gifPath,
+    spoolPath: result.spoolPath,
+    quality: result.quality,
+    sizeBytes: result.sizeBytes,
+    frames: result.frames,
+    width: result.width,
+    height: result.height,
+    encodeStatus: ui.encodeStatus,
+  };
+  smallerBaseline = baseline;
+  smallerSawEncoding = false;
+  smallerOpen = false;
+  deleteConfirmOpen = false;
+  pendingSmallerSteps = Math.max(0, steps - 1);
+  setResultStatus("Making a smaller GIF…", "info", true);
+  renderResult();
+  void invoke("reexport_smaller").catch((err) => {
+    // Only clear our own step; a newer one is not ours to drop.
+    if (smallerBaseline !== baseline) return;
+    abandonSmallerChain();
+    setResultStatus(errorText(err), "error", true);
+    renderResult();
+  });
+}
+
+/**
+ * Follow an in-flight Make smaller step through backend state
+ * transitions. Returns true when it owned the result status
+ * (set or cleared it), so applyState's generic clearing stays
+ * out of the way.
+ *
+ * A step settles on a terminal status with real evidence it ran:
+ * encoding was seen, the result advanced past the baseline, or
+ * the terminal status differs from the one at dispatch. A ready
+ * snapshot with the unchanged result and none of that evidence
+ * may predate the dispatch, so it is not mistaken for a
+ * no-progress settle. Cancelling or failing drops the rest of
+ * the chain — the GIF on disk is whatever the last finished
+ * step made, and the cancelled / error sections say so, so the
+ * persistent "Making…" status is simply cleared.
+ */
+function handleSmallerTransition(next: UiState): boolean {
+  const base = smallerBaseline;
+  if (!base) return false;
+  if (next.encoding) smallerSawEncoding = true;
+
+  // A different take (or a new recording) means this chain is
+  // obsolete: never chain a step onto a GIF it did not start
+  // from, and do not leave its status behind for the new take.
+  const result = next.result;
+  if (
+    next.phase === "recording" ||
+    next.phase === "paused" ||
+    (result && (result.gifPath !== base.gifPath || result.spoolPath !== base.spoolPath))
+  ) {
+    abandonSmallerChain();
+    setResultStatus("");
+    return true;
+  }
+
+  const terminal =
+    !next.encoding &&
+    (next.encodeStatus === "ready" ||
+      next.encodeStatus === "cancelled" ||
+      next.encodeStatus === "failed");
+  if (!terminal) return false;
+  const progressed = !!result && smallerStepProgressed(base, result);
+  const evidence =
+    smallerSawEncoding || progressed || next.encodeStatus !== base.encodeStatus;
+  // Still owned: keep the "Making…" status until the step's own
+  // settle arrives, rather than letting generic clearing take it.
+  if (!evidence) return true;
+
+  const remaining = pendingSmallerSteps;
+  abandonSmallerChain();
+
+  if (next.encodeStatus !== "ready" || !result) {
+    setResultStatus("");
+    renderResult();
+    return true;
+  }
+
+  if (!progressed) {
+    // Same or larger: stop here rather than loop the same step.
+    // An unchanged result also proves the estimates wrong for
+    // this GIF, so they are removed and the choice disabled; a
+    // larger file at a lower quality may still shrink on a
+    // manual retry, so only the chain stops.
+    if (smallerStepUnchanged(base, result)) {
+      smallerExhaustedSignature = resultSignature(result);
+      setResultStatus(
+        `That didn't make it smaller, so your GIF was kept as it was (${formatBytes(result.sizeBytes)}).`,
+        "info",
+        true,
+      );
+    } else {
+      setResultStatus(
+        `That step made the file larger (${formatBytes(result.sizeBytes)}), so no further step was taken.`,
+        "info",
+        true,
+      );
+    }
+    renderResult();
+    return true;
+  }
+
+  // A thinning step (already the bottom quality) is the last
+  // one there is: repeating it would remake the same file, so
+  // its estimates come off the card with this result.
+  if (base.quality === "Small") {
+    smallerExhaustedSignature = resultSignature(result);
+  }
+  if (remaining > 0 && !smallerExhausted(result)) {
+    startMakeSmaller(remaining);
+  } else {
+    setResultStatus(`Smaller GIF ready — now ${formatBytes(result.sizeBytes)}.`, "success");
+    renderResult();
+  }
+  return true;
 }
 
 function renderResult(): void {
@@ -495,11 +855,15 @@ function renderResult(): void {
   const cancelledSection = el<HTMLElement>("#cancelled-section");
   const errorSection = el<HTMLElement>("#error-section");
   const hasTake = !!result || encodeStatus === "cancelled" || encodeStatus === "failed";
+  // No smaller option can shrink this exact GIF (see
+  // smallerExhaustedSignature): estimates come off the card and
+  // Make smaller disables instead of offering a futile re-export.
+  const exhausted = smallerExhausted(result);
 
   // Route back to the retained take from the gear panel:
   // collapsing the result panel keeps the take, so "Last
   // recording" reopens
-  // it (preview, Copy, Smaller, Retry). Unavailable when there is
+  // it (preview, Copy GIF, Make smaller, Try again). Unavailable when there is
   // no take to show; available while encoding, so progress and
   // Cancel stay reachable from the sheet too.
   const lastRecording = el<HTMLButtonElement>("#nav-last-recording");
@@ -510,11 +874,13 @@ function renderResult(): void {
     : "No recording yet — record something first";
 
   heading.textContent = encoding
-    ? "Encoding…"
+    ? result
+      ? "Making it smaller…"
+      : "Making your GIF…"
     : result
-      ? "Recording ready"
+      ? "Your GIF is ready"
       : encodeStatus === "cancelled"
-        ? "Encoding cancelled"
+        ? "Making the GIF was cancelled"
         : encodeStatus === "failed"
           ? "Something went wrong"
           : phase === "recording" || phase === "paused"
@@ -566,36 +932,43 @@ function renderResult(): void {
   facts.hidden = !result;
   pathLine.hidden = !result;
   if (result) {
-    const parts = [
-      formatBytes(result.sizeBytes),
-      formatDuration(result.durationMs),
-      `${result.width}×${result.height}`,
-    ];
-    if (result.droppedFrames > 0) {
-      parts.push(
-        `${result.droppedFrames} dropped frame${result.droppedFrames === 1 ? "" : "s"}`,
-      );
-    }
-    facts.textContent = parts.join(" · ");
-    facts.title =
-      `${result.frames} frames · ${result.quality} quality · ` +
-      `duration ${formatClock(result.durationMs)}`;
-    pathLine.textContent = result.gifPath;
+    // Size first — it is what decides whether the GIF can be
+    // shared — then picture size and length.
+    const size = document.createElement("span");
+    size.className = "facts-size";
+    size.textContent = formatBytes(result.sizeBytes);
+    const rest = document.createElement("span");
+    rest.textContent =
+      ` · ${result.width}×${result.height} · ${formatDuration(result.durationMs)}` +
+      (result.droppedFrames > 0
+        ? ` · ${result.droppedFrames} dropped frame${result.droppedFrames === 1 ? "" : "s"}`
+        : "");
+    facts.replaceChildren(size, rest);
+    facts.title = `${result.frames} frames · length ${formatClock(result.durationMs)}`;
+    pathLine.textContent = `Saved to ${result.gifPath}`;
     pathLine.title = result.gifPath;
   }
 
-  if (result && result.sizeBytes > 10 * MB) {
-    sizeBadge.hidden = false;
-    sizeBadge.className = "badge badge-danger";
-    sizeBadge.textContent =
-      `Very large GIF (${formatBytes(result.sizeBytes)}) — many apps and ` +
-      "sites will reject a file this size. Smaller is strongly recommended.";
-  } else if (result && result.sizeBytes > 5 * MB) {
+  if (result && !encoding && result.sizeBytes > 5 * MB) {
+    // A gentle suggestion, with what Make smaller could reach —
+    // not an alarm, and Copy GIF stays right there either way.
     sizeBadge.hidden = false;
     sizeBadge.className = "badge badge-warning";
+    // The estimate is only shown while a smaller option exists;
+    // once exhausted the warning stands without promising one.
+    const estimate = exhausted
+      ? null
+      : `about ~${formatBytes(smallestEstimate(result))}`;
     sizeBadge.textContent =
-      `Large GIF (${formatBytes(result.sizeBytes)}) — consider Smaller ` +
-      "before sharing.";
+      result.sizeBytes > 10 * MB
+        ? `This is a very large GIF for sharing — many apps and sites ` +
+          `won't accept ${formatBytes(result.sizeBytes)}.` +
+          (estimate ? ` Making it smaller could bring it to ${estimate}.` : "")
+        : `That's fairly large for sharing.` +
+          (estimate
+            ? ` If where it's going has a size limit, making it ` +
+              `smaller could bring it to ${estimate}.`
+            : "");
   } else {
     sizeBadge.hidden = true;
     sizeBadge.textContent = "";
@@ -611,16 +984,18 @@ function renderResult(): void {
       track.classList.remove("indeterminate");
       fill.style.width = `${pct}%`;
       track.setAttribute("aria-valuenow", String(pct));
-      label.textContent = `Encoding… ${pct}% (${ui.framesDone}/${ui.framesTotal} frames)`;
+      label.textContent = `${pct}% done (${ui.framesDone} of ${ui.framesTotal} frames)`;
     } else {
       track.classList.add("indeterminate");
       fill.style.width = "";
       track.removeAttribute("aria-valuenow");
       label.textContent =
-        ui.framesDone > 0 ? `Encoding… ${ui.framesDone} frames` : "Encoding…";
+        ui.framesDone > 0 ? `Working… ${ui.framesDone} frames so far` : "Working…";
     }
   }
-  el<HTMLButtonElement>("#cancel-encode").disabled = cancelBusy;
+  const cancelButton = el<HTMLButtonElement>("#cancel-encode");
+  cancelButton.disabled = cancelBusy;
+  cancelButton.textContent = cancelBusy ? "Cancelling…" : "Cancel";
 
   cancelledSection.hidden = encodeStatus !== "cancelled" || encoding;
   el<HTMLButtonElement>("#retry-encode").disabled = resultBusy || encoding || !ui.canRetry;
@@ -633,19 +1008,30 @@ function renderResult(): void {
   retryError.disabled = resultBusy || encoding;
 
   const fileActionDisabled = resultBusy || encoding;
+  // Sub-sections belong to a settled result; encoding (or losing
+  // the take) closes them rather than leaving them stale.
+  if (!result || encoding || exhausted) {
+    smallerOpen = false;
+    if (!result || encoding) deleteConfirmOpen = false;
+  }
   const reexport = el<HTMLButtonElement>("#reexport");
   reexport.hidden = !result;
-  if (result) {
-    reexport.title = smallerLabel(result.quality);
-    reexport.setAttribute("aria-label", smallerLabel(result.quality));
-  }
-  reexport.disabled = fileActionDisabled;
+  // Also disabled while a step is in flight but its encoding
+  // snapshot has not arrived yet (smallerBaseline), and when no
+  // smaller option remains for this GIF.
+  reexport.disabled = fileActionDisabled || !!smallerBaseline || exhausted;
+  if (exhausted) reexport.title = "No smaller option for this GIF";
+  else reexport.removeAttribute("title");
+  reexport.setAttribute("aria-expanded", String(smallerOpen));
+  el<HTMLElement>("#smaller-section").hidden = !smallerOpen || !result || encoding;
+  renderSmallerChoices(result, fileActionDisabled || !!smallerBaseline);
   for (const id of ["#copy-file", "#open-folder"]) {
     const btn = el<HTMLButtonElement>(id);
     btn.hidden = !result;
     btn.disabled = fileActionDisabled;
   }
-  el<HTMLButtonElement>("#copy-file").title = "Copy the GIF file to the clipboard";
+  el<HTMLButtonElement>("#copy-file").title =
+    "Copy the GIF so you can paste it where you want to share it";
   const recordAgain = el<HTMLButtonElement>("#record-again");
   recordAgain.hidden = !hasTake;
   recordAgain.disabled = resultBusy || encoding;
@@ -653,12 +1039,26 @@ function renderResult(): void {
   done.hidden = !hasTake;
   done.disabled = resultBusy || encoding;
   const deleteButton = el<HTMLButtonElement>("#delete-take");
-  deleteButton.hidden = !hasTake;
+  deleteButton.hidden = !hasTake || deleteConfirmOpen;
   deleteButton.disabled = fileActionDisabled;
   // With no GIF written yet this is discarding the kept recording.
-  const deleteWord = result ? "Delete" : "Discard";
-  deleteButton.textContent = deleteArmed ? `Confirm ${deleteWord.toLowerCase()}` : deleteWord;
-  deleteButton.classList.toggle("btn-danger-armed", deleteArmed);
+  deleteButton.textContent = result ? "Delete" : "Discard";
+  const deleteConfirm = el<HTMLElement>("#delete-confirm");
+  deleteConfirm.hidden = !deleteConfirmOpen || !hasTake || encoding;
+  if (deleteConfirmOpen) {
+    el<HTMLParagraphElement>("#delete-confirm-title").textContent = result
+      ? "Delete this GIF?"
+      : "Discard this recording?";
+    el<HTMLParagraphElement>("#delete-confirm-text").textContent = result
+      ? "This permanently deletes the GIF file and its temporary " +
+        "recording. It can't be undone."
+      : "This permanently deletes the kept recording. It can't be undone.";
+    el<HTMLButtonElement>("#delete-confirm-btn").textContent = result
+      ? "Yes, delete"
+      : "Yes, discard";
+    el<HTMLButtonElement>("#delete-confirm-btn").disabled = fileActionDisabled;
+    el<HTMLButtonElement>("#delete-keep").disabled = fileActionDisabled;
+  }
   el<HTMLParagraphElement>("#result-hint").hidden = !result || encoding;
 }
 
@@ -687,7 +1087,13 @@ function renderSettingsFromState(): void {
   const settings = acknowledgedSettings ?? ui.settings;
   const busy = sessionBusy();
   el<HTMLElement>("#settings-lock-note").hidden = !busy;
-  for (const id of ["#save-dir", "#ask-first", "#pause-hotkey", "#stop-hotkey"]) {
+  for (const id of [
+    "#save-dir",
+    "#ask-first",
+    "#click-highlights",
+    "#pause-hotkey",
+    "#stop-hotkey",
+  ]) {
     el<HTMLInputElement>(id).disabled = busy;
   }
   el<HTMLButtonElement>("#save-settings").disabled = busy || settingsSaving;
@@ -696,6 +1102,7 @@ function renderSettingsFromState(): void {
   // text being typed; never clobber unsaved hotkey edits.
   if (gearSaveCount === 0) {
     el<HTMLInputElement>("#ask-first").checked = settings.askFirst;
+    el<HTMLInputElement>("#click-highlights").checked = settings.clickHighlights;
   }
   const folder = el<HTMLInputElement>("#save-dir");
   if (!folderDirty && document.activeElement !== folder) {
@@ -913,14 +1320,12 @@ function queueSettingsSave(patch: SettingsPatch): Promise<void> {
   return result;
 }
 
-function disarmDelete(): void {
-  window.clearTimeout(deleteArmTimer);
-  deleteArmed = false;
-}
-
 async function runResultAction(command: string, successMessage: string): Promise<void> {
   if (resultBusy) return;
-  disarmDelete();
+  deleteConfirmOpen = false;
+  smallerOpen = false;
+  // Any other card action abandons a chained Make smaller.
+  abandonSmallerChain();
   resultBusy = true;
   renderResult();
   try {
@@ -1023,6 +1428,9 @@ function wireEvents(): void {
   );
   el<HTMLButtonElement>("#cancel-encode").addEventListener("click", () => {
     if (cancelBusy) return;
+    // Cancelling drops any chained Make smaller step, but keeps
+    // the baseline so the cancelled settle clears the status.
+    pendingSmallerSteps = 0;
     cancelBusy = true;
     renderResult();
     void invoke("cancel_encode")
@@ -1037,15 +1445,23 @@ function wireEvents(): void {
       });
   });
   const retry = (): void => {
-    void runResultAction("retry_encode", "Retrying encode…");
+    void runResultAction("retry_encode", "Making your GIF…");
   };
   el<HTMLButtonElement>("#retry-encode").addEventListener("click", retry);
   el<HTMLButtonElement>("#retry-encode-error").addEventListener("click", retry);
-  el<HTMLButtonElement>("#reexport").addEventListener("click", () =>
-    void runResultAction("reexport_smaller", "Re-exporting smaller…"),
-  );
+  el<HTMLButtonElement>("#reexport").addEventListener("click", () => {
+    if (resultBusy || ui?.encoding || !ui?.result) return;
+    smallerOpen = !smallerOpen;
+    if (smallerOpen) deleteConfirmOpen = false;
+    renderResult();
+    if (smallerOpen) {
+      el<HTMLDivElement>("#smaller-choices")
+        .querySelector<HTMLButtonElement>("button")
+        ?.focus({ preventScroll: true });
+    }
+  });
   el<HTMLButtonElement>("#copy-file").addEventListener("click", () =>
-    void runResultAction("copy_file", "File copied to the clipboard."),
+    void runResultAction("copy_file", "GIF copied — paste it where you want to share it."),
   );
   el<HTMLButtonElement>("#open-folder").addEventListener("click", () =>
     void runResultAction("open_folder", "Opened the folder containing the GIF."),
@@ -1058,24 +1474,24 @@ function wireEvents(): void {
   );
   el<HTMLButtonElement>("#delete-take").addEventListener("click", () => {
     if (resultBusy || ui?.encoding) return;
-    if (!deleteArmed) {
-      deleteArmed = true;
-      setResultStatus(
-        ui?.result
-          ? "Click Confirm delete to permanently delete this GIF and its recording."
-          : "Click Confirm discard to permanently delete this recording.",
-        "info",
-        true,
-      );
-      renderResult();
-      deleteArmTimer = window.setTimeout(() => {
-        disarmDelete();
-        renderResult();
-      }, 4_000);
-      return;
-    }
-    disarmDelete();
-    void runResultAction("delete_take", "Recording deleted.");
+    deleteConfirmOpen = true;
+    smallerOpen = false;
+    renderResult();
+    // Focus the safe choice; deleting takes a deliberate move.
+    el<HTMLButtonElement>("#delete-keep").focus({ preventScroll: true });
+  });
+  el<HTMLButtonElement>("#delete-keep").addEventListener("click", () => {
+    deleteConfirmOpen = false;
+    renderResult();
+    el<HTMLButtonElement>("#delete-take").focus({ preventScroll: true });
+  });
+  el<HTMLButtonElement>("#delete-confirm-btn").addEventListener("click", () => {
+    if (resultBusy || ui?.encoding) return;
+    deleteConfirmOpen = false;
+    void runResultAction(
+      "delete_take",
+      ui?.result ? "GIF deleted." : "Recording discarded.",
+    );
   });
 
   // Gear sheet: saving options save immediately, one field per
@@ -1126,6 +1542,27 @@ function wireEvents(): void {
     setSettingsStatus("Saving…", "info", true);
     gearSaveCount += 1;
     void queueSettingsSave({ askFirst })
+      .then(() => setSettingsStatus("Saved — applies to the next recording.", "success"))
+      .catch((err) => {
+        setSettingsStatus(`Could not save: ${errorText(err)}`, "error", true);
+        void refreshState();
+      })
+      .finally(() => {
+        gearSaveCount -= 1;
+        renderSettingsFromState();
+      });
+  });
+
+  el<HTMLInputElement>("#click-highlights").addEventListener("change", (event) => {
+    const clickHighlights = (event.target as HTMLInputElement).checked;
+    if (!ui || sessionBusy()) return;
+    if (!runningUnderTauri()) {
+      setSettingsStatus("Browser preview — settings are not saved.", "info", true);
+      return;
+    }
+    setSettingsStatus("Saving…", "info", true);
+    gearSaveCount += 1;
+    void queueSettingsSave({ clickHighlights })
       .then(() => setSettingsStatus("Saved — applies to the next recording.", "success"))
       .catch((err) => {
         setSettingsStatus(`Could not save: ${errorText(err)}`, "error", true);
@@ -1212,9 +1649,12 @@ function wireEvents(): void {
         return;
       }
       event.preventDefault();
-      if (deleteArmed) {
-        disarmDelete();
+      if (deleteConfirmOpen) {
+        // Esc backs out of the inline delete confirm first;
+        // a second Esc collapses the panel.
+        deleteConfirmOpen = false;
         renderResult();
+        el<HTMLButtonElement>("#delete-take").focus({ preventScroll: true });
         return;
       }
       if (recoveryArmed.size > 0) {
@@ -1329,6 +1769,9 @@ async function init(): Promise<void> {
       listen<UiState>("ui-state-changed", (event) => applyState(event.payload)),
       listen<EncodeProgress>("encode-progress", (event) => {
         if (!ui) return;
+        // Progress is evidence a Make smaller step really ran,
+        // even if no full encoding snapshot was seen.
+        if (smallerBaseline) smallerSawEncoding = true;
         ui = {
           ...ui,
           encoding: true,

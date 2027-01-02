@@ -5,7 +5,20 @@ All notable changes to CropLoop are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.0-beta.4] - Unreleased
+## [0.2.0-beta.5] - Unreleased
+
+Encoder rebalance, click highlights and post-process overhaul.
+
+### Added
+- Click highlights: ring at click point in the GIF, gear toggle, on by default.
+- Plain-language result card: size first, Copy GIF primary, Make smaller choices with estimated sizes.
+- Encoding progress inside the expanded toolbar; no separate window.
+
+### Changed
+- Encoder thresholds rebalanced toward beta.3 file sizes at near-beta.4 quality; Small palette doubled for usable quality.
+- Recording size estimate predicts finished GIF size per quality instead of raw spool bytes.
+
+## [0.2.0-beta.4] - 2027-01-01
 
 Expanded toolbar and beta.3 hardware-test fixes. See
 [docs/UI_BETA4.md](docs/UI_BETA4.md).

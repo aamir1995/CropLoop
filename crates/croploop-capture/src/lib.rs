@@ -16,10 +16,12 @@
 //! source-relative ones is the caller's job (M4), using the monitor
 //! rect the backend reports.
 
+mod click;
 mod synthetic;
 #[cfg(windows)]
 mod windows;
 
+pub use click::ClickPoller;
 pub use synthetic::{SyntheticBackend, SyntheticConfig};
 #[cfg(windows)]
 pub use windows::{exclude_window_from_capture, verify_own_window_exclusion, WgcBackend};

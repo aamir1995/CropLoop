@@ -376,6 +376,7 @@ fn settings_json_round_trip_with_escaped_path() {
         fps: 15,
         quality: Quality::Sharp,
         cursor_enabled: false,
+        click_highlights: false,
         save_dir: Some(PathBuf::from(
             "C:\\Users\\a \"quoted\"\\Pictures\\CropLoop\\caf\u{e9}",
         )),
@@ -404,6 +405,12 @@ fn settings_tolerant_parse_and_file_io() {
     assert_eq!(s.fps, 10);
     assert_eq!(s.quality, Quality::Small);
     assert!(s.cursor_enabled);
+    // Click highlights default on, including for settings files
+    // written before the field existed.
+    assert!(s.click_highlights);
+    assert!(Settings::default().click_highlights);
+    let s = Settings::from_json(r#"{"click_highlights": false}"#).unwrap();
+    assert!(!s.click_highlights);
     let s = Settings::from_json(r#"{"fps": 20}"#).unwrap();
     assert_eq!(s.fps, 20);
     for fps in [24, 30] {
@@ -526,8 +533,11 @@ fn encode_spool_file_thin_preserves_duration() {
     )
     .unwrap();
     assert_eq!(full.duration, thin.duration);
-    assert_eq!(thin.frames, 20); // spool frame count
-                                 // Small scales 160x90 by 1/2.
+    assert_eq!(full.frames, 20);
+    // Thinning reports the frames actually selected, so the
+    // result card can recognise the step as progress.
+    assert_eq!(thin.frames, 10);
+    // Small scales 160x90 by 1/2.
     assert_eq!((thin.width, thin.height), (80, 45));
     assert_eq!(gif_dims(&thin.gif_path), (80, 45));
     s.discard_take().unwrap();
@@ -706,4 +716,166 @@ fn settings_validate_rules() {
     assert!(s.validate().is_ok());
     // Version field is written and tolerated on read.
     assert!(Settings::default().to_json().contains("\"version\": 1"));
+}
+
+#[test]
+fn noted_clicks_land_in_spool_overlay_and_encode() {
+    let dir = TempDir::new("clicks");
+    let (mut s, _log) = session(&dir, synthetic(100, None), |_| {});
+    s.start(Region::new(0, 0, 320, 180)).unwrap();
+    pump_n(&mut s, 5); // frames at 0..400 ms
+    s.note_click(160, 90);
+    // Outside the region and (below) while paused: ignored.
+    s.note_click(320, 90);
+    s.note_click(-1, 0);
+    pump_n(&mut s, 5);
+    s.pause().unwrap();
+    s.note_click(10, 10);
+    s.resume().unwrap();
+    pump_n(&mut s, 5);
+    // Click after the last frame, then Stop: finalize flushes it.
+    s.note_click(40, 40);
+    s.stop().unwrap();
+
+    let spool = s.spool_path().unwrap().to_path_buf();
+    let contents = read_spool_file(&spool).unwrap();
+    let clicks: Vec<(u64, (i32, i32))> = contents
+        .frames
+        .iter()
+        .filter(|f| f.overlay.click)
+        .map(|f| (f.pts_cs, f.overlay.cursor.unwrap()))
+        .collect();
+    assert_eq!(clicks.len(), 2, "clicks in spool: {clicks:?}");
+    assert_eq!(clicks[0].1, (160, 90));
+    assert_eq!(clicks[1].1, (40, 40));
+    // Spool timestamps stay monotonic with overlay chunks inline.
+    assert!(contents
+        .frames
+        .windows(2)
+        .all(|w| w[0].pts_cs <= w[1].pts_cs));
+    // The take still encodes (rings composited at encode time).
+    let result = s.encode(&mut |_, _| true).unwrap();
+    assert_eq!(gif_dims(&result.gif_path), (320, 180));
+    assert!(result.size_bytes > 0);
+}
+
+#[test]
+fn click_highlights_disabled_records_no_clicks() {
+    let dir = TempDir::new("clicks-off");
+    let (mut s, _log) = session(&dir, synthetic(100, None), |c| {
+        c.click_highlights = false;
+    });
+    s.start(Region::new(0, 0, 160, 90)).unwrap();
+    pump_n(&mut s, 5);
+    s.note_click(80, 45);
+    pump_n(&mut s, 5);
+    s.stop().unwrap();
+    let contents = read_spool_file(s.spool_path().unwrap()).unwrap();
+    assert!(contents.frames.iter().all(|f| !f.overlay.click));
+    assert_eq!(contents.frames.len(), 10);
+}
+
+#[test]
+fn overlay_chunks_do_not_shift_timing_or_thinning() {
+    // Click overlays between pixel frames are metadata only:
+    // encode duration and frame counts match the same take
+    // without clicks, thinned or not.
+    let dir = TempDir::new("overlay-timing");
+    let (mut s, _log) = session(&dir, synthetic(100, None), |_| {});
+    s.start(Region::new(0, 0, 160, 90)).unwrap();
+    for _ in 0..10 {
+        pump_n(&mut s, 1);
+        s.note_click(80, 45);
+    }
+    pump_n(&mut s, 10);
+    s.stop().unwrap();
+    let spool = s.spool_path().unwrap().to_path_buf();
+    let contents = read_spool_file(&spool).unwrap();
+    assert!(contents.frames.iter().any(|f| f.overlay_only));
+    let full = encode_spool_file(
+        &spool,
+        &dir.path().join("full.gif"),
+        Quality::Small,
+        false,
+        &mut |_, _| true,
+    )
+    .unwrap();
+    let thin = encode_spool_file(
+        &spool,
+        &dir.path().join("thin.gif"),
+        Quality::Small,
+        true,
+        &mut |_, _| true,
+    )
+    .unwrap();
+    assert_eq!(full.frames, 20);
+    assert_eq!(thin.frames, 10);
+    assert_eq!(full.duration, thin.duration);
+    s.discard_take().unwrap();
+}
+
+#[test]
+fn missing_end_recovery_keeps_trailing_click_timestamp() {
+    // Recovered spool with no End chunk: a pixel frame at 0 cs
+    // and a click overlay at 150 cs must recover to 152 cs, not
+    // truncate to the last pixel frame (2 cs) when overlay-only
+    // entries are removed before delay quantization.
+    let dir = TempDir::new("missing-end-click");
+    let spool = dir.path().join("recovered.spool");
+    let region = Region::new(0, 0, 64, 36);
+    {
+        let file = create_spool_file(&spool).unwrap();
+        let mut writer = SpoolWriter::new(file, region).unwrap();
+        let bgra = vec![0x40u8; (64 * 36 * 4) as usize];
+        writer
+            .write_frame(0, &bgra, OverlayMetadata::default())
+            .unwrap();
+        writer
+            .write_overlay(
+                150,
+                OverlayMetadata {
+                    cursor: Some((32, 18)),
+                    click: true,
+                },
+            )
+            .unwrap();
+        // No finish(): the End chunk is missing, as after a crash.
+    }
+    let contents = read_spool_file(&spool).unwrap();
+    assert_eq!(contents.stop_pts_cs, None);
+    assert!(contents.frames.iter().any(|f| f.overlay_only));
+    let result = encode_spool_file(
+        &spool,
+        &dir.path().join("recovered.gif"),
+        Quality::Small,
+        false,
+        &mut |_, _| true,
+    )
+    .unwrap();
+    assert_eq!(result.frames, 1);
+    let secs = result.duration.as_secs_f64();
+    assert!((secs - 1.52).abs() < 0.001, "duration {secs}");
+}
+
+#[test]
+fn overlay_write_failure_stops_capture_and_saves_take() {
+    let dir = TempDir::new("overlay-write-fail");
+    let (mut s, log) = session(&dir, synthetic(100, None), |_| {});
+    s.start(Region::new(0, 0, 160, 90)).unwrap();
+    pump_n(&mut s, 5);
+    s.note_click(80, 45);
+    s.fail_overlay_write = Some("disk full".to_string());
+    // The pump that flushes the click stops capture instead of
+    // erroring repeatedly while recording continues.
+    s.pump(Duration::from_millis(50)).unwrap();
+    assert_eq!(s.state(), SessionState::Encoding);
+    assert!(has_event(&log, |e| matches!(
+        e,
+        SessionEvent::SpoolStop(m) if m.contains("disk full")
+    )));
+    // Further pumps are no-ops and the take so far encodes.
+    s.pump(Duration::from_millis(50)).unwrap();
+    let result = s.encode(&mut |_, _| true).unwrap();
+    assert!(result.frames >= 5);
+    assert_eq!(result.stop_reason, "spool_error");
 }

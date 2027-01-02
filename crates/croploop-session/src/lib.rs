@@ -25,6 +25,7 @@
 //! given at construction. Events are delivered synchronously on
 //! the calling thread.
 
+mod click_highlight;
 mod settings;
 
 #[cfg(test)]
@@ -44,7 +45,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use croploop_capture::{BorderPreference, CaptureBackend, CaptureConfig, CaptureError};
 use croploop_core::timing::{quantize_delays, HoldNewestLimiter};
 use croploop_core::MIN_DELAY_CS;
-use croploop_encode::{DirtyRectEncoder, EncodeError, EncodeFrame, Encoder};
+use croploop_encode::{DirtyRectEncoder, EncodeError, Encoder};
 use croploop_spool::{
     create_spool_file, paths, read_spool_file, OverlayMetadata, SpoolWriter, WriteOutcome,
     DEFAULT_CAP_BYTES,
@@ -77,6 +78,11 @@ pub struct SessionConfig {
     /// (and counted) instead of growing memory without bound.
     pub queue_cap_bytes: usize,
     pub cursor_enabled: bool,
+    /// Record clicks (fed via
+    /// [`RecordSession::note_click`]) as spool overlay metadata
+    /// and composite a ring at each click point into the GIF at
+    /// encode time. Frozen for the take, like every config field.
+    pub click_highlights: bool,
     /// Explicit GIF output path. `None` auto-names the file in
     /// `save_dir` at encode time. Set by the ask-first save
     /// dialog today; an agent/CLI front-end will set it directly,
@@ -95,6 +101,7 @@ impl Default for SessionConfig {
             max_duration: Duration::from_secs(120),
             queue_cap_bytes: 64 * 1024 * 1024,
             cursor_enabled: true,
+            click_highlights: true,
             output_path: None,
         }
     }
@@ -114,6 +121,9 @@ pub enum SessionEvent {
     CapStop,
     /// Capture source went away; the take so far will save.
     SourceLost(String),
+    /// Writing the spool failed (overlay or frame): capture was
+    /// stopped and the take so far will save.
+    SpoolStop(String),
     EncodeProgress {
         frames_done: u64,
         frames_total: u64,
@@ -137,7 +147,10 @@ pub struct TakeResult {
     /// counted — the limiter does not report them, and holding the
     /// newest frame is its normal operation, not a loss).
     pub dropped_frames: u64,
-    /// Frames in the spool the GIF was encoded from.
+    /// Pixel frames selected for the encode, after any thinning
+    /// (overlay-only chunks and click-ring splits excluded), so
+    /// a thinning re-export reports fewer frames than the take
+    /// it came from.
     pub frames: u64,
     pub size_bytes: u64,
     pub quality: Quality,
@@ -353,12 +366,25 @@ pub fn encode_spool_file(
     thin: bool,
     progress: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<TakeResult, SessionError> {
-    let contents = read_spool_file(spool).map_err(|e| SessionError::Spool(e.to_string()))?;
+    let mut contents = read_spool_file(spool).map_err(|e| SessionError::Spool(e.to_string()))?;
+    // Overlay-only chunks carry click metadata, not pixels: they
+    // must not enter delay quantization (each would push later
+    // frames by the minimum delay), thinning parity, or frame
+    // counts. Clicks are collected from every chunk first; the
+    // ring is composited into the pixel frame covering its time.
+    let clicks = click_highlight::collect_clicks(&contents.frames);
+    // Preserve the last recorded timestamp before filtering: a
+    // recovered spool without an End chunk falls back to it for
+    // the stop clock, and a trailing click overlay may be the
+    // latest chunk (a static take whose last event was a click).
+    // Dropping it first would truncate the recovered duration
+    // to the last pixel frame and lose the click's ring.
+    let last_recorded_cs = contents.frames.iter().map(|f| f.pts_cs).max();
+    contents.frames.retain(|f| !f.overlay_only);
     if contents.frames.is_empty() {
         return Err(SessionError::Spool("spool contains no frames".to_string()));
     }
     let (width, height) = (contents.header.region.width, contents.header.region.height);
-    let spool_frames = contents.frames.len() as u64;
 
     let pts_secs: Vec<f64> = contents
         .frames
@@ -367,39 +393,45 @@ pub fn encode_spool_file(
         .collect();
     let stop_secs = match contents.stop_pts_cs {
         Some(stop_cs) => stop_cs as f64 / 100.0,
-        None => pts_secs[pts_secs.len() - 1] + f64::from(MIN_DELAY_CS) / 100.0,
+        None => {
+            let last_cs = last_recorded_cs
+                .unwrap_or_else(|| contents.frames[contents.frames.len() - 1].pts_cs);
+            last_cs as f64 / 100.0 + f64::from(MIN_DELAY_CS) / 100.0
+        }
     };
     let delays = quantize_delays(&pts_secs, stop_secs);
     let total_delay_cs: u64 = delays.iter().map(|&d| u64::from(d)).sum();
 
-    // Build encoder frames, thinning by merging each dropped
-    // frame's delay into the kept frame before it.
-    let mut encode_frames: Vec<EncodeFrame> = Vec::new();
-    if thin && contents.frames.len() > 1 {
-        let mut i = 0;
-        while i < contents.frames.len() {
-            let mut delay = delays[i];
-            if i + 1 < contents.frames.len() {
-                delay += delays[i + 1];
-            }
-            encode_frames.push(EncodeFrame {
-                width,
-                height,
-                delay_cs: delay,
-                bgra: contents.frames[i].bgra.clone(),
-            });
-            i += 2;
-        }
+    // Select encoder frames, thinning by merging each dropped
+    // frame's delay into the kept frame before it. Click rings
+    // are composited afterwards from the spool's overlay
+    // metadata (all frames, before thinning, so a thinned-away
+    // click frame still rings inside the kept frame covering
+    // its moment); with no clicks recorded this is a pass-through.
+    // Frame buffers are moved out of the spool contents, never
+    // cloned: holding the spool and a copy of every selected
+    // frame at once would double the encode peak for nothing.
+    let frame_count = contents.frames.len();
+    let thinning = thin && frame_count > 1;
+    let mut selected: Vec<(u64, u32, Vec<u8>)> = Vec::with_capacity(if thinning {
+        frame_count.div_ceil(2)
     } else {
-        for (frame, &delay) in contents.frames.iter().zip(&delays) {
-            encode_frames.push(EncodeFrame {
-                width,
-                height,
-                delay_cs: delay,
-                bgra: frame.bgra.clone(),
-            });
+        frame_count
+    });
+    for (i, frame) in contents.frames.into_iter().enumerate() {
+        if thinning && i % 2 == 1 {
+            // Thinned away; its delay was merged into the kept
+            // frame before it, and its buffer drops here.
+            continue;
         }
+        let mut delay = delays[i];
+        if thinning && i + 1 < frame_count {
+            delay += delays[i + 1];
+        }
+        selected.push((frame.pts_cs, delay, frame.bgra));
     }
+    let selected_frames = selected.len() as u64;
+    let encode_frames = click_highlight::composite_frames(selected, &clicks, width, height);
     let frames_total = encode_frames.len() as u64;
 
     if let Some(parent) = out.parent() {
@@ -445,7 +477,7 @@ pub fn encode_spool_file(
         height: ((f64::from(height) * scale).round() as u32).max(1),
         duration: Duration::from_millis(total_delay_cs * 10),
         dropped_frames: 0,
-        frames: spool_frames,
+        frames: selected_frames,
         size_bytes: std::fs::metadata(out).map(|m| m.len()).unwrap_or(0),
         quality,
         fps: 0,
@@ -486,7 +518,8 @@ pub fn scan_recovery(dir: &Path) -> Vec<RecoveryOffer> {
         let Ok(contents) = read_spool_file(&path) else {
             continue;
         };
-        if contents.frames.is_empty() {
+        let pixel_frames = contents.frames.iter().filter(|f| !f.overlay_only).count();
+        if pixel_frames == 0 {
             continue;
         }
         let stop_cs = contents.stop_pts_cs.unwrap_or_else(|| {
@@ -495,7 +528,7 @@ pub fn scan_recovery(dir: &Path) -> Vec<RecoveryOffer> {
         offers.push(RecoveryOffer {
             width: contents.header.region.width,
             height: contents.header.region.height,
-            frames: contents.frames.len() as u64,
+            frames: pixel_frames as u64,
             duration: Duration::from_millis(stop_cs * 10),
             clean_end: contents.clean_end,
             truncated: contents.truncated,
@@ -518,6 +551,9 @@ const LIMITER_EPSILON_SECS: f64 = 1e-6;
 enum DrainOutcome {
     Ok,
     CapReached,
+    /// Spool write failed: capture stopped, take finalized to
+    /// Encoding by the drain itself.
+    WriteFailed,
 }
 
 /// One record session over a capture backend `B`. See the crate
@@ -556,6 +592,19 @@ pub struct RecordSession<B: CaptureBackend> {
     pause_started_at: Option<Instant>,
     paused_wall_total: Duration,
     stop_reason: String,
+    /// Clicks noted while recording, waiting to be written to
+    /// the spool as overlay metadata in timestamp order:
+    /// `(pts_cs, x, y)` with region-relative coordinates. A
+    /// click is flushed just before the first frame at or after
+    /// its timestamp (or at finalize), never ahead of a frame
+    /// captured before it, so spool timestamps stay monotonic.
+    pending_clicks: VecDeque<(u64, i32, i32)>,
+    /// Timestamp of the last frame written to the spool; click
+    /// overlay timestamps are clamped to at least this.
+    last_written_pts_cs: Option<u64>,
+    /// Test hook: next overlay write fails with this message.
+    #[cfg(test)]
+    fail_overlay_write: Option<String>,
 }
 
 impl<B: CaptureBackend> RecordSession<B> {
@@ -590,6 +639,10 @@ impl<B: CaptureBackend> RecordSession<B> {
             pause_started_at: None,
             paused_wall_total: Duration::ZERO,
             stop_reason: "user".to_string(),
+            pending_clicks: VecDeque::new(),
+            last_written_pts_cs: None,
+            #[cfg(test)]
+            fail_overlay_write: None,
         }
     }
 
@@ -742,6 +795,8 @@ impl<B: CaptureBackend> RecordSession<B> {
         self.pause_started_at = None;
         self.paused_wall_total = Duration::ZERO;
         self.stop_reason = "user".to_string();
+        self.pending_clicks.clear();
+        self.last_written_pts_cs = None;
         self.queue.clear();
         self.queue_bytes = 0;
         self.limiter = HoldNewestLimiter::new(f64::from(self.config.fps));
@@ -759,6 +814,75 @@ impl<B: CaptureBackend> RecordSession<B> {
             None => region,
         };
         self.backend.set_crop(region);
+    }
+
+    /// Note a click at region-relative `(x, y)` for the click
+    /// highlight. The front-end owns click detection (Windows:
+    /// button polling in the controller loop) and screen-to-region
+    /// conversion against the frame's current position; the
+    /// session owns timing and storage. The timestamp is
+    /// presentation time — paused intervals excluded, exactly
+    /// like frame timestamps — so a ring never ages during a
+    /// pause. Ignored unless recording with highlights enabled
+    /// and the point is inside the take region (a click outside
+    /// the rectangle has nothing to highlight).
+    pub fn note_click(&mut self, x: i32, y: i32) {
+        if self.state != SessionState::Recording || !self.config.click_highlights {
+            return;
+        }
+        let Some(region) = self.take_region else {
+            return;
+        };
+        if x < 0 || y < 0 || x >= region.width as i32 || y >= region.height as i32 {
+            return;
+        }
+        // Wall presentation and backend-pts presentation can skew
+        // by a few ms; the later of the two is the click's place
+        // on the take timeline (flush clamps against written
+        // frames on top of this).
+        let presentation = self.wall_presentation().max(self.last_presentation);
+        let pts_cs = (presentation.as_secs_f64() * 100.0).round() as u64;
+        // Bound the queue against click spam between frames; the
+        // oldest pending ring is the least valuable.
+        const MAX_PENDING_CLICKS: usize = 256;
+        if self.pending_clicks.len() >= MAX_PENDING_CLICKS {
+            self.pending_clicks.pop_front();
+        }
+        self.pending_clicks.push_back((pts_cs, x, y));
+    }
+
+    /// Write pending clicks due at or before `up_to_pts_cs` to
+    /// the spool as overlay chunks, in timestamp order. Before
+    /// the first pixel frame there is no canvas for the reader
+    /// to copy, so due clicks stay pending and attach after it
+    /// (clamped to its timestamp). A click refused at the spool
+    /// cap is dropped — highlights never stop a take.
+    fn flush_clicks(&mut self, up_to_pts_cs: u64) -> Result<(), SessionError> {
+        while let Some(&(pts_cs, x, y)) = self.pending_clicks.front() {
+            if pts_cs > up_to_pts_cs || self.frames_written == 0 {
+                break;
+            }
+            self.pending_clicks.pop_front();
+            #[cfg(test)]
+            if let Some(message) = self.fail_overlay_write.take() {
+                return Err(SessionError::Spool(message));
+            }
+            let clamped = pts_cs
+                .max(self.last_written_pts_cs.unwrap_or(0))
+                .min(up_to_pts_cs.max(self.last_written_pts_cs.unwrap_or(0)));
+            if let Some(writer) = self.writer.as_mut() {
+                writer
+                    .write_overlay(
+                        clamped,
+                        OverlayMetadata {
+                            cursor: Some((x, y)),
+                            click: true,
+                        },
+                    )
+                    .map_err(|e| SessionError::Spool(e.to_string()))?;
+            }
+        }
+        Ok(())
     }
 
     fn enqueue(&mut self, emitted: Vec<(f64, Vec<u8>)>) {
@@ -780,19 +904,38 @@ impl<B: CaptureBackend> RecordSession<B> {
     fn drain_queue(&mut self) -> Result<DrainOutcome, SessionError> {
         while let Some((pts_cs, bgra)) = self.queue.pop_front() {
             self.queue_bytes -= bgra.len();
+            // Clicks due by this frame land in the spool just
+            // before it, at their own timestamps. A spool write
+            // failure (overlay or frame) stops capture and saves
+            // the take so far: continuing would lose frames
+            // silently and error on every pump.
+            if let Err(e) = self.flush_clicks(pts_cs) {
+                return Ok(self.fail_spool_write(e));
+            }
             let (outcome, bytes) = {
-                let writer = self.writer.as_mut().ok_or_else(|| {
-                    SessionError::Spool("spool writer missing while recording".to_string())
-                })?;
-                let outcome = writer
-                    .write_frame(pts_cs, &bgra, OverlayMetadata::default())
-                    .map_err(|e| SessionError::Spool(e.to_string()))?;
+                let Some(writer) = self.writer.as_mut() else {
+                    return Ok(self.fail_spool_write(SessionError::Spool(
+                        "spool writer missing while recording".to_string(),
+                    )));
+                };
+                let outcome = match writer.write_frame(pts_cs, &bgra, OverlayMetadata::default()) {
+                    Ok(outcome) => outcome,
+                    Err(e) => {
+                        return Ok(self.fail_spool_write(SessionError::Spool(e.to_string())));
+                    }
+                };
                 (outcome, writer.bytes_written())
             };
             match outcome {
-                WriteOutcome::Written => self.frames_written += 1,
+                WriteOutcome::Written => {
+                    self.frames_written += 1;
+                    self.last_written_pts_cs =
+                        Some(self.last_written_pts_cs.unwrap_or(0).max(pts_cs));
+                }
                 WriteOutcome::WrittenWarnCap => {
                     self.frames_written += 1;
+                    self.last_written_pts_cs =
+                        Some(self.last_written_pts_cs.unwrap_or(0).max(pts_cs));
                     if !self.cap_warned {
                         self.cap_warned = true;
                         let cap = self.config.spool_cap_bytes;
@@ -812,6 +955,24 @@ impl<B: CaptureBackend> RecordSession<B> {
         Ok(DrainOutcome::Ok)
     }
 
+    /// A spool write failed mid-take: stop capture, finalize the
+    /// take so far into Encoding and report it. The current and
+    /// queued frames are dropped; pending clicks are cleared so
+    /// finalize does not write to the failing spool again.
+    fn fail_spool_write(&mut self, error: SessionError) -> DrainOutcome {
+        self.dropped_frames += 1 + self.queue.len() as u64;
+        self.queue.clear();
+        self.queue_bytes = 0;
+        self.pending_clicks.clear();
+        self.stop_reason = "spool_error".to_string();
+        // Finalize stops the backend and lands in Encoding even
+        // if the End chunk also fails to write.
+        let _ = self.finalize_to_encoding(false);
+        self.emit(SessionEvent::SpoolStop(error.to_string()));
+        self.emit(SessionEvent::StateChanged(SessionState::Encoding));
+        DrainOutcome::WriteFailed
+    }
+
     /// Close the spool and backend, landing in Encoding. Returns
     /// whether the spool cap was hit while flushing. The caller
     /// emits the specific stop event (if any) and StateChanged.
@@ -825,6 +986,18 @@ impl<B: CaptureBackend> RecordSession<B> {
             self.enqueue(emitted);
             capped = matches!(self.drain_queue()?, DrainOutcome::CapReached);
         }
+        // Clicks after the last frame (click, then Stop on a
+        // static screen) still belong in the take: flush them as
+        // overlay chunks before the End chunk. At the cap they
+        // are dropped by the writer, never blocking the save.
+        if self.state == SessionState::Encoding && self.writer.is_none() {
+            // Already finalized by a spool write failure during
+            // the drain above; nothing left to flush or finish.
+            self.pending_clicks.clear();
+            return Ok(capped);
+        }
+        self.flush_clicks(u64::MAX)?;
+        self.pending_clicks.clear();
         let stop_cs = (self.last_presentation.as_secs_f64() * 100.0).round() as u64;
         let finish_result = match self.writer.take() {
             Some(writer) => writer
@@ -850,6 +1023,7 @@ impl<B: CaptureBackend> RecordSession<B> {
                 let _ = std::fs::remove_file(path);
             }
             self.take_region = None;
+            self.pending_clicks.clear();
             self.emit(SessionEvent::Error(message.clone()));
             self.set_state(SessionState::Idle);
             return Err(SessionError::Capture(message));
@@ -913,20 +1087,25 @@ impl<B: CaptureBackend> RecordSession<B> {
                 .limiter
                 .poll(self.last_presentation.as_secs_f64() + LIMITER_EPSILON_SECS);
             self.enqueue(emitted);
-            if matches!(self.drain_queue()?, DrainOutcome::CapReached) {
-                self.stop_reason = "spool_cap".to_string();
-                self.finalize_to_encoding(false)?;
-                self.emit(SessionEvent::CapStop);
-                self.emit(SessionEvent::StateChanged(SessionState::Encoding));
-            } else if self.last_presentation >= self.config.max_duration {
-                self.stop_reason = "safety_stop".to_string();
-                let capped = self.finalize_to_encoding(true)?;
-                self.emit(SessionEvent::SafetyStop);
-                if capped {
+            match self.drain_queue()? {
+                DrainOutcome::WriteFailed => return Ok(()),
+                DrainOutcome::CapReached => {
                     self.stop_reason = "spool_cap".to_string();
+                    self.finalize_to_encoding(false)?;
                     self.emit(SessionEvent::CapStop);
+                    self.emit(SessionEvent::StateChanged(SessionState::Encoding));
                 }
-                self.emit(SessionEvent::StateChanged(SessionState::Encoding));
+                DrainOutcome::Ok if self.last_presentation >= self.config.max_duration => {
+                    self.stop_reason = "safety_stop".to_string();
+                    let capped = self.finalize_to_encoding(true)?;
+                    self.emit(SessionEvent::SafetyStop);
+                    if capped {
+                        self.stop_reason = "spool_cap".to_string();
+                        self.emit(SessionEvent::CapStop);
+                    }
+                    self.emit(SessionEvent::StateChanged(SessionState::Encoding));
+                }
+                DrainOutcome::Ok => {}
             }
             return Ok(());
         };
@@ -946,13 +1125,18 @@ impl<B: CaptureBackend> RecordSession<B> {
             && frame.region.height == take.height
             && frame.bgra.len() == (take.width * take.height * 4) as usize;
         let mut capped = false;
+        let mut write_failed = false;
         if size_ok {
             let emitted = self.limiter.offer(
                 presentation.as_secs_f64() + LIMITER_EPSILON_SECS,
                 frame.bgra,
             );
             self.enqueue(emitted);
-            capped = matches!(self.drain_queue()?, DrainOutcome::CapReached);
+            match self.drain_queue()? {
+                DrainOutcome::CapReached => capped = true,
+                DrainOutcome::WriteFailed => write_failed = true,
+                DrainOutcome::Ok => {}
+            }
         } else {
             // Crop clamped at a monitor edge: the canvas size is
             // fixed for the take, so skip and count it. The
@@ -960,6 +1144,9 @@ impl<B: CaptureBackend> RecordSession<B> {
             self.dropped_frames += 1;
         }
 
+        if write_failed {
+            return Ok(());
+        }
         if capped {
             self.stop_reason = "spool_cap".to_string();
             self.finalize_to_encoding(false)?;
@@ -989,12 +1176,16 @@ impl<B: CaptureBackend> RecordSession<B> {
         self.pause_anchor_pts = self.last_raw_pts;
         let emitted = self.limiter.flush();
         self.enqueue(emitted);
-        if matches!(self.drain_queue()?, DrainOutcome::CapReached) {
-            self.stop_reason = "spool_cap".to_string();
-            self.finalize_to_encoding(false)?;
-            self.emit(SessionEvent::CapStop);
-            self.emit(SessionEvent::StateChanged(SessionState::Encoding));
-            return Ok(());
+        match self.drain_queue()? {
+            DrainOutcome::WriteFailed => return Ok(()),
+            DrainOutcome::CapReached => {
+                self.stop_reason = "spool_cap".to_string();
+                self.finalize_to_encoding(false)?;
+                self.emit(SessionEvent::CapStop);
+                self.emit(SessionEvent::StateChanged(SessionState::Encoding));
+                return Ok(());
+            }
+            DrainOutcome::Ok => {}
         }
         self.pause_started_at = Some(Instant::now());
         self.set_state(SessionState::Paused);
@@ -1048,6 +1239,7 @@ impl<B: CaptureBackend> RecordSession<B> {
             let _ = std::fs::remove_file(path);
         }
         self.take_region = None;
+        self.pending_clicks.clear();
         self.queue.clear();
         self.queue_bytes = 0;
         self.set_state(SessionState::Idle);

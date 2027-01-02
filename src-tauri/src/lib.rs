@@ -35,8 +35,9 @@
 //! Stop and encoding Cancel are not optimistic — this app
 //! answers with `set_toolbar_state(Encoding)` (or the settled
 //! state) and pushes encoding progress to the toolbar. While
-//! recording, elapsed seconds and a spool-based size estimate
-//! are pushed to the toolbar/rectangle about once a second.
+//! recording, elapsed seconds and a predicted-final size
+//! estimate are pushed to the toolbar/rectangle about once a
+//! second.
 //!
 //! Persisted shell state the session settings format does not
 //! carry (region, toolbar position, capture mode, delayed
@@ -557,6 +558,7 @@ pub struct SettingsInfo {
     pub fps: u32,
     pub quality: String,
     pub cursor_enabled: bool,
+    pub click_highlights: bool,
     pub save_dir: Option<String>,
     pub pause_hotkey: String,
     pub stop_hotkey: String,
@@ -570,6 +572,7 @@ impl From<&Settings> for SettingsInfo {
             fps: s.fps,
             quality: quality_name(s.quality).to_string(),
             cursor_enabled: s.cursor_enabled,
+            click_highlights: s.click_highlights,
             save_dir: s
                 .save_dir
                 .as_ref()
@@ -600,6 +603,8 @@ pub struct SettingsPatch {
     pub quality: Option<String>,
     #[serde(default)]
     pub cursor_enabled: Option<bool>,
+    #[serde(default)]
+    pub click_highlights: Option<bool>,
     /// Outer `None`: field absent, keep the current folder.
     /// `Some(None)`: explicit JSON null, clear back to the
     /// default folder. `Some(Some(dir))`: set the folder.
@@ -625,7 +630,8 @@ where
 }
 
 /// The gear panel's view of a settings patch: only the fields
-/// that surface owns (save folder, ask-first, hotkeys). The
+/// that surface owns (save folder, ask-first, click highlights,
+/// hotkeys). The
 /// toolbar's fps/quality/cursor are not deserialisable here at
 /// all (`deny_unknown_fields`), so a gear-sheet save built on a
 /// stale snapshot cannot carry — let alone revert — a newer
@@ -643,6 +649,8 @@ pub struct GearSettingsPatch {
     pub stop_hotkey: Option<String>,
     #[serde(default)]
     pub ask_first: Option<bool>,
+    #[serde(default)]
+    pub click_highlights: Option<bool>,
 }
 
 impl From<GearSettingsPatch> for SettingsPatch {
@@ -652,6 +660,7 @@ impl From<GearSettingsPatch> for SettingsPatch {
             pause_hotkey: patch.pause_hotkey,
             stop_hotkey: patch.stop_hotkey,
             ask_first: patch.ask_first,
+            click_highlights: patch.click_highlights,
             ..Self::default()
         }
     }
@@ -682,6 +691,9 @@ impl SettingsPatch {
         }
         if let Some(ask_first) = self.ask_first {
             info.ask_first = ask_first;
+        }
+        if let Some(click_highlights) = self.click_highlights {
+            info.click_highlights = click_highlights;
         }
     }
 }
@@ -1053,6 +1065,12 @@ fn allow_gif_asset(app: &AppHandle, gif_path: &Path) {
             eprintln!("croploop: asset scope allow_directory failed: {e}");
         }
     }
+}
+
+/// Predicted finished-GIF size from spool bytes, using the
+/// encoder's measured per-quality ratio; toolbar labels `~`.
+fn predicted_final_size(quality: Quality, spool_bytes: u64) -> u64 {
+    quality.predicted_gif_bytes(spool_bytes)
 }
 
 /// Expanded-panel height in logical px (all views share it, so
@@ -1624,6 +1642,11 @@ struct Controller {
     /// (Windows, not `--settings`).
     want_frame: bool,
     hotkeys: Option<win::HotkeyControl>,
+    /// Click-highlight button polling (Windows; a no-op poller
+    /// elsewhere). Polled in the controller loop while recording
+    /// and re-seeded at record start/resume so the Record/Resume
+    /// click itself never becomes a highlight.
+    click_poller: croploop_capture::ClickPoller,
     /// Frame was closed while a take/result existed: quit once the
     /// webview is closed instead of lingering invisibly.
     quit_after_result_close: bool,
@@ -1775,11 +1798,12 @@ impl Controller {
         publish_ui_state(&self.app, &self.snapshot);
     }
 
-    /// Push elapsed seconds + spool-based size estimate to the
-    /// toolbar/rectangle, about once a second while recording
-    /// (and once on pause, frozen). The estimate is the spool
-    /// size so far, labelled approximate in the toolbar; the
-    /// finished GIF is usually smaller.
+    /// Push elapsed seconds + predicted-final size estimate to
+    /// the toolbar/rectangle, about once a second while
+    /// recording (and once on pause, frozen). The raw spool
+    /// overstates the finished GIF by roughly half, so the
+    /// toolbar shows the prediction (labelled `~` there), not
+    /// the spool bytes.
     fn push_toolbar_clock(&mut self) {
         self.last_toolbar_push = Instant::now();
         let Some(frame) = &self.frame else { return };
@@ -1795,7 +1819,7 @@ impl Controller {
             .and_then(|session| session.spool_path().map(Path::to_path_buf))
             .or_else(|| self.last_spool.clone())
             .and_then(|spool| std::fs::metadata(spool).ok())
-            .map(|metadata| metadata.len());
+            .map(|metadata| predicted_final_size(self.settings.quality, metadata.len()));
         frame.set_size_estimate(estimate);
     }
 
@@ -1888,6 +1912,26 @@ impl Controller {
             }
             if let Some(message) = self.pending_pump_error.take() {
                 self.report_error(&message);
+            }
+            // Click highlights: poll the mouse buttons once per
+            // loop (~16-32 ms while recording) and feed fresh
+            // presses to the session in region-relative
+            // coordinates. Only while actually recording — clicks
+            // during pause are not part of the take — and only
+            // when the take started with highlights on (the
+            // session config is frozen for the take). The session
+            // timestamps and bounds-checks the point.
+            if self.phase == Phase::Recording
+                && self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.config().click_highlights)
+            {
+                if let Some((screen_x, screen_y)) = self.click_poller.poll() {
+                    if let (Some(region), Some(session)) = (self.last_region, &mut self.session) {
+                        session.note_click(screen_x - region.x, screen_y - region.y);
+                    }
+                }
             }
             // Toolbar/rectangle clock + size estimate: ~1/s
             // while recording. Paused is excluded: the clock is
@@ -2723,6 +2767,7 @@ impl Controller {
             save_dir,
             spool_dir: self.spool_dir.clone(),
             cursor_enabled: self.settings.cursor_enabled,
+            click_highlights: self.settings.click_highlights,
             ..SessionConfig::default()
         };
         let event_tx = self.tx.clone();
@@ -2788,6 +2833,9 @@ impl Controller {
             frame.set_selection_visible(true);
         }
         self.push_toolbar_clock();
+        // The Record click may still be held; seed the poller so
+        // it is not the take's first highlight.
+        self.click_poller.reset();
         self.start_hotkeys();
     }
 
@@ -2831,6 +2879,7 @@ impl Controller {
                     self.phase = Phase::Recording;
                     self.frame_set_toolbar_state(ToolbarState::Recording);
                     self.push_toolbar_clock();
+                    self.click_poller.reset();
                 }
                 Err(e) => {
                     self.report_error(&format!("resume failed: {e}"));
@@ -3185,6 +3234,14 @@ impl Controller {
             SessionEvent::SourceLost(message) => {
                 self.report_error(&format!(
                     "capture source lost ({message}); saving the take so far"
+                ));
+                if matches!(self.phase, Phase::Recording | Phase::Paused) {
+                    self.begin_encode();
+                }
+            }
+            SessionEvent::SpoolStop(message) => {
+                self.report_error(&format!(
+                    "recording stopped ({message}); saving the take so far"
                 ));
                 if matches!(self.phase, Phase::Recording | Phase::Paused) {
                     self.begin_encode();
@@ -3636,6 +3693,7 @@ impl Controller {
             fps: info.fps,
             quality,
             cursor_enabled: info.cursor_enabled,
+            click_highlights: info.click_highlights,
             save_dir: info
                 .save_dir
                 .as_deref()
@@ -4488,10 +4546,11 @@ fn diagnostics_text(shared: &Shared) -> String {
     out.push_str(&format!("capture source: {}\n", snap.source_summary));
     out.push_str(&format!("capture border: {}\n", snap.border_status));
     out.push_str(&format!(
-        "settings: fps={}, quality={}, cursor={}, ask_first={}, pause_hotkey={}, stop_hotkey={}\n",
+        "settings: fps={}, quality={}, cursor={}, click_highlights={}, ask_first={}, pause_hotkey={}, stop_hotkey={}\n",
         settings.fps,
         settings.quality,
         settings.cursor_enabled,
+        settings.click_highlights,
         settings.ask_first,
         settings.pause_hotkey,
         settings.stop_hotkey,
@@ -4746,6 +4805,7 @@ pub fn run() {
                 frame_alive_flag: frame_alive,
                 want_frame,
                 hotkeys: None,
+                click_poller: croploop_capture::ClickPoller::new(),
                 quit_after_result_close: false,
                 last_spool: None,
                 last_result: None,
@@ -4873,6 +4933,19 @@ mod tests {
         assert_eq!(placed.y, 12 + 44 + 6);
         assert_eq!(placed.height, 540);
         assert!(placed.y + placed.height <= 1040);
+    }
+
+    #[test]
+    fn predicted_final_size_uses_quality_ratio() {
+        assert_eq!(predicted_final_size(Quality::Balanced, 0), 0);
+        assert_eq!(
+            predicted_final_size(Quality::Balanced, 10_000_000),
+            3_500_000
+        );
+        assert!(
+            predicted_final_size(Quality::Small, 10_000_000)
+                < predicted_final_size(Quality::Sharp, 10_000_000)
+        );
     }
 
     #[test]
@@ -5198,12 +5271,15 @@ mod tests {
             ..Settings::default()
         };
         let mut info = SettingsInfo::from(&current);
-        let patch: GearSettingsPatch =
-            serde_json::from_str(r#"{"pauseHotkey":"Ctrl+Shift+P","stopHotkey":"Ctrl+Shift+S"}"#)
-                .unwrap();
+        let patch: GearSettingsPatch = serde_json::from_str(
+            r#"{"pauseHotkey":"Ctrl+Shift+P","stopHotkey":"Ctrl+Shift+S","clickHighlights":false}"#,
+        )
+        .unwrap();
         SettingsPatch::from(patch).apply_to(&mut info);
         assert_eq!(info.pause_hotkey, "Ctrl+Shift+P");
         assert_eq!(info.stop_hotkey, "Ctrl+Shift+S");
+        // Click highlights are gear-owned and default on.
+        assert!(!info.click_highlights);
         assert_eq!(info.fps, 20);
         assert_eq!(info.quality, "Sharp");
         assert!(!info.cursor_enabled);

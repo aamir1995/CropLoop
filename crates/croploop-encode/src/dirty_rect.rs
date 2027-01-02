@@ -954,4 +954,213 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn small_preset_keeps_colour_rich_ui_text_readable() {
+        // Regression (beta.4 hardware test): Small was unusable
+        // on UI/text content even after its change threshold was
+        // cut, because its 63-colour base palette merged the
+        // many exact colours a colour-rich editor/dashboard
+        // uses (syntax highlighting, tags, status colours); the
+        // fix doubled the base palette to 127 usable colours.
+        // The busy-content size-ordering test cannot see this
+        // (busy content keeps the 63-colour palette on purpose),
+        // and the pinned-settings test only checks constants,
+        // so pin the decoded result here instead: ink pixels
+        // must survive Small encoding close to their source
+        // colour, and a subtle selection/hover brightening
+        // must actually be redrawn rather than suppressed as
+        // ghosting. The colour count is amplified for a tiny
+        // fixture (96 ink colours, where a real UI clip has
+        // hundreds to thousands of distinct colours), so the
+        // 63-vs-127 palette gap is decisive at 640x400 instead
+        // of needing a full-size benchmark clip.
+        const W: usize = 320; // output width: Small halves 640
+        const H: usize = 200; // output height: Small halves 400
+        const ROWS: usize = 12;
+        const WORDS_PER_ROW: usize = 8;
+        const SELECTED_ROW: usize = 5;
+
+        // 96 deterministic ink colours on a coarse RGB grid
+        // (spacing 40-56 per channel), all on the quantisation
+        // grid so palette merging, not quantisation, is what
+        // the assertions measure.
+        let accent = |idx: usize| -> [u8; 3] {
+            [
+                [18, 74, 130, 186][idx % 4],
+                [18, 74, 130, 186][(idx / 4) % 4],
+                [18, 58, 98, 138, 178, 218][idx / 16],
+            ]
+        };
+        let ink_colours: std::collections::HashSet<[u8; 3]> =
+            (0..ROWS * WORDS_PER_ROW).map(accent).collect();
+        assert_eq!(ink_colours.len(), 96);
+
+        fn fill(px: &mut [[u8; 3]], x: usize, y: usize, w: usize, h: usize, colour: [u8; 3]) {
+            for row in y..y + h {
+                for col in x..x + w {
+                    px[row * W + col] = colour;
+                }
+            }
+        }
+
+        // One editor/dashboard-like scene at output resolution;
+        // `selection` is the selected row's background, which
+        // brightens by 16 levels between the two frames (the
+        // smallest quantised step above Small's threshold, so
+        // a threshold raised back to the ghosting beta.3 value
+        // of 16 leaves it stale).
+        let scene = |selection: [u8; 3]| -> Vec<[u8; 3]> {
+            let mut px = vec![[242, 242, 242]; W * H];
+            // Header bar with title text bars.
+            fill(&mut px, 0, 0, W, 24, [30, 34, 42]);
+            for i in 0..6 {
+                fill(&mut px, 12 + i * 18, 9, 12, 6, [254, 254, 254]);
+            }
+            // Sidebar with menu rows.
+            fill(&mut px, 0, 24, 56, H - 24, [226, 230, 234]);
+            for i in 0..9 {
+                let y = 36 + i * 16;
+                fill(&mut px, 8, y, 8, 8, accent(i * 11 % 96));
+                let bar = if i == 2 {
+                    [58, 98, 178]
+                } else if i % 2 == 0 {
+                    [102, 106, 114]
+                } else {
+                    [162, 166, 174]
+                };
+                fill(&mut px, 22, y + 1, 26 - (i % 3) * 5, 6, bar);
+            }
+            // Text rows: each word is glyph-like strokes plus an
+            // underline in its own ink colour.
+            for row in 0..ROWS {
+                let y = 32 + row * 13;
+                let bg = if row == SELECTED_ROW {
+                    selection
+                } else if row % 2 == 0 {
+                    [254, 254, 254]
+                } else {
+                    [234, 238, 242]
+                };
+                fill(&mut px, 64, y, 248, 13, bg);
+                for slot in 0..WORDS_PER_ROW {
+                    let idx = row * WORDS_PER_ROW + slot;
+                    let colour = accent(idx);
+                    let x = 68 + slot * 30;
+                    let hash = (idx as u32).wrapping_mul(2_654_435_761);
+                    for cell in 0..6 {
+                        if cell == 0 || cell == 3 || (hash >> cell) & 1 == 1 {
+                            fill(&mut px, x + cell * 4, y + 3, 3, 7, colour);
+                        }
+                        if (hash >> (8 + cell)) & 1 == 1 {
+                            fill(&mut px, x + cell * 4, y + 3, 4, 2, colour);
+                        }
+                    }
+                    fill(
+                        &mut px,
+                        x,
+                        y + 11,
+                        12 + (hash >> 16) as usize % 12,
+                        2,
+                        colour,
+                    );
+                }
+            }
+            px
+        };
+
+        let scenes = [scene([206, 206, 206]), scene([222, 222, 222])];
+        // Source frames are the scene at 2x, so Small's box
+        // downscale reproduces the scene exactly and the only
+        // error left is palette/threshold error.
+        let frames: Vec<EncodeFrame> = scenes
+            .iter()
+            .map(|scene| {
+                let mut bgra = Vec::with_capacity(W * 2 * H * 2 * 4);
+                for y in 0..H {
+                    for _ in 0..2 {
+                        for x in 0..W {
+                            let rgb = scene[y * W + x];
+                            for _ in 0..2 {
+                                bgra.extend_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
+                            }
+                        }
+                    }
+                }
+                EncodeFrame {
+                    width: (W * 2) as u32,
+                    height: (H * 2) as u32,
+                    delay_cs: 10,
+                    bgra,
+                }
+            })
+            .collect();
+
+        let grid = QuantGrid::new(Quality::Small.settings().quant_step).unwrap();
+        let expected: Vec<Vec<[u8; 3]>> = scenes
+            .iter()
+            .map(|scene| scene.iter().map(|&rgb| grid.quantize(rgb)).collect())
+            .collect();
+        let selected_y = 32 + SELECTED_ROW * 13;
+
+        // (mean absolute error, fraction of pixels within 8
+        // levels per channel) over the pixels `mask` selects,
+        // across both decoded frames.
+        let measure = |gif: &[u8], mask: &dyn Fn(usize, usize) -> bool| -> (f64, f64) {
+            let decoded = decode_composited(gif);
+            assert!(
+                (1..=2).contains(&decoded.len()),
+                "expected one or two written frames, got {}",
+                decoded.len()
+            );
+            assert_eq!(decoded[0].len(), W * H, "Small halves the region");
+            // A coalesced second frame means the first frame is
+            // still displayed at that point; measure it as such
+            // so a suppressed change reports as stale pixels
+            // rather than a missing frame.
+            let displayed = [&decoded[0], decoded.last().unwrap()];
+            let (mut err, mut within, mut n) = (0f64, 0usize, 0usize);
+            for (shown, want) in displayed.iter().zip(&expected) {
+                for (i, (&shown_px, &want_px)) in shown.iter().zip(want).enumerate() {
+                    if !mask(i % W, i / W) {
+                        continue;
+                    }
+                    let d = [0, 1, 2]
+                        .map(|c| (i32::from(shown_px[c]) - i32::from(want_px[c])).unsigned_abs());
+                    err += d.iter().sum::<u32>() as f64 / 3.0;
+                    within += usize::from(d.iter().all(|&v| v <= 8));
+                    n += 1;
+                }
+            }
+            assert!(n > 1_000, "mask covers a real region, got {n} px");
+            (err / n as f64, within as f64 / n as f64)
+        };
+        let ink_mask = |x: usize, y: usize| ink_colours.contains(&scenes[0][y * W + x]);
+        let selection_mask = |x: usize, y: usize| {
+            (64..312).contains(&x) && (selected_y..selected_y + 13).contains(&y) && !ink_mask(x, y)
+        };
+
+        let (out, _, _) = encode(frames, Quality::Small);
+        let (ink_err, ink_within) = measure(&out, &ink_mask);
+        let (sel_err, sel_within) = measure(&out, &selection_mask);
+        // Floors sit well between the current exact result
+        // (0 mean error, 100% within 8 on both masks) and the
+        // regressions: the beta.4 palette measures ~6.4 mean /
+        // 27% within 8 on ink, and a threshold of 16 leaves
+        // the selection at 8.0 mean / 50% within 8. Legitimate
+        // palette tuning has room; reverting either knob does
+        // not.
+        assert!(
+            ink_err <= 2.0 && ink_within >= 0.90,
+            "Small ink colours merged: mean error {ink_err:.2}, \
+             {:.1}% within 8 levels (palette too small for UI text?)",
+            ink_within * 100.0
+        );
+        assert!(
+            sel_err <= 2.0 && sel_within >= 0.90,
+            "Small selection change left stale: mean error {sel_err:.2}, \
+             {:.1}% within 8 levels (change threshold too high?)",
+            sel_within * 100.0
+        );
+    }
 }

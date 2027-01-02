@@ -22,6 +22,11 @@ pub struct Settings {
     pub fps: u32,
     pub quality: Quality,
     pub cursor_enabled: bool,
+    /// Composite an expanding ring at each click point into the
+    /// GIF at encode time (clicks are stored as spool overlay
+    /// metadata while recording). Default on; absent in older
+    /// settings files -> on.
+    pub click_highlights: bool,
     /// `None` means "use the platform default save folder".
     pub save_dir: Option<PathBuf>,
     pub pause_hotkey: String,
@@ -40,6 +45,7 @@ impl Default for Settings {
             fps: 10,
             quality: Quality::Balanced,
             cursor_enabled: true,
+            click_highlights: true,
             save_dir: None,
             pause_hotkey: "Ctrl+Alt+Shift+P".to_string(),
             stop_hotkey: "Ctrl+Alt+Shift+S".to_string(),
@@ -97,6 +103,10 @@ impl Settings {
             quality_name(self.quality)
         ));
         s.push_str(&format!("  \"cursor_enabled\": {},\n", self.cursor_enabled));
+        s.push_str(&format!(
+            "  \"click_highlights\": {},\n",
+            self.click_highlights
+        ));
         s.push_str("  \"save_dir\": ");
         match &self.save_dir {
             Some(dir) => escape_json_string(&dir.to_string_lossy(), &mut s),
@@ -144,6 +154,7 @@ impl Settings {
                     }
                 }
                 ("cursor_enabled", Json::Bool(b)) => settings.cursor_enabled = *b,
+                ("click_highlights", Json::Bool(b)) => settings.click_highlights = *b,
                 ("save_dir", Json::Str(s)) if !s.is_empty() => {
                     settings.save_dir = Some(PathBuf::from(s));
                 }

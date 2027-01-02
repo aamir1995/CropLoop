@@ -67,9 +67,10 @@ pub struct EncoderSettings {
     /// `perceptual_threshold`. A non-zero threshold still leaves a
     /// visible contour where suppressed pixels meet redrawn ones
     /// (ghosting/shading behind moving content, seen on hardware
-    /// in every preset at the old values), so the presets keep it
-    /// small and Sharp sets it to 0: every changed pixel redraws
-    /// and nothing stale can remain on screen.
+    /// in every preset at the beta.3 values), so the presets keep
+    /// it small; Sharp's 3 bounds any stale pixel to a perceptual
+    /// difference of 3, below a visible contour, and measured
+    /// essentially the beta.4 (threshold 0) PSNR at beta.3 sizes.
     pub change_threshold: u8,
     /// Change-threshold metric. `false`: the largest single-channel
     /// difference must exceed the threshold — right for UI content,
@@ -107,27 +108,42 @@ pub struct EncoderSettings {
 
 impl Quality {
     /// Preset settings. Trade-offs are honest and monotonic: Small
-    /// gives up resolution, colours and frame rate; Sharp keeps
-    /// full resolution/rate and near-lossless colour, paying in
-    /// bytes on motion content. Balanced is the default for
-    /// sharing: full resolution (text stays crisp), UI-like content
-    /// encoded as before, and video-like content switched to the
-    /// busy knobs (63-entry palette, perceptual threshold 10,
-    /// 12 fps cap) which roughly halve motion files. Sharp has no
-    /// change threshold at all, so it cannot ghost. See
-    /// docs/ENCODER.md for measured sizes.
+    /// gives up resolution and frame rate; Sharp keeps full
+    /// resolution/rate and near-lossless colour, paying in bytes
+    /// on motion content. Balanced is the default for sharing:
+    /// full resolution (text stays crisp), UI-like content encoded
+    /// as before, and video-like content switched to the busy
+    /// knobs (63-entry palette, perceptual threshold 14, 12 fps
+    /// cap) which roughly halve motion files.
+    ///
+    /// Beta.5 rebalance: beta.3 thresholds (Sharp 5, Balanced
+    /// 8/18, Small 16/20) ghosted on hardware; beta.4 (0, 4/10,
+    /// 8/12) fixed quality but grew busy Balanced files 13–15%
+    /// and Small was still unusable, which pointed at its palette
+    /// rather than its threshold. The values below sit between:
+    /// measured sizes are at or near beta.3 on most clips with
+    /// beta.4 PSNR, and Small's base palette doubles to 127
+    /// usable colours (busy content keeps 63, where the larger
+    /// palette measured +30% size). See docs/ENCODER.md for the
+    /// beta.3/beta.4/beta.5 table.
     pub fn settings(&self) -> EncoderSettings {
         match self {
             Quality::Small => EncoderSettings {
                 // 1920x1080 -> 960x540.
                 scale: 0.5,
-                max_colors: 64,
+                // 127 usable colours for UI-like content: at 63
+                // Small read as unusable on hardware even after
+                // the beta.4 threshold cut, and doubling the base
+                // palette measured +0.3–0.9 dB on UI/docs clips
+                // for +10–13% size. Busy content keeps 63, where
+                // 127 measured +29–33% size.
+                max_colors: 128,
                 quant_step: 4,
-                change_threshold: 8,
+                change_threshold: 12,
                 perceptual_threshold: true,
                 adaptive_palette: true,
                 busy_max_colors: 64,
-                busy_change_threshold: 12,
+                busy_change_threshold: 16,
                 busy_max_fps: 8,
                 max_fps: 10,
             },
@@ -139,7 +155,7 @@ impl Quality {
                 perceptual_threshold: false,
                 adaptive_palette: true,
                 busy_max_colors: 64,
-                busy_change_threshold: 10,
+                busy_change_threshold: 14,
                 busy_max_fps: 12,
                 max_fps: 15,
             },
@@ -147,14 +163,15 @@ impl Quality {
                 scale: 1.0,
                 max_colors: 256,
                 quant_step: 4,
-                // No suppression: a threshold contour behind
-                // moving content reads as ghosting, and Sharp is
-                // the preset that must not ghost.
-                change_threshold: 0,
+                // 3, between beta.3's ghosting 5 and beta.4's 0:
+                // beta.4 PSNR at beta.3 sizes on the benchmark,
+                // and any stale pixel is bounded to a perceptual
+                // difference of 3.
+                change_threshold: 3,
                 perceptual_threshold: true,
                 adaptive_palette: false,
                 busy_max_colors: 256,
-                busy_change_threshold: 0,
+                busy_change_threshold: 3,
                 busy_max_fps: 30,
                 max_fps: 30,
             },
@@ -169,6 +186,34 @@ impl Quality {
     /// Maximum palette entries including the transparent index.
     pub fn max_colors(&self) -> u16 {
         self.settings().max_colors
+    }
+
+    /// Predicted final GIF size as a fraction of spool bytes,
+    /// calibrated on the encoder benchmark (geometric mean of
+    /// GIF/spool across the six benchmark clips at the beta.5
+    /// settings; see docs/ENCODER.md). This is a rough estimate
+    /// for the while-recording size label, not a promise: the
+    /// measured per-clip ratio spans roughly 0.01–0.53 (Small),
+    /// 0.09–2.0 (Balanced) and 0.30–2.6 (Sharp), because the
+    /// lossless spool compresses flat UI far better than GIF
+    /// does, while lossy preset thinning/palette cuts busy
+    /// content far below its spool. Capture frame rate moves it
+    /// too: recording faster than the preset cap grows the spool
+    /// without growing the GIF. Label it approximate in the UI.
+    pub fn predicted_gif_ratio(&self) -> f64 {
+        match self {
+            Quality::Small => 0.10,
+            Quality::Balanced => 0.35,
+            Quality::Sharp => 0.62,
+        }
+    }
+
+    /// Predicted final GIF bytes from spool bytes so far, using
+    /// [`Quality::predicted_gif_ratio`] (always below 1, so the
+    /// prediction never exceeds the spool size and cannot
+    /// overflow).
+    pub fn predicted_gif_bytes(&self, spool_bytes: u64) -> u64 {
+        (spool_bytes as f64 * self.predicted_gif_ratio()).round() as u64
     }
 }
 
@@ -263,6 +308,43 @@ mod tests {
         assert_eq!(Quality::default(), Quality::Balanced);
         assert_eq!(Quality::Small.scale(), s.scale);
         assert_eq!(Quality::Sharp.max_colors(), 256);
+    }
+
+    #[test]
+    fn beta5_preset_thresholds_and_small_palette_are_pinned() {
+        // The beta.5 rebalance is a measured compromise between
+        // beta.3 (ghosting, right sizes) and beta.4 (clean,
+        // larger, Small unusable); pin the exact knobs so a
+        // casual tweak has to re-run the benchmark table in
+        // docs/ENCODER.md instead of drifting silently.
+        let (s, b, sh) = (
+            Quality::Small.settings(),
+            Quality::Balanced.settings(),
+            Quality::Sharp.settings(),
+        );
+        assert_eq!((sh.change_threshold, sh.busy_change_threshold), (3, 3));
+        assert_eq!((b.change_threshold, b.busy_change_threshold), (4, 14));
+        assert_eq!((s.change_threshold, s.busy_change_threshold), (12, 16));
+        // Small usability fix: doubled base palette, busy kept.
+        assert_eq!((s.max_colors, s.busy_max_colors), (128, 64));
+        assert_eq!(s.scale, 0.5);
+    }
+
+    #[test]
+    fn predicted_gif_bytes_scales_with_preset() {
+        // Calibrated ratios (docs/ENCODER.md): monotonic in
+        // preset, linear in spool bytes, and zero spool
+        // predicts zero.
+        let spool = 10_000_000u64;
+        assert_eq!(Quality::Small.predicted_gif_bytes(spool), 1_000_000);
+        assert_eq!(Quality::Balanced.predicted_gif_bytes(spool), 3_500_000);
+        assert_eq!(Quality::Sharp.predicted_gif_bytes(spool), 6_200_000);
+        assert_eq!(Quality::Balanced.predicted_gif_bytes(0), 0);
+        assert!(Quality::Sharp.predicted_gif_bytes(u64::MAX) < u64::MAX);
+        assert!(
+            Quality::Small.predicted_gif_ratio() < Quality::Balanced.predicted_gif_ratio()
+                && Quality::Balanced.predicted_gif_ratio() < Quality::Sharp.predicted_gif_ratio()
+        );
     }
 
     #[test]
