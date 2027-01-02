@@ -98,7 +98,11 @@ pub struct EncoderSettings {
     /// (weighted RMS) metric: busy content is exactly where grain
     /// and chroma churn make the max-channel metric wasteful.
     pub busy_change_threshold: u8,
-    /// Frame-rate cap for busy content.
+    /// Frame-rate cap for busy content, calibrated at capture
+    /// rates of 10 fps and above. Below that rate the encoder
+    /// scales the cap down in proportion (floored at half), so
+    /// a 5 fps capture thins Small busy content to 3 fps rather
+    /// than not thinning it at all; see `dirty_rect`.
     pub busy_max_fps: u32,
     /// Frame-rate cap: frames above this rate are thinned (delay
     /// merged into the previous kept frame, total duration and the
@@ -133,7 +137,16 @@ impl Quality {
     /// 7,359 KiB at 34.3 vs 32.3 dB (the 127-colour busy palette
     /// beats Balanced's 63 on quality; the 6 fps busy cap is
     /// what keeps the file smaller despite it — at 8 fps busy
-    /// Small measured *larger* than Balanced on mixed1080). A
+    /// Small measured *larger* than Balanced on mixed1080).
+    /// The cap is proportional at low capture rates: at the
+    /// lowest offered rate, 5 fps, an unscaled 6 fps cap would
+    /// not thin at all and the larger busy palette made Small
+    /// larger than Balanced there too (573,915 vs 459,511
+    /// bytes on the busy fixture), so below a 10 fps capture
+    /// the busy cap scales down with the capture rate (3 fps
+    /// at 5 fps capture, 355,361 bytes on that fixture),
+    /// keeping the palette/threshold floor at every offered
+    /// rate. A
     /// 128-colour base palette was measured and rejected for the
     /// preset: it saved a further ~9–11% on UI clips but cost
     /// ~2 dB; it is used by [`MakeSmallerMode::Gentle`] instead,
@@ -276,7 +289,10 @@ impl Quality {
 pub enum MakeSmallerMode {
     /// Same dimensions, same quality look, meaningfully smaller
     /// than Balanced/Sharp: 128-colour palette (base and busy),
-    /// thresholds 6/10, frame-rate caps 8 fps / 5 busy. The
+    /// thresholds 6/10, frame-rate caps 8 fps / 5 busy (the
+    /// busy cap scales down at low capture rates like Small's:
+    /// 2.5 fps at a 5 fps capture, so the copy stays smaller
+    /// than a Small original there too). The
     /// saving comes from palette and frame rate, never from
     /// ghosting thresholds (>6/10) or a palette under 128.
     /// Measured against Balanced: docs 1,031 vs 1,410 KiB
@@ -437,9 +453,11 @@ mod tests {
         // than Sharp. The one deliberate non-monotonic knob is
         // Small's busy palette (128, above Balanced's 64): the
         // quality floor forbids the washed-out 63-colour busy
-        // palette, and Small's lower busy frame-rate cap is
-        // what keeps its files smaller despite it (pinned by
-        // the busy size-ordering test below).
+        // palette, and Small's lower busy frame-rate cap —
+        // scaled down proportionally at low capture rates, so
+        // it still thins a 5 fps take — is what keeps its
+        // files smaller despite it (pinned by the busy
+        // size-ordering test below).
         let (s, b, sh) = (
             Quality::Small.settings(),
             Quality::Balanced.settings(),
@@ -580,60 +598,70 @@ mod tests {
         // under Balanced, and Balanced well under Sharp — an
         // ordering inversion or a lost busy/fps knob is the
         // regression this pins, not a few percent of drift.
-        let frames: Vec<EncodeFrame> = (0..21u32)
-            .map(|seed| {
-                let mut bgra = Vec::with_capacity(192 * 192 * 4);
-                for i in 0..192u32 * 192 {
-                    let h = (i ^ seed.wrapping_mul(0x9e37_79b9)).wrapping_mul(2_654_435_761);
-                    bgra.extend_from_slice(&[
-                        (h >> 8) as u8,
-                        (h >> 16) as u8,
-                        (h >> 24) as u8,
-                        255,
-                    ]);
-                }
-                EncodeFrame {
-                    width: 192,
-                    height: 192,
-                    delay_cs: 5,
-                    bgra,
-                }
-            })
-            .collect();
-        let size = |settings: EncoderSettings| {
-            let mut enc = DirtyRectEncoder::with_settings(settings);
-            let mut out = Vec::new();
-            enc.encode(
-                frames.clone().into_iter(),
-                Quality::Balanced,
-                &mut out,
-                &mut |_| true,
-            )
-            .unwrap();
-            out.len()
-        };
-        let (small, balanced, sharp) = (
-            size(Quality::Small.settings()),
-            size(Quality::Balanced.settings()),
-            size(Quality::Sharp.settings()),
-        );
-        let gentle = size(MakeSmallerMode::Gentle.settings());
-        let half = size(MakeSmallerMode::HalfDimensions.settings());
-        assert!(
-            small < balanced,
-            "Small ({small}) should be smaller than Balanced ({balanced}) on busy content"
-        );
-        assert!(
-            gentle < small,
-            "Gentle ({gentle}) should be smaller than Small ({small}) on busy content"
-        );
-        assert!(
-            half * 2 <= balanced,
-            "HalfDimensions ({half}) should be at most half of Balanced ({balanced}) on busy content"
-        );
-        assert!(
-            balanced * 4 <= sharp * 3,
-            "Balanced ({balanced}) should be at most three quarters of Sharp ({sharp}) on busy content"
-        );
+        //
+        // Run at delay 5 cs (20 fps) and delay 20 cs (5 fps, the
+        // lowest offered capture rate): at 5 fps neither
+        // Small's 6 fps busy cap nor Balanced's 12 fps cap
+        // thins, so without the proportional busy-cap scaling
+        // in `dirty_rect` Small's larger busy palette made it
+        // larger than Balanced there (573,915 vs 459,511
+        // bytes) even though it was smaller at 20 fps.
+        for delay_cs in [5, 20] {
+            let frames: Vec<EncodeFrame> = (0..21u32)
+                .map(|seed| {
+                    let mut bgra = Vec::with_capacity(192 * 192 * 4);
+                    for i in 0..192u32 * 192 {
+                        let h = (i ^ seed.wrapping_mul(0x9e37_79b9)).wrapping_mul(2_654_435_761);
+                        bgra.extend_from_slice(&[
+                            (h >> 8) as u8,
+                            (h >> 16) as u8,
+                            (h >> 24) as u8,
+                            255,
+                        ]);
+                    }
+                    EncodeFrame {
+                        width: 192,
+                        height: 192,
+                        delay_cs,
+                        bgra,
+                    }
+                })
+                .collect();
+            let size = |settings: EncoderSettings| {
+                let mut enc = DirtyRectEncoder::with_settings(settings);
+                let mut out = Vec::new();
+                enc.encode(
+                    frames.clone().into_iter(),
+                    Quality::Balanced,
+                    &mut out,
+                    &mut |_| true,
+                )
+                .unwrap();
+                out.len()
+            };
+            let (small, balanced, sharp) = (
+                size(Quality::Small.settings()),
+                size(Quality::Balanced.settings()),
+                size(Quality::Sharp.settings()),
+            );
+            let gentle = size(MakeSmallerMode::Gentle.settings());
+            let half = size(MakeSmallerMode::HalfDimensions.settings());
+            assert!(
+                small < balanced,
+                "delay {delay_cs} cs: Small ({small}) should be smaller than Balanced ({balanced}) on busy content"
+            );
+            assert!(
+                gentle < small,
+                "delay {delay_cs} cs: Gentle ({gentle}) should be smaller than Small ({small}) on busy content"
+            );
+            assert!(
+                half * 2 <= balanced,
+                "delay {delay_cs} cs: HalfDimensions ({half}) should be at most half of Balanced ({balanced}) on busy content"
+            );
+            assert!(
+                balanced * 4 <= sharp * 3,
+                "delay {delay_cs} cs: Balanced ({balanced}) should be at most three quarters of Sharp ({sharp}) on busy content"
+            );
+        }
     }
 }

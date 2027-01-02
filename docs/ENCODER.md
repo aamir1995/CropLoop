@@ -259,20 +259,41 @@ Beta.5 hardware test: Balanced/Sharp fine, but Make smaller
 (Balanced → half-resolution Small, threshold 12/16, busy
 palette 63) cut files by ~90% into ghosting, washed colours
 and half resolution, and the Small preset was still garbage.
-Beta.6 sets a quality floor no preset or smaller copy crosses
-(change threshold ≤6 base / ≤10 busy, palette ≥127 usable
-colours) and pays for size with frame rate instead:
+Beta.6 sets a quality floor for the smaller-file modes —
+Small and both make-smaller copies (change threshold ≤6
+base / ≤10 busy, palette ≥127 usable colours) — and pays
+for size with frame rate instead. Balanced deliberately
+sits outside that floor on busy content (63 colours,
+threshold 14, 12 fps, unchanged from beta.5): it is the
+default sharing preset, its busy settings roughly halve
+motion files, and its quality was praised on hardware.
+Sharp (threshold 3, 255 colours) meets the floor but is
+not a smaller-file mode.
 
 - **Small: full resolution**, palette 256/128, threshold 6/10
   perceptual, frame-rate cap 8 fps (busy 6). The busy cap is
   load-bearing: at 8 fps busy the 127-colour busy palette made
   mixed1080 larger than Balanced (7,582 vs 7,359 KiB); at
   6 fps it is 5,838 KiB. A 128 base palette was rejected
-  (−9–11% size, −2 dB on UI clips).
+  (−9–11% size, −2 dB on UI clips). The busy cap is also
+  proportional at low capture rates: the caps are calibrated
+  at 10 fps capture and above, and below that they scale
+  down with the capture rate (floored at half), so at the
+  lowest offered rate, 5 fps, Small thins busy content to
+  3 fps. Without that, neither Small's 6 fps busy cap nor
+  Balanced's 12 fps cap thins a 5 fps take and Small's
+  larger busy palette made it the larger file there
+  (573,915 vs 459,511 bytes on the busy noise fixture);
+  with it Small is 355,361 bytes, keeping the same 60% of
+  frames it keeps at a 10 fps capture and staying inside
+  the quality floor at every offered rate.
 - **Make smaller, gentle** (same dimensions): palette 128/128,
-  threshold 6/10, cap 8/5 fps. **Half dimensions**: scale 1/2,
-  palette 256/128, threshold 4/8, cap 15/12 fps. Both write a
-  copy and keep the original.
+  threshold 6/10, cap 8/5 fps (busy cap likewise
+  proportional: 2.5 fps at a 5 fps capture, 324,089 bytes
+  on the fixture above, so the copy stays smaller than a
+  Small original at that rate too). **Half dimensions**:
+  scale 1/2, palette 256/128, threshold 4/8, cap 15/12 fps.
+  Both write a copy and keep the original.
 
 Sizes in KiB / PSNR in dB (Half PSNR against the source
 box-downscaled with the encoder's own filter):
@@ -301,7 +322,14 @@ inside those measured spans.
 | Palette cap (incl. transparent) | 256, busy 128 | 256, busy 64 | 256 |
 | Quantisation step | 4 | 4 | 4 |
 | Change threshold | 6 perceptual, busy 10 | 4 max-channel, busy 14 perceptual | 3 perceptual |
-| Frame-rate cap | 8 fps, busy 6 | 15 fps, busy 12 | 30 fps |
+| Frame-rate cap | 8 fps, busy 6* | 15 fps, busy 12 | 30 fps |
+
+\* Busy caps are calibrated at a 10 fps capture rate and
+scale down in proportion below it (floored at half), so
+Small's busy cap is 3 fps on a 5 fps capture; Balanced's
+scaled busy cap (6 fps) stays above the capture rate, so
+low-rate Balanced takes are not thinned. See the beta.6
+section above.
 
 Honest trade-offs: Small gives up frame rate (full resolution,
 readable colours) — it is the sharing preset. Half dimensions

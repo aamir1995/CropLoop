@@ -13,8 +13,12 @@
       diagnostics / recovery), expanded in place from the floating
       toolbar as a borderless panel of the same width — no separate
       window, no window chrome. Encoding progress lives on the
-      toolbar only: nothing opens for it, and this panel never
-      renders a progress section. Capture itself — the selection
+      toolbar only while a live toolbar exists: nothing opens
+      for it, and this panel renders no progress section then.
+      Only with no live toolbar (result card left open after
+      the shell closed, `--settings` recovery) does the panel
+      show progress and Cancel itself, above whichever section
+      is open. Capture itself — the selection
       rectangle and floating toolbar — is native and never a
       webview, so there is no capture view and no bottom control
       bar here. Esc (or the collapse button) collapses the panel
@@ -57,6 +61,19 @@
 
       <p id="global-status" class="status global-status" role="status" aria-live="polite"></p>
 
+      <!-- Encoding fallback: progress + Cancel in this panel
+           only when no live toolbar exists to carry them.
+           With a toolbar this never shows. -->
+      <section id="encoding-fallback" class="notice encoding-fallback" hidden>
+        <p id="encoding-fallback-text">
+          Making your GIF…
+        </p>
+        <progress id="encoding-progress" max="1" aria-label="Encoding progress"></progress>
+        <div class="actions">
+          <button type="button" id="cancel-encode" class="btn">Cancel</button>
+        </div>
+      </section>
+
       <section id="loading-panel" class="panel" aria-label="Loading">
         <h2 tabindex="-1">Loading CropLoop…</h2>
         <p id="loading-text" class="hint">Reading the current recording and settings.</p>
@@ -95,8 +112,10 @@
              ready — preview, size first, where it was saved, then
              the actions in everyday order. Encoding never opens
              this panel and is never rendered here beyond one
-             minimal line; its progress and Cancel are on the
-             toolbar strip. -->
+             minimal line while a live toolbar exists; its
+             progress and Cancel are on the toolbar strip then,
+             and in the fallback section above only when there
+             is no toolbar. -->
         <main id="view-result" class="view" hidden>
           <h2 id="result-heading" tabindex="-1">Recording</h2>
 
@@ -117,9 +136,12 @@
             </p>
           </section>
 
-          <!-- Encoding is toolbar-only. If this panel happens to
-               be open while an encode runs, this one line is all
-               it shows — no progress bar, no Cancel, no card. -->
+          <!-- Encoding is toolbar-only while a live toolbar
+               exists. If this panel happens to be open while an
+               encode runs, this one line is all it shows — no
+               progress bar, no Cancel, no card. With no toolbar
+               the fallback section above carries progress and
+               Cancel and this line stays hidden. -->
           <p id="encoding-note" class="notice" hidden>
             Encoding is on the toolbar — this card will update when
             your GIF is ready.
@@ -442,7 +464,9 @@
                 running and any finished take available under
                 <strong>Last recording</strong>. While encoding, progress
                 and Cancel are on the toolbar strip and nothing else
-                opens. Arrow keys nudge the
+                opens — unless there is no toolbar (for example the
+                card was left open after the shell closed), when this
+                panel shows progress and Cancel itself. Arrow keys nudge the
                 rectangle by 1&nbsp;px (Shift: 10&nbsp;px) when it has
                 focus.
               </li>
@@ -458,7 +482,9 @@
             <p>
               Encoding stays on the toolbar — the strip shows the
               progress and Cancel, and nothing else opens; cancelling
-              keeps the recording so you can try again. Only when the
+              keeps the recording so you can try again. If there is
+              no toolbar, this panel shows the progress and Cancel
+              instead. Only when the
               GIF is ready does a compact card grow from the toolbar,
               showing the preview, the file size, and where the GIF was
               saved, with Copy GIF, Open folder, Make smaller, Record

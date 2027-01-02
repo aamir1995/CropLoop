@@ -90,17 +90,72 @@ fn scale_bgra(frame: EncodeFrame, scale: f64) -> (u32, u32, Vec<u8>) {
     (out_w, out_h, out)
 }
 
+/// Capture rate the busy frame-rate caps are calibrated at.
+/// At or above it a busy cap applies as written; below it the
+/// cap scales down in proportion (see
+/// [`effective_busy_max_fps`]).
+const BUSY_CAP_REFERENCE_FPS: f64 = 10.0;
+
+/// Estimated capture rate from frame delays: the shortest delay
+/// is the capture interval, because static holds only ever
+/// lengthen a delay (coalesced frames merge into multiples of
+/// the interval). The final frame is excluded — its delay is
+/// the hold until Stop, which can be shorter than the interval.
+/// `None` when there is no inter-frame delay to measure.
+fn estimated_capture_fps(frames: &[ScaledFrame]) -> Option<f64> {
+    let shortest = frames[..frames.len().saturating_sub(1)]
+        .iter()
+        .map(|frame| frame.3)
+        .min()?;
+    Some(100.0 / f64::from(shortest.max(1)))
+}
+
+/// Effective busy frame-rate cap for a take captured at
+/// `capture_fps`. The busy caps are calibrated at capture rates
+/// of [`BUSY_CAP_REFERENCE_FPS`] and above (the benchmark clips
+/// and the default capture rate), where Small's 6 fps busy cap
+/// keeps 60% of frames and Gentle's 5 fps keeps 50%. Below that
+/// rate the cap scales down in the same proportion, floored at
+/// half the written cap: at the lowest offered capture rate,
+/// 5 fps, Small thins busy content to 3 fps and Gentle to
+/// 2.5 fps. Without the scaling neither cap thins a 5 fps take
+/// at all, and Small's 127-colour busy palette — kept for
+/// readability where Balanced spends fidelity on 63 colours at
+/// threshold 14 — makes its file *larger* than Balanced at
+/// that rate (573,915 vs 459,511 bytes on the busy size-ordering
+/// fixture); with it Small keeps the same 60% of frames it
+/// keeps at 10 fps and stays smaller (355,361 bytes) without
+/// crossing the palette/threshold quality floor. Caps of
+/// 10 fps and above (Balanced/Half 12) scale to a rate still
+/// above the capture rate, so they never thin a low-rate take
+/// they would not have thinned before. The half-cap floor means
+/// a sparse take (long holds, shortest delay far above the
+/// capture interval) is never thinned below half the written
+/// cap.
+fn effective_busy_max_fps(busy_max_fps: u32, capture_fps: Option<f64>) -> f64 {
+    let cap = f64::from(busy_max_fps);
+    match capture_fps {
+        Some(fps) if fps < BUSY_CAP_REFERENCE_FPS => {
+            cap * (fps / BUSY_CAP_REFERENCE_FPS).clamp(0.5, 1.0)
+        }
+        _ => cap,
+    }
+}
+
 /// Thin frames to at most `max_fps`, merging each dropped frame's
 /// delay into the previous kept frame. Total duration is preserved
 /// and the final frame is always kept, so the end state is shown.
 /// Error diffusion on the keep deadline gives the right average
 /// rate even when frame delays do not divide the interval (20 fps
 /// to a 15 fps cap keeps 3 of every 4 frames, delays 5/5/10 cs).
-fn thin_frames(frames: Vec<ScaledFrame>, max_fps: u32) -> (Vec<ScaledFrame>, u64) {
-    if max_fps == 0 || frames.len() < 2 {
+/// The cap is fractional because the effective busy cap can be
+/// (Gentle at a 5 fps capture rate thins to 2.5 fps); 0 means
+/// no cap.
+fn thin_frames(frames: Vec<ScaledFrame>, max_fps: f64) -> (Vec<ScaledFrame>, u64) {
+    if max_fps <= 0.0 || frames.len() < 2 {
         return (frames, 0);
     }
-    let interval_cs = 100.0 / f64::from(max_fps);
+    let interval_cs = 100.0 / max_fps;
     let mut kept: Vec<ScaledFrame> = Vec::with_capacity(frames.len());
     let mut thinned = 0u64;
     let mut t_cs = 0f64;
@@ -229,14 +284,14 @@ impl Encoder for DirtyRectEncoder {
                 settings.busy_max_colors,
                 settings.busy_change_threshold,
                 true,
-                settings.busy_max_fps,
+                effective_busy_max_fps(settings.busy_max_fps, estimated_capture_fps(&scaled)),
             )
         } else {
             (
                 settings.max_colors,
                 settings.change_threshold,
                 settings.perceptual_threshold,
-                settings.max_fps,
+                f64::from(settings.max_fps),
             )
         };
         let (scaled, thinned) = thin_frames(scaled, max_fps);
@@ -701,6 +756,50 @@ mod tests {
         let (_, stats, enc) = encode(frames, Quality::Sharp);
         assert_eq!(enc.thinned, 0);
         assert_eq!(stats.frames_written, 41);
+    }
+
+    #[test]
+    fn busy_cap_scales_down_below_reference_capture_rate() {
+        // At/above the 10 fps reference rate the written busy
+        // cap applies unchanged (benchmark behaviour); below it
+        // the cap scales in proportion, floored at half, so a
+        // 5 fps capture thins Small busy content to 3 fps and
+        // Gentle to 2.5 fps instead of not thinning at all.
+        assert_eq!(effective_busy_max_fps(6, Some(20.0)), 6.0);
+        assert_eq!(effective_busy_max_fps(6, Some(10.0)), 6.0);
+        assert_eq!(effective_busy_max_fps(6, Some(5.0)), 3.0);
+        assert_eq!(effective_busy_max_fps(5, Some(5.0)), 2.5);
+        // Balanced/Half's 12 fps busy cap scales to 6 fps at a
+        // 5 fps capture — still above the capture rate, so a
+        // low-rate take is not thinned.
+        assert_eq!(effective_busy_max_fps(12, Some(5.0)), 6.0);
+        // The half-cap floor: a sparse take whose shortest
+        // delay implies a very low rate is never thinned below
+        // half the written cap, and an unmeasurable rate (or a
+        // zero cap) leaves the cap as written.
+        assert_eq!(effective_busy_max_fps(6, Some(1.0)), 3.0);
+        assert_eq!(effective_busy_max_fps(6, None), 6.0);
+        assert_eq!(effective_busy_max_fps(0, Some(5.0)), 0.0);
+    }
+
+    #[test]
+    fn capture_rate_estimate_ignores_holds_and_final_frame() {
+        let frame = |delay_cs: u32| (16, 16, Vec::new(), delay_cs);
+        // Uniform 5 fps.
+        assert_eq!(
+            estimated_capture_fps(&[frame(20), frame(20), frame(20)]),
+            Some(5.0)
+        );
+        // 10 fps capture with a static hold (30 cs) and a short
+        // hold until Stop on the final frame (2 cs): the
+        // shortest inter-frame delay is the capture interval.
+        assert_eq!(
+            estimated_capture_fps(&[frame(10), frame(30), frame(10), frame(2)]),
+            Some(10.0)
+        );
+        // No inter-frame delay to measure.
+        assert_eq!(estimated_capture_fps(&[frame(20)]), None);
+        assert_eq!(estimated_capture_fps(&[]), None);
     }
 
     #[test]

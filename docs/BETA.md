@@ -164,7 +164,7 @@ blocked — recover or discard the offer when you are ready.
 | R / P / S | Record / pause-resume / stop | Toolbar or rectangle focused |
 | M | Cycle capture mode (Region → Window → Full screen) | Toolbar or rectangle focused, idle |
 | Esc | Close the custom-size entry if it is open; otherwise cancel selection or countdown; when idle, close the shell (quitting, unless a result card is still open — see note below); while recording, paused or encoding it does nothing | Native toolbar / rectangle / selection overlay |
-| Esc | First press leaves a focused input, or cancels an armed Delete/recovery-discard confirmation, without closing; otherwise close the gear sheet or result card only — except while encoding, when it goes to (or stays on) the result card, and when the shell was already closed with the card open, when closing the card quits CropLoop (see note below) | Webview surface focused |
+| Esc | First press leaves a focused input, or cancels an armed Delete/recovery-discard confirmation, without closing; otherwise close the gear sheet or result card only — while encoding this collapses back to the toolbar, where progress and Cancel live (only with no live toolbar does the panel stay open showing progress and Cancel itself), and when the shell was already closed with the card open, closing the card quits CropLoop (see note below) | Webview surface focused |
 | Arrow keys | Nudge rectangle 1 px (Shift: 10 px) | Rectangle focused |
 
 While the selection overlay is open, R/P/S do nothing; the
@@ -208,12 +208,18 @@ exceptions: a first Esc while an input is focused (save
 folder, hotkeys) just leaves the field, and a first Esc while
 a Delete or recovery-discard confirmation is armed just
 cancels that confirmation; neither closes the surface, and a
-second Esc then closes it. While encoding Esc goes to (or
-stays on) the result card, where progress and Cancel live,
-instead of closing; and in the shell-already-closed case
-above, closing the card is what quits. In particular, Esc in the gear sheet while
-recording or paused closes the sheet and preserves the
-recording — it does not cancel or discard the take.
+second Esc then closes it. While encoding, Esc collapses
+the panel back to the toolbar, where progress and Cancel
+live — encoding progress is toolbar-only and opens nothing.
+The exception is when there is no live toolbar (for example
+Make smaller or Retry from a result card left open after the
+shell closed, or recovering a recording from the gear sheet
+with no shell): then the panel stays open and shows the
+progress and Cancel itself, since it is the only surface
+left. And in the shell-already-closed case above, closing
+the card is what quits. In particular, Esc in the gear
+sheet while recording or paused closes the sheet and
+preserves the recording — it does not cancel or discard the take.
 If another app already owns one of them,
 CropLoop reports the conflict and recording continues — use the toolbar buttons instead,
 or pick different hotkeys in the gear sheet (the ⚙ button on the
@@ -241,9 +247,11 @@ folder, ask-before-saving, hotkeys, the welcome-prompt toggle,
 help, copy diagnostics, and recovery offers for unfinished takes.
 The gear sheet normally closes back to the toolbar; Esc in the
 sheet closes it only, preserving any recording in progress
-(encoding progress is on the toolbar only and opens nothing;
-if the shell was already closed behind an open card, closing
-the sheet quits — see the Esc note under Hotkeys).
+(encoding progress is on the toolbar only and opens
+nothing, except with no live toolbar, when the panel shows
+progress and Cancel itself; if the shell was already closed
+behind an open card, closing the sheet quits — see the Esc
+note under Hotkeys).
 
 Tick **"Ask before saving"** in the gear sheet if you would rather
 choose the file each time: after Stop, a standard Windows save

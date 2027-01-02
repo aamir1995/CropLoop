@@ -5,8 +5,9 @@
    strip (title + collapse) over scrolling content. The result
    card is compact (small preview, tight padding) because it
    grows from the toolbar rather than opening as a window, and
-   encoding progress is never rendered here — that is the
-   toolbar strip's job. Fluent-style
+   encoding progress is rendered here only when no live
+   toolbar exists — otherwise that is the toolbar strip's
+   job. Fluent-style
    colours, Segoe UI Variable, 8px controls / 12px panel corners.
    System fonts only, no external assets. Light/dark follows the
    OS via color-scheme + prefers-color-scheme. */
@@ -467,6 +468,23 @@ kbd {
 
 .global-status {
   margin: 0 1rem 0.4rem;
+}
+
+/* No-toolbar encoding fallback: the only progress / Cancel
+   surface when there is no live toolbar. Never shown while
+   a toolbar exists. */
+.encoding-fallback {
+  margin: 0 1rem 0.7rem;
+}
+
+.encoding-fallback progress {
+  width: 100%;
+  height: 0.55rem;
+  accent-color: var(--accent);
+}
+
+.encoding-fallback .actions {
+  margin-top: 0.55rem;
 }
 
 .status-success {

@@ -8,9 +8,15 @@
 // honest choice that makes a copy and always keeps the original,
 // Record again, Delete with an inline confirm, Done) or the gear
 // sections (settings / help / diagnostics / recovery). Encoding
-// progress lives on the toolbar only: nothing opens for it, and
-// if an encoding state reaches this panel anyway it renders one
-// minimal line, never a progress section. Esc collapses the
+// progress lives on the toolbar only while a live toolbar
+// exists (`toolbarAvailable` in the backend state): nothing
+// opens for it, and if an encoding state reaches this panel
+// anyway it renders one minimal line, never a progress
+// section. Only with no live toolbar — the result card left
+// open after the shell closed, or a `--settings` recovery
+// encode — does this panel show progress and Cancel itself,
+// above whichever section is open, because it is the only
+// surface left. Esc collapses the
 // panel back to the compact toolbar; the backend decides what a
 // collapse means and never discards a take for it. There is no
 // main-window capture view and no bottom control bar; quick
@@ -64,6 +70,12 @@ interface ResultInfo {
   // Optional so an older backend snapshot still renders.
   sourceWidth?: number;
   sourceHeight?: number;
+  // Make-smaller mode that produced this exact GIF, recorded
+  // by the backend: "gentle" copies must not be offered the
+  // gentle choice again (same dimensions, fixed settings —
+  // it cannot shrink further), while half may still apply.
+  // Null/absent for an original encode.
+  smallerMode?: SmallerMode | null;
 }
 
 interface SettingsInfo {
@@ -89,6 +101,30 @@ interface RecoveryInfo {
   sizeBytes: number;
 }
 
+interface SettingsDraft {
+  pauseHotkey: string;
+  stopHotkey: string;
+}
+
+/** Pending / settled make-smaller copy, held by the backend
+ * outside this webview so its outcome survives the panel
+ * being destroyed for the encode and is restored into the
+ * recreated result card. */
+interface SmallerCopyState {
+  seq: number;
+  mode: SmallerMode;
+  status: "pending" | "smaller" | "notSmaller" | "larger";
+  baseline: {
+    gifPath: string;
+    spoolPath: string;
+    quality: Quality;
+    sizeBytes: number;
+    frames: number;
+    width: number;
+    height: number;
+  };
+}
+
 interface UiState {
   version: string;
   stateSeq: number;
@@ -109,6 +145,13 @@ interface UiState {
   elapsedMs: number;
   regionWidth: number;
   regionHeight: number;
+  // Whether a live toolbar exists to carry encoding progress
+  // and Cancel. False: this panel shows them itself.
+  toolbarAvailable: boolean;
+  smallerCopy: SmallerCopyState | null;
+  // Unsaved hotkey edits held by the backend for restore
+  // after panel destruction; never applied implicitly.
+  settingsDraft: SettingsDraft | null;
 }
 
 interface EncodeProgress {
@@ -276,6 +319,9 @@ function demoState(view: View): UiState {
     elapsedMs: 0,
     regionWidth: 1280,
     regionHeight: 720,
+    toolbarAvailable: true,
+    smallerCopy: null,
+    settingsDraft: null,
   };
 }
 
@@ -320,6 +366,13 @@ let smallerSawEncoding = false;
 // keyed by result signature — a new take never inherits it.
 const smallerExhaustedModes = new Set<string>();
 let smallerSignature: string | null = null;
+// Backend smaller-copy record applied in this webview
+// instance: each outcome is explained once here, while a
+// recreated panel (fresh instance) restores it on load.
+let appliedSmallerOutcomeSeq = 0;
+let restoredSmallerPendingSeq = 0;
+// No-toolbar panel Cancel pressed; reset when encoding ends.
+let encodeCancelRequested = false;
 let previewSrc = "";
 
 // Gear-sheet settings local state.
@@ -430,9 +483,12 @@ function showView(view: View, focusHeading = false): void {
  * deliberately not Done: the backend decides what it means
  * (destroy the webview with the take retained, or quit when
  * nothing else is alive), so Esc and the collapse button never
- * discard a take. Encoding is no exception — its progress and
- * Cancel live on the toolbar, so collapsing during an encode
- * just hands the user back to that strip. Requires the
+ * discard a take. Encoding is no exception while a live
+ * toolbar exists — its progress and Cancel live there, so
+ * collapsing during an encode just hands the user back to
+ * that strip; with no live toolbar the backend keeps this
+ * panel as the only progress / Cancel surface instead.
+ * Requires the
  * window-close permission in the app capability; if it is missing
  * the user is told to use Esc rather than silently doing nothing.
  */
@@ -483,6 +539,10 @@ function applyState(next: UiState): void {
         onboardingSeen: next.settings.onboardingSeen,
       }
     : { ...next.settings };
+  // Unsaved hotkey draft held by the backend: restore it as
+  // unsaved changes in a recreated panel (never saved
+  // implicitly). No-op while this panel already has edits.
+  restoreSettingsDraft(next);
   el<HTMLElement>("#loading-panel").hidden = true;
   el<HTMLSpanElement>("#version").textContent = next.version;
 
@@ -501,6 +561,11 @@ function applyState(next: UiState): void {
   clockBaseAt = performance.now();
   clockPhase = next.phase;
   renderClock();
+  // Backend smaller-copy record first: a restored outcome
+  // (exhausted mode, explanation) must shape the card's
+  // first paint, not arrive after it.
+  const backendOutcomeApplied = handleBackendSmallerCopy(next);
+  renderEncodingFallback();
   renderResult();
   renderSettingsFromState();
   renderRecovery();
@@ -512,7 +577,12 @@ function applyState(next: UiState): void {
   // not just clicks: the persistent "Making a smaller copy…"
   // status must not outlive the encode it describes, and a
   // status about a previous take must not greet the next one.
-  if (!handleSmallerTransition(next)) {
+  if (backendOutcomeApplied) {
+    // The backend outcome already explained this settle;
+    // the local baseline (panel kept open, no toolbar) must
+    // not explain it a second time.
+    abandonSmallerCopy();
+  } else if (!handleSmallerTransition(next)) {
     const settled =
       wasEncoding &&
       !next.encoding &&
@@ -545,6 +615,12 @@ function applyState(next: UiState): void {
  *   readable, and never when the picture is already at half
  *   the recorded size, so a GIF is never halved twice or pushed
  *   below readable quality.
+ *
+ * A GIF that is itself a gentle copy (backend-recorded
+ * `smallerMode`) is never offered gentle again: same
+ * dimensions and fixed settings cannot shrink it further.
+ * Half is still offered from it while readable, since that
+ * re-encodes from the spool at half dimensions.
  *
  * The factors are rough proportions of the current file, shown
  * with ~ and a range wherever they appear — the real size
@@ -590,8 +666,9 @@ function smallerChoices(result: ResultInfo): SmallerChoice[] {
   // at full size, so it cannot shrink this copy, and halving
   // again would break the readable floor. No choices.
   if (alreadyHalfDimensions(result)) return [];
-  const choices: SmallerChoice[] = [
-    {
+  const choices: SmallerChoice[] = [];
+  if (result.smallerMode !== "gentle") {
+    choices.push({
       mode: "gentle",
       factor: 0.7,
       range: [0.55, 0.85],
@@ -602,8 +679,8 @@ function smallerChoices(result: ResultInfo): SmallerChoice[] {
         `${formatBytes(result.sizeBytes * 0.85)}.`,
       width: result.width,
       height: result.height,
-    },
-  ];
+    });
+  }
   const halfWidth = halfDimension(result.width);
   const halfHeight = halfDimension(result.height);
   // Readable floor for the halved picture: at least a 320×180
@@ -643,6 +720,7 @@ function resultSignature(result: ResultInfo): string {
     result.height,
     result.sourceWidth ?? null,
     result.sourceHeight ?? null,
+    result.smallerMode ?? null,
   ]);
 }
 
@@ -765,14 +843,24 @@ function renderSmallerChoices(result: ResultInfo | null, disabled: boolean): voi
 
 /**
  * Make one smaller copy in the chosen mode. Progress shows on
- * the toolbar only; this panel renders a minimal line if it
- * happens to be open. The baseline also guards the gap before
+ * the toolbar only while a live toolbar exists; this panel
+ * renders a minimal line if it happens to be open, and its
+ * own progress + Cancel only when there is no toolbar. The
+ * baseline also guards the gap before
  * the encoding snapshot arrives, when `ui.encoding` is still
  * false and a second click could otherwise dispatch a
  * duplicate copy.
  */
 function startMakeSmaller(mode: SmallerMode): void {
-  if (resultBusy || ui?.encoding || !ui?.result || smallerBaseline) return;
+  if (
+    resultBusy ||
+    ui?.encoding ||
+    !ui?.result ||
+    smallerBaseline ||
+    ui.smallerCopy?.status === "pending"
+  ) {
+    return;
+  }
   if (!availableSmallerChoices(ui.result).some((choice) => choice.mode === mode)) {
     return;
   }
@@ -792,7 +880,13 @@ function startMakeSmaller(mode: SmallerMode): void {
   smallerSawEncoding = false;
   smallerOpen = false;
   deleteConfirmOpen = false;
-  setResultStatus("Making a smaller copy — progress is on the toolbar.", "info", true);
+  setResultStatus(
+    ui.toolbarAvailable
+      ? "Making a smaller copy — progress is on the toolbar."
+      : "Making a smaller copy…",
+    "info",
+    true,
+  );
   renderResult();
   void invoke("reexport_smaller", { mode }).catch((err) => {
     // Only clear our own copy; a newer one is not ours to drop.
@@ -891,6 +985,175 @@ function handleSmallerTransition(next: UiState): boolean {
   return true;
 }
 
+/**
+ * Restore the backend-held smaller-copy record into this
+ * webview. The panel is normally destroyed for the encode,
+ * so the local baseline / exhausted set / status that
+ * dispatched the copy are gone when the result card is
+ * recreated; the backend record (pending mode + baseline,
+ * then the settled outcome) is what survives. Returns true
+ * when a settled outcome was applied here, so the local
+ * transition logic does not explain the same settle twice.
+ * Each outcome is applied once per webview instance (seq);
+ * a recreated panel applies it again on load, which is how
+ * the explanation and the exhausted mode come back with it.
+ * With a live toolbar this changes nothing visible during
+ * the encode — progress and Cancel stay toolbar-only; only
+ * the settled card carries the outcome.
+ */
+function handleBackendSmallerCopy(next: UiState): boolean {
+  const copy = next.smallerCopy;
+  if (!copy) return false;
+  const { baseline } = copy;
+  if (copy.status === "pending") {
+    if (copy.seq === restoredSmallerPendingSeq) return false;
+    // Only a running encode has a pending copy to restore;
+    // a stale pending record must not strand the card.
+    if (!next.encoding && next.phase !== "encoding") return false;
+    restoredSmallerPendingSeq = copy.seq;
+    const localMatches =
+      smallerBaseline?.mode === copy.mode &&
+      smallerBaseline.spoolPath === baseline.spoolPath &&
+      smallerBaseline.gifPath === baseline.gifPath;
+    if (!localMatches) {
+      smallerBaseline = {
+        mode: copy.mode,
+        gifPath: baseline.gifPath,
+        spoolPath: baseline.spoolPath,
+        quality: baseline.quality,
+        sizeBytes: baseline.sizeBytes,
+        frames: baseline.frames,
+        width: baseline.width,
+        height: baseline.height,
+        encodeStatus: next.encodeStatus,
+      };
+      smallerSawEncoding = next.encoding;
+      setResultStatus(
+        next.toolbarAvailable
+          ? "Making a smaller copy — progress is on the toolbar."
+          : "Making a smaller copy…",
+        "info",
+        true,
+      );
+    }
+    return false;
+  }
+  if (copy.seq === appliedSmallerOutcomeSeq) return false;
+  const result = next.result;
+  // The outcome only applies to the exact result it settled
+  // on; anything else is a superseded take, not this copy.
+  if (!result || result.spoolPath !== baseline.spoolPath || next.encoding) {
+    return false;
+  }
+  const matches =
+    copy.status === "smaller"
+      ? result.sizeBytes < baseline.sizeBytes
+      : copy.status === "notSmaller"
+        ? result.gifPath === baseline.gifPath &&
+          result.sizeBytes === baseline.sizeBytes
+        : result.sizeBytes > baseline.sizeBytes;
+  if (!matches) return false;
+  appliedSmallerOutcomeSeq = copy.seq;
+  if (copy.status === "smaller") {
+    setResultStatus(
+      `Smaller copy ready — now ${formatBytes(result.sizeBytes)}. ` +
+        `Your original is kept.`,
+      "success",
+    );
+  } else {
+    // No smaller copy: that mode's estimate comes off the
+    // card for this exact result instead of promising a
+    // shrink that cannot happen, restored here even though
+    // the panel that dispatched the copy was destroyed.
+    smallerExhaustedModes.add(`${resultSignature(result)}|${copy.mode}`);
+    setResultStatus(
+      copy.status === "notSmaller"
+        ? `That copy wouldn't be smaller, so none was made. ` +
+          `Your GIF is unchanged (${formatBytes(result.sizeBytes)}).`
+        : `That copy came out larger (${formatBytes(result.sizeBytes)}), ` +
+          `so it was not kept as the smaller option. Your original is kept.`,
+      "info",
+      true,
+    );
+  }
+  return true;
+}
+
+/**
+ * Restore unsaved hotkey edits the backend held across panel
+ * destruction, as unsaved changes — never saved implicitly.
+ * A draft equal to the saved hotkeys is not unsaved work
+ * (e.g. a report that landed after its save), and a panel
+ * that already has edits of its own is never overwritten.
+ */
+function restoreSettingsDraft(next: UiState): void {
+  const draft = next.settingsDraft;
+  if (!draft || settingsDirty) return;
+  const saved = acknowledgedSettings ?? next.settings;
+  if (
+    draft.pauseHotkey.trim() === saved.pauseHotkey &&
+    draft.stopHotkey.trim() === saved.stopHotkey
+  ) {
+    return;
+  }
+  el<HTMLInputElement>("#pause-hotkey").value = draft.pauseHotkey;
+  el<HTMLInputElement>("#stop-hotkey").value = draft.stopHotkey;
+  settingsDirty = true;
+  settingsAppliedOnce = true;
+  setSettingsStatus("Unsaved changes.", "info", true);
+}
+
+/** Report the current hotkey edits to the backend draft
+ * backup (or clear it when they match the saved values), so
+ * destroying this panel cannot discard them. Fire-and-forget:
+ * the edits themselves stay in the inputs either way. */
+function reportSettingsDraft(): void {
+  if (!runningUnderTauri()) return;
+  const pauseHotkey = el<HTMLInputElement>("#pause-hotkey").value;
+  const stopHotkey = el<HTMLInputElement>("#stop-hotkey").value;
+  const saved = acknowledgedSettings;
+  const draft =
+    saved &&
+    pauseHotkey.trim() === saved.pauseHotkey &&
+    stopHotkey.trim() === saved.stopHotkey
+      ? null
+      : { pauseHotkey, stopHotkey };
+  void invoke("report_settings_draft", { draft }).catch(() => undefined);
+}
+
+/**
+ * Encoding progress + Cancel in this panel, only when no
+ * live toolbar exists to carry them. With a toolbar this
+ * section never shows — encoding stays toolbar-only and
+ * nothing here duplicates the strip.
+ */
+function renderEncodingFallback(): void {
+  const section = el<HTMLElement>("#encoding-fallback");
+  if (!ui) {
+    section.hidden = true;
+    return;
+  }
+  if (!ui.encoding) encodeCancelRequested = false;
+  const show = ui.encoding && !ui.toolbarAvailable;
+  section.hidden = !show;
+  if (!show) return;
+  const progress = el<HTMLProgressElement>("#encoding-progress");
+  const text = el<HTMLParagraphElement>("#encoding-fallback-text");
+  if (ui.framesTotal > 0) {
+    const fraction = Math.min(1, Math.max(0, ui.framesDone / ui.framesTotal));
+    progress.value = fraction;
+    text.textContent =
+      `Making your GIF… ${Math.round(fraction * 100)}% ` +
+      `(${ui.framesDone} of ${ui.framesTotal} frames)`;
+  } else {
+    progress.removeAttribute("value");
+    text.textContent = "Making your GIF…";
+  }
+  const cancel = el<HTMLButtonElement>("#cancel-encode");
+  cancel.disabled = encodeCancelRequested;
+  cancel.textContent = encodeCancelRequested ? "Cancelling…" : "Cancel";
+}
+
 function renderResult(): void {
   if (!ui) return;
   const { result, encodeStatus, phase } = ui;
@@ -930,11 +1193,15 @@ function renderResult(): void {
     ? "Open the last recording"
     : "No recording yet — record something first";
 
-  // Encoding renders minimal here — one line pointing at the
-  // toolbar strip, no progress, no card underneath it. The
-  // compact card appears only once the GIF is ready (or the
-  // encode settles cancelled / failed).
-  encodingNote.hidden = !encoding;
+  // Encoding renders minimal here while a live toolbar
+  // exists — one line pointing at the toolbar strip, no
+  // progress, no card underneath it. With no live toolbar
+  // the fallback section above the views carries progress
+  // and Cancel instead, so the line (which would point at a
+  // toolbar that is not there) stays hidden. The compact
+  // card appears only once the GIF is ready (or the encode
+  // settles cancelled / failed).
+  encodingNote.hidden = !encoding || !ui.toolbarAvailable;
   heading.textContent = encoding
     ? "Recording"
     : result
@@ -1045,6 +1312,9 @@ function renderResult(): void {
   retryError.disabled = resultBusy || encoding;
 
   const fileActionDisabled = resultBusy || encoding;
+  // A backend-pending smaller copy disables Make smaller
+  // even if this webview has no local baseline for it.
+  const smallerPending = ui.smallerCopy?.status === "pending";
   // Sub-sections belong to a settled result; encoding (or losing
   // the take) closes them rather than leaving them stale.
   if (!result || encoding || exhausted) {
@@ -1056,15 +1326,22 @@ function renderResult(): void {
   // Also disabled while a copy is in flight but its encoding
   // snapshot has not arrived yet (smallerBaseline), and when no
   // smaller option remains for this GIF.
-  reexport.disabled = fileActionDisabled || !!smallerBaseline || exhausted;
+  reexport.disabled =
+    fileActionDisabled || !!smallerBaseline || smallerPending || exhausted;
   if (exhausted) reexport.title = "No smaller option for this GIF";
   else reexport.removeAttribute("title");
   reexport.setAttribute("aria-expanded", String(smallerOpen));
   el<HTMLElement>("#smaller-section").hidden = !smallerOpen || !result || encoding;
-  renderSmallerChoices(result, fileActionDisabled || !!smallerBaseline);
+  renderSmallerChoices(
+    result,
+    fileActionDisabled || !!smallerBaseline || smallerPending,
+  );
   const makeCopy = el<HTMLButtonElement>("#make-copy");
   makeCopy.disabled =
-    fileActionDisabled || !!smallerBaseline || !selectedSmallerMode;
+    fileActionDisabled ||
+    !!smallerBaseline ||
+    smallerPending ||
+    !selectedSmallerMode;
   for (const id of ["#copy-file", "#open-folder"]) {
     const btn = el<HTMLButtonElement>(id);
     btn.hidden = !result || encoding;
@@ -1149,7 +1426,12 @@ function renderSettingsFromState(): void {
   if (!folderDirty && document.activeElement !== folder) {
     folder.value = settings.saveDir ?? "";
   }
-  if (settingsAppliedOnce && settingsDirty) return;
+  // Unsaved edits (typed here, or restored from the backend
+  // draft) are never clobbered by a state refresh.
+  if (settingsDirty) {
+    settingsAppliedOnce = true;
+    return;
+  }
   el<HTMLInputElement>("#pause-hotkey").value = settings.pauseHotkey;
   el<HTMLInputElement>("#stop-hotkey").value = settings.stopHotkey;
   settingsAppliedOnce = true;
@@ -1468,7 +1750,12 @@ function wireEvents(): void {
     showView("settings", true),
   );
   const retry = (): void => {
-    void runResultAction("retry_encode", "Encoding — progress is on the toolbar.");
+    void runResultAction(
+      "retry_encode",
+      ui?.toolbarAvailable
+        ? "Encoding — progress is on the toolbar."
+        : "Encoding…",
+    );
   };
   el<HTMLButtonElement>("#retry-encode").addEventListener("click", retry);
   el<HTMLButtonElement>("#retry-encode-error").addEventListener("click", retry);
@@ -1485,6 +1772,23 @@ function wireEvents(): void {
   });
   el<HTMLButtonElement>("#make-copy").addEventListener("click", () => {
     if (selectedSmallerMode) startMakeSmaller(selectedSmallerMode);
+  });
+  // Panel Cancel, shown only with no live toolbar (see
+  // renderEncodingFallback); mirrors the toolbar Cancel by
+  // cancelling the encode and keeping the recording.
+  el<HTMLButtonElement>("#cancel-encode").addEventListener("click", () => {
+    if (!ui?.encoding || ui.toolbarAvailable || encodeCancelRequested) return;
+    if (!runningUnderTauri()) {
+      setGlobalStatus("Browser preview — there is no encode to cancel.", "info", true);
+      return;
+    }
+    encodeCancelRequested = true;
+    renderEncodingFallback();
+    void invoke("cancel_encode").catch((err) => {
+      encodeCancelRequested = false;
+      renderEncodingFallback();
+      setGlobalStatus(errorText(err), "error", true);
+    });
   });
   el<HTMLButtonElement>("#copy-file").addEventListener("click", () =>
     void runResultAction("copy_file", "GIF copied — paste it where you want to share it."),
@@ -1605,6 +1909,10 @@ function wireEvents(): void {
   form.addEventListener("input", () => {
     settingsDirty = true;
     if (!settingsSaving) setSettingsStatus("Unsaved changes.", "info", true);
+    // Back the edits up outside this webview, so destroying
+    // the panel (encoding, collapse) cannot discard them.
+    // This never saves them — only Save hotkeys does.
+    reportSettingsDraft();
   });
   form.addEventListener("submit", (event) => {
     event.preventDefault();
@@ -1629,6 +1937,9 @@ function wireEvents(): void {
         } else {
           setSettingsStatus("Unsaved changes.", "info", true);
         }
+        // Clear the draft backup when saved, or refresh it
+        // with the newer edits made during the save.
+        reportSettingsDraft();
       })
       .catch((err) => setSettingsStatus(`Could not save: ${errorText(err)}`, "error", true))
       .finally(() => {
@@ -1698,9 +2009,11 @@ function wireEvents(): void {
         // the toolbar), and collapsing it must preserve the take,
         // exactly as the collapse button does; discarding a recording
         // is Stop, then Delete/Discard in the result panel — not
-        // a side effect of dismissing a sheet. While encoding,
-        // collapsing hands back to the toolbar strip where the
-        // progress and Cancel live.
+        // a side effect of dismissing a sheet. While encoding
+        // with a live toolbar, collapsing hands back to the
+        // toolbar strip where the progress and Cancel live;
+        // with no live toolbar the backend keeps this panel
+        // open as the only progress / Cancel surface.
         void closeSurface();
       }
       return;
@@ -1798,8 +2111,9 @@ async function init(): Promise<void> {
         if (!ui) return;
         // Progress is evidence a smaller copy really ran, even
         // if no full encoding snapshot was seen. The numbers
-        // themselves are never rendered here — progress is
-        // toolbar-only; renderResult shows one minimal line.
+        // are rendered here only with no live toolbar (the
+        // fallback section); otherwise progress is
+        // toolbar-only and renderResult shows one minimal line.
         if (smallerBaseline) smallerSawEncoding = true;
         ui = {
           ...ui,
@@ -1808,6 +2122,7 @@ async function init(): Promise<void> {
           framesDone: event.payload.framesDone,
           framesTotal: event.payload.framesTotal,
         };
+        renderEncodingFallback();
         renderResult();
       }),
       listen<string>("session-error", (event) => {
