@@ -170,7 +170,7 @@ fn cancel_encode_keeps_spool_and_retry_succeeds() {
 }
 
 #[test]
-fn reexport_smaller_or_equal() {
+fn reexport_smaller_writes_copy_and_keeps_original() {
     let dir = TempDir::new("reexport");
     let (mut s, _log) = session(&dir, synthetic(100, None), |c| {
         c.quality = Quality::Sharp;
@@ -178,23 +178,145 @@ fn reexport_smaller_or_equal() {
     s.start(Region::new(0, 0, 320, 180)).unwrap();
     pump_n(&mut s, 30);
     s.stop().unwrap();
-    let mut result = s.encode(&mut |_, _| true).unwrap();
-    assert_eq!(result.quality, Quality::Sharp);
-    let gif_path = result.gif_path.clone();
-    // Sharp -> Balanced -> Small -> thin: never grows, same path.
-    for _ in 0..3 {
-        let next = s.reexport_smaller(&mut |_, _| true).unwrap();
-        assert!(
-            next.size_bytes <= result.size_bytes,
-            "{} > {}",
-            next.size_bytes,
-            result.size_bytes
-        );
-        assert_eq!(next.gif_path, gif_path);
-        assert!(next.gif_path.exists());
-        assert_eq!(s.state(), SessionState::Result);
-        result = next;
-    }
+    let original = s.encode(&mut |_, _| true).unwrap();
+    assert_eq!(original.quality, Quality::Sharp);
+    let original_bytes = std::fs::read(&original.gif_path).unwrap();
+
+    // Gentle: a copy beside the original, same dimensions,
+    // strictly smaller, labelled Small; the original is kept
+    // byte-for-byte.
+    let gentle = s
+        .reexport_smaller(MakeSmallerMode::Gentle, &mut |_, _| true)
+        .unwrap();
+    assert_ne!(gentle.gif_path, original.gif_path);
+    assert!(
+        gentle
+            .gif_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("-smaller"),
+        "copy name: {:?}",
+        gentle.gif_path
+    );
+    assert!(gentle.size_bytes < original.size_bytes);
+    assert_eq!((gentle.width, gentle.height), (320, 180));
+    assert_eq!(gif_dims(&gentle.gif_path), (320, 180));
+    assert_eq!(gentle.quality, Quality::Small);
+    assert_eq!(gentle.spool_path, original.spool_path);
+    assert_eq!(gentle.region, original.region);
+    assert_eq!(std::fs::read(&original.gif_path).unwrap(), original_bytes);
+    assert_eq!(s.state(), SessionState::Result);
+    assert_eq!(s.result().unwrap().gif_path, gentle.gif_path);
+
+    // Gentle again from the gentle copy re-encodes with
+    // identical settings, so the copy would not be smaller:
+    // it is removed and the current result returns unchanged.
+    let again = s
+        .reexport_smaller(MakeSmallerMode::Gentle, &mut |_, _| true)
+        .unwrap();
+    assert_eq!(again.gif_path, gentle.gif_path);
+    assert_eq!(again.size_bytes, gentle.size_bytes);
+    assert_eq!(again.quality, gentle.quality);
+    let stray = gentle.gif_path.with_file_name(format!(
+        "{}-smaller.gif",
+        gentle.gif_path.file_stem().unwrap().to_string_lossy()
+    ));
+    assert!(!stray.exists(), "non-smaller copy left behind: {stray:?}");
+    assert_eq!(std::fs::read(&original.gif_path).unwrap(), original_bytes);
+
+    // HalfDimensions: half the recorded dimensions, labelled
+    // Small, `-half` copy beside the gentle copy, both earlier
+    // files kept.
+    let half = s
+        .reexport_smaller(MakeSmallerMode::HalfDimensions, &mut |_, _| true)
+        .unwrap();
+    assert!(
+        half.gif_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("-half"),
+        "copy name: {:?}",
+        half.gif_path
+    );
+    assert!(half.size_bytes < gentle.size_bytes);
+    assert_eq!((half.width, half.height), (160, 90));
+    assert_eq!(gif_dims(&half.gif_path), (160, 90));
+    assert_eq!(half.quality, Quality::Small);
+    assert_eq!(half.region, original.region);
+    assert!(gentle.gif_path.exists());
+    assert_eq!(std::fs::read(&original.gif_path).unwrap(), original_bytes);
+    assert_eq!(s.state(), SessionState::Result);
+}
+
+#[test]
+fn reexport_smaller_copy_name_is_collision_safe() {
+    let dir = TempDir::new("reexport-collision");
+    let (mut s, _log) = session(&dir, synthetic(100, None), |c| {
+        c.quality = Quality::Sharp;
+    });
+    s.start(Region::new(0, 0, 320, 180)).unwrap();
+    pump_n(&mut s, 30);
+    s.stop().unwrap();
+    let original = s.encode(&mut |_, _| true).unwrap();
+    // An unrelated file already owns the natural copy name.
+    let taken = original.gif_path.with_file_name(format!(
+        "{}-smaller.gif",
+        original.gif_path.file_stem().unwrap().to_string_lossy()
+    ));
+    std::fs::write(&taken, b"not a gif").unwrap();
+
+    let copy = s
+        .reexport_smaller(MakeSmallerMode::Gentle, &mut |_, _| true)
+        .unwrap();
+    assert_ne!(copy.gif_path, taken);
+    assert!(
+        copy.gif_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("-smaller-1"),
+        "copy name: {:?}",
+        copy.gif_path
+    );
+    assert!(copy.size_bytes < original.size_bytes);
+    // The pre-existing file and the original are untouched.
+    assert_eq!(std::fs::read(&taken).unwrap(), b"not a gif");
+    assert_eq!(
+        std::fs::metadata(&original.gif_path).unwrap().len(),
+        original.size_bytes
+    );
+}
+
+#[test]
+fn reexport_smaller_cancel_keeps_current_result() {
+    let dir = TempDir::new("reexport-cancel");
+    let (mut s, log) = session(&dir, synthetic(100, None), |c| {
+        c.quality = Quality::Sharp;
+    });
+    s.start(Region::new(0, 0, 320, 180)).unwrap();
+    pump_n(&mut s, 30);
+    s.stop().unwrap();
+    let original = s.encode(&mut |_, _| true).unwrap();
+
+    let err = s
+        .reexport_smaller(MakeSmallerMode::Gentle, &mut |_, _| false)
+        .unwrap_err();
+    assert!(matches!(err, SessionError::Cancelled));
+    assert_eq!(s.state(), SessionState::Result);
+    assert_eq!(s.result().unwrap().gif_path, original.gif_path);
+    assert!(has_event(&log, |e| matches!(
+        e,
+        SessionEvent::EncodeCancelled
+    )));
+    // No copy or placeholder left beside the original.
+    let save_dir = original.gif_path.parent().unwrap();
+    let names: Vec<String> = std::fs::read_dir(save_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 1, "files beside original: {names:?}");
 }
 
 #[test]
@@ -330,7 +452,9 @@ fn invalid_transitions_are_errors() {
     assert!(s.pause().is_err());
     assert!(s.resume().is_err());
     assert!(s.encode(&mut |_, _| true).is_err());
-    assert!(s.reexport_smaller(&mut |_, _| true).is_err());
+    assert!(s
+        .reexport_smaller(MakeSmallerMode::Gentle, &mut |_, _| true)
+        .is_err());
     assert!(s.discard_take().is_err());
     assert!(s.cancel_discard().is_err());
     // Pump outside recording is a no-op.
@@ -537,9 +661,51 @@ fn encode_spool_file_thin_preserves_duration() {
     // Thinning reports the frames actually selected, so the
     // result card can recognise the step as progress.
     assert_eq!(thin.frames, 10);
-    // Small scales 160x90 by 1/2.
-    assert_eq!((thin.width, thin.height), (80, 45));
-    assert_eq!(gif_dims(&thin.gif_path), (80, 45));
+    // Beta.6 Small is full-resolution: thinning drops frames,
+    // not dimensions.
+    assert_eq!((full.width, full.height), (160, 90));
+    assert_eq!((thin.width, thin.height), (160, 90));
+    assert_eq!(gif_dims(&thin.gif_path), (160, 90));
+    s.discard_take().unwrap();
+}
+
+#[test]
+fn encode_spool_file_with_settings_uses_settings_not_label() {
+    // The settings-aware variant behind make-smaller copies:
+    // settings govern scale/dimensions, the quality argument is
+    // only the recorded label (Small for both modes).
+    let dir = TempDir::new("settings-encode");
+    let (mut s, _log) = session(&dir, synthetic(100, None), |_| {});
+    s.start(Region::new(0, 0, 160, 90)).unwrap();
+    pump_n(&mut s, 20);
+    s.stop().unwrap();
+    let spool = s.spool_path().unwrap().to_path_buf();
+
+    let gentle = encode_spool_file_with_settings(
+        &spool,
+        &dir.path().join("gentle.gif"),
+        MakeSmallerMode::Gentle.settings(),
+        MakeSmallerMode::Gentle.quality_label(),
+        false,
+        &mut |_, _| true,
+    )
+    .unwrap();
+    assert_eq!((gentle.width, gentle.height), (160, 90));
+    assert_eq!(gentle.quality, Quality::Small);
+
+    let half = encode_spool_file_with_settings(
+        &spool,
+        &dir.path().join("half.gif"),
+        MakeSmallerMode::HalfDimensions.settings(),
+        MakeSmallerMode::HalfDimensions.quality_label(),
+        false,
+        &mut |_, _| true,
+    )
+    .unwrap();
+    assert_eq!((half.width, half.height), (80, 45));
+    assert_eq!(gif_dims(&half.gif_path), (80, 45));
+    assert_eq!(half.quality, Quality::Small);
+    assert_eq!(half.region, Region::new(0, 0, 160, 90));
     s.discard_take().unwrap();
 }
 

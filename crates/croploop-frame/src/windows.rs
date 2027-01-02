@@ -152,7 +152,7 @@ enum Command {
     SetRegion(Region),
     SetSettings(ToolbarSettings),
     SetElapsed(u64),
-    SetSizeEstimate(Option<u64>),
+    SetSizeEstimate(Option<(u64, u64)>),
     SetEncodingProgress(Option<f32>),
     Toast(String),
     Welcome(bool),
@@ -4170,9 +4170,9 @@ impl FrameHandle {
         self.command(Command::SetElapsed(elapsed_secs));
     }
 
-    /// Approximate file size so far (`~1.8 MB`), or `None` to
-    /// show a placeholder.
-    pub fn set_size_estimate(&self, bytes: Option<u64>) {
+    /// Approximate finished file size range so far
+    /// (`~1.2–2.4 MB`), or `None` to show a placeholder.
+    pub fn set_size_estimate(&self, bytes: Option<(u64, u64)>) {
         self.command(Command::SetSizeEstimate(bytes));
     }
 

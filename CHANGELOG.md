@@ -5,7 +5,24 @@ All notable changes to CropLoop are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.0-beta.5] - Unreleased
+## [0.2.0-beta.6] - Unreleased
+
+Beta.5 hardware-test fixes: encoding toolbar-only, honest
+Make smaller, usable Small. See docs/UI_BETA6.md.
+
+### Changed
+- Encoding progress and Cancel live on the toolbar strip only;
+  no panel opens while encoding. The result card is compact
+  and appears when the GIF is ready.
+- Make smaller offers two labelled choices (a bit smaller at
+  the same dimensions, or half the dimensions) with estimated
+  size ranges, and writes a new copy — the original is always
+  kept, and neither choice goes below readable quality.
+- Small is full-resolution gentle compression (less smooth),
+  replacing half-resolution Small.
+- While-recording size estimate is a range, not a single figure.
+
+## [0.2.0-beta.5] - 2027-01-02
 
 Encoder rebalance, click highlights and post-process overhaul.
 

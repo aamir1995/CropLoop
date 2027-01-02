@@ -5,13 +5,15 @@ drag a dotted rectangle over what you want to show, press record on
 the small floating toolbar, get a small, sharp GIF. No account, no
 watermark, no upload, and no video formats — GIF only, done well.
 
-This guide covers the Windows beta, **0.2.0-beta.5**, which is
-**Windows only**. Beta.3 is a shell redesign: a resizable dotted
-selection rectangle and one compact floating toolbar, with no main
-window during capture, plus Region / Window / Full screen modes
-and a delayed start (see [UI_BETA3.md](UI_BETA3.md)). The encoder
-is unchanged from beta.2, so file sizes for the same content are
-unchanged. macOS and Linux builds are planned for later stages
+This guide covers the Windows beta, **0.2.0-beta.6**, which is
+**Windows only**. It keeps the resizable dotted selection
+rectangle and one compact floating toolbar, with no main window
+during capture, plus Region / Window / Full screen modes and a
+delayed start (see [UI_BETA6.md](UI_BETA6.md)). Beta.6 makes
+encoding toolbar-only and reworks Small / Make smaller around a
+readable-quality floor: Small is now full resolution but less
+smooth, so Small files are larger than the half-resolution
+Small of earlier betas. macOS and Linux builds are planned for later stages
 (see the staged delivery in [PLAN.md](PLAN.md)); agent mode
 (a CLI/MCP front-end for AI agents, sharing the same recording core)
 is planned for a later stage. Neither is in this build.
@@ -32,7 +34,7 @@ the things we most need verified on real machines.
 ## Installing
 
 1. Go to the project's **GitHub Releases** page and find the
-   `0.2.0-beta.5` release. (If you are reading this before that
+   `0.2.0-beta.6` release. (If you are reading this before that
    release is published, the installer will appear there once it is;
    check the Releases page rather than downloading CropLoop from
    anywhere else.)
@@ -164,7 +166,7 @@ blocked — recover or discard the offer when you are ready.
 | R / P / S | Record / pause-resume / stop | Toolbar or rectangle focused |
 | M | Cycle capture mode (Region → Window → Full screen) | Toolbar or rectangle focused, idle |
 | Esc | Close the custom-size entry if it is open; otherwise cancel selection or countdown; when idle, close the shell (quitting, unless a result card is still open — see note below); while recording, paused or encoding it does nothing | Native toolbar / rectangle / selection overlay |
-| Esc | First press leaves a focused input, or cancels an armed Delete/recovery-discard confirmation, without closing; otherwise close the gear sheet or result card only — except while encoding, when it goes to (or stays on) the result card, and when the shell was already closed with the card open, when closing the card quits CropLoop (see note below) | Webview surface focused |
+| Esc | First press leaves a focused input, or cancels an armed Delete/recovery-discard confirmation, without closing; otherwise close the gear sheet or result card only — while encoding this collapses back to the toolbar, where progress and Cancel live (only with no live toolbar does the panel stay open showing progress and Cancel itself), and when the shell was already closed with the card open, closing the card quits CropLoop (see note below) | Webview surface focused |
 | Arrow keys | Nudge rectangle 1 px (Shift: 10 px) | Rectangle focused |
 
 While the selection overlay is open, R/P/S do nothing; the
@@ -208,12 +210,18 @@ exceptions: a first Esc while an input is focused (save
 folder, hotkeys) just leaves the field, and a first Esc while
 a Delete or recovery-discard confirmation is armed just
 cancels that confirmation; neither closes the surface, and a
-second Esc then closes it. While encoding Esc goes to (or
-stays on) the result card, where progress and Cancel live,
-instead of closing; and in the shell-already-closed case
-above, closing the card is what quits. In particular, Esc in the gear sheet while
-recording or paused closes the sheet and preserves the
-recording — it does not cancel or discard the take.
+second Esc then closes it. While encoding, Esc collapses
+the panel back to the toolbar, where progress and Cancel
+live — encoding progress is toolbar-only and opens nothing.
+The exception is when there is no live toolbar (for example
+Make smaller or Retry from a result card left open after the
+shell closed, or recovering a recording from the gear sheet
+with no shell): then the panel stays open and shows the
+progress and Cancel itself, since it is the only surface
+left. And in the shell-already-closed case above, closing
+the card is what quits. In particular, Esc in the gear
+sheet while recording or paused closes the sheet and
+preserves the recording — it does not cancel or discard the take.
 If another app already owns one of them,
 CropLoop reports the conflict and recording continues — use the toolbar buttons instead,
 or pick different hotkeys in the gear sheet (the ⚙ button on the
@@ -234,17 +242,18 @@ in place, and the previous region is restored on the next launch.
 Warnings are subtitles in the menus themselves: large presets and
 Full screen warn about file size (large region, high frame rate
 and Sharp together produce very large GIFs), and Small warns that
-it downscales the output to half size with a degraded-quality
-trade-off. Check them before recording a large region.
+it keeps full size but is less smooth. Check them before recording a large region.
 
 Rare settings live behind the gear (⚙) on the toolbar: save
 folder, ask-before-saving, hotkeys, the welcome-prompt toggle,
 help, copy diagnostics, and recovery offers for unfinished takes.
 The gear sheet normally closes back to the toolbar; Esc in the
 sheet closes it only, preserving any recording in progress
-(while encoding, Esc goes to the result card instead, and if
-the shell was already closed behind an open card, closing the
-sheet quits — see the Esc note under Hotkeys).
+(encoding progress is on the toolbar only and opens
+nothing, except with no live toolbar, when the panel shows
+progress and Cancel itself; if the shell was already closed
+behind an open card, closing the sheet quits — see the Esc
+note under Hotkeys).
 
 Tick **"Ask before saving"** in the gear sheet if you would rather
 choose the file each time: after Stop, a standard Windows save
@@ -259,7 +268,7 @@ Record again or Discard brings the shell back instead.
 
 To be clear about the result-card actions: **Done** and
 **Record again** keep the saved GIF, discard the temporary
-recording file (so Smaller is no longer possible) and return
+recording file (so Make smaller is no longer possible) and return
 to the rectangle and toolbar — unless the shell was already
 closed as above, in which case Done quits and Record again
 brings the shell back. **Delete** (labelled **Discard** when
@@ -300,7 +309,7 @@ screenshots.
 
 ## Known limitations
 
-Honest list for 0.2.0-beta.5:
+Honest list for 0.2.0-beta.6:
 
 - **Windows only.** No macOS or Linux build yet; they are later
   stages. Agent mode (CLI/MCP/headless) is also planned for a later
@@ -353,7 +362,7 @@ Honest list for 0.2.0-beta.5:
 Please report bugs as **GitHub issues** on the project repository
 (use the bug report template). A useful report includes:
 
-- CropLoop version (e.g. 0.2.0-beta.5) and where you downloaded it.
+- CropLoop version (e.g. 0.2.0-beta.6) and where you downloaded it.
 - Windows version and build (Settings → System → About, or run
   `winver`).
 - The output of **Copy diagnostics** in the gear sheet (review it
@@ -424,8 +433,8 @@ version/build and display setup:
       containing (or nearest) that position,
       tooltips on every control, preset dropdown
       applies exact sizes (readout shows the applied size) with
-      large-file warnings in the menu, quality menu shows the Small
-      downscale warning, quick settings persist across a restart
+      large-file warnings in the menu, quality menu describes Small
+      as full size but less smooth, quick settings persist across a restart
       and lock while recording, dark/light follows Windows.
 - [ ] **Capture modes:** Region as placed; Window hover highlight
       and click snap (rectangle still adjustable, and stays put if
@@ -471,10 +480,17 @@ version/build and display setup:
       quitting and restarting, Record is not refused:
       the kept recording appears as a recovery offer in the
       gear sheet instead.
-- [ ] **File size unchanged:** a 1920×1080 recording of similar
-      content is about the same size as beta.2 at the same quality
-      and frame rate (encoder unchanged); text stays crisp at
-      Balanced.
+- [ ] **File size / Small quality:** a 1920×1080 recording at
+      Balanced keeps text crisp at about the expected size; Small
+      records at full 1920×1080 (not half resolution) with readable
+      colours and text, giving up smoothness instead, so its file
+      is larger than half-resolution Small in earlier betas — that
+      is intended, not a regression. Make smaller from the result
+      card writes a labelled copy (same dimensions, or half
+      dimensions) and keeps the original. If a copy does not
+      come out strictly smaller, CropLoop removes it, keeps the
+      original and says no copy was made — that is intended,
+      not a failure.
 - [ ] **Multi-monitor / DPI:** with monitors at different
       scaling, drag and resize the rectangle towards a
       neighbouring monitor and confirm it stops at the edge of

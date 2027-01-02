@@ -14,13 +14,13 @@ too: agent mode (CLI/MCP, on the user's machine or headless) is
 planned on the same recording core, with consent and audit
 controls — see Platform support below.
 
-> **Status: Windows beta, 0.2.0-beta.5.** Windows only for now
+> **Status: Windows beta, 0.2.0-beta.6.** Windows only for now
 > (Windows 10 version 2004+ / 11); macOS and Linux are later stages,
 > and agent mode (CLI/MCP, headless) is planned for a later stage.
-> Beta.3 is a shell redesign — a resizable dotted selection
-> rectangle and a compact floating toolbar, with no main window
-> during capture (see [docs/UI_BETA3.md](docs/UI_BETA3.md)). The
-> encoder is unchanged from beta.2. Spikes 1–4 are done (see
+> Beta.6 keeps the dotted selection rectangle and compact
+> floating toolbar, makes encoding toolbar-only with a compact
+> result card, and reworks Small / Make smaller around a
+> readable-quality floor (see [docs/UI_BETA6.md](docs/UI_BETA6.md)). Spikes 1–4 are done (see
 > [docs/SPIKE_RESULTS.md](docs/SPIKE_RESULTS.md)) and the Windows beta
 > was built milestone by milestone (see
 > [docs/WINDOWS_BETA_PLAN.md](docs/WINDOWS_BETA_PLAN.md)).
@@ -28,7 +28,7 @@ controls — see Platform support below.
 ## Download
 
 The beta installer will be published on the project's **GitHub
-Releases** page — check there for `0.2.0-beta.5`, and download only
+Releases** page — check there for `0.2.0-beta.6`, and download only
 from that page. The beta installer is **unsigned**, so Windows
 SmartScreen will warn on first run; verify the download against the
 release's `SHA256SUMS` file first. Install instructions, the
@@ -70,7 +70,7 @@ are in [docs/BETA.md](docs/BETA.md). Changes are listed in
 - **Live seconds, always visible.** While recording, an
   elapsed-seconds tag sits on the rectangle corner and the same
   clock runs in the toolbar, updating every second, with an
-  approximate size estimate alongside. Paused time is excluded and
+  approximate size-range estimate alongside. Paused time is excluded and
   shown frozen. Record / pause / resume / stop, the rectangle
   movable while recording, adjustable frame rate
   (5/10/12/15/20/24/30 fps, default 10), and recording-only hotkeys
@@ -78,14 +78,16 @@ are in [docs/BETA.md](docs/BETA.md). Changes are listed in
 - Resolution presets (640×360 to 1920×1080 plus custom numeric
   entry) and Small / Balanced / Sharp quality presets carry their
   warnings in the menu itself: large regions warn about file size,
-  and downscale options warn about degraded quality. No need to
+  and Small warns it is full size but less smooth. No need to
   classify your content; the encoder choice is automatic, and the
   encoder is rebalanced for small files at crisp quality.
 - Cursor shown or hidden. Click highlights (ring at the click
   point in the GIF) are on by default; toggle in gear settings.
-- Auto-save to `Pictures/CropLoop/` by default. Re-export smaller
-  without re-recording, from a capped local spool with crash
-  recovery. First run shows a one-time prompt above the toolbar,
+- Auto-save to `Pictures/CropLoop/` by default. Make a smaller
+  copy without re-recording (same dimensions, or half dimensions
+  labelled as such; the original is always kept), from a capped
+  local spool with crash recovery. Encoding progress lives on
+  the toolbar only; the compact result card appears when ready. First run shows a one-time prompt above the toolbar,
   with a don't-show-again option and no settings in it.
 - Local-only: no telemetry, no account, no network use.
 
@@ -93,7 +95,7 @@ are in [docs/BETA.md](docs/BETA.md). Changes are listed in
 
 | Platform | Minimum | Status |
 | --- | --- | --- |
-| Windows | 10 version 2004 / 11 | **Beta 0.2.0-beta.5** — dotted rectangle + floating toolbar (Region / Window / Full screen), Windows Graphics Capture, primary monitor |
+| Windows | 10 version 2004 / 11 | **Beta 0.2.0-beta.6** — dotted rectangle + floating toolbar (Region / Window / Full screen), Windows Graphics Capture, primary monitor |
 | macOS | 13+ (Apple Silicon) | Planned — same rectangle and toolbar in the platform's design language, ScreenCaptureKit; Screen Recording permission required |
 | Linux Wayland | GNOME / KDE | Planned — xdg-desktop-portal + PipeWire, region selected on a still frame (floating rectangles are not possible there), then the same toolbar; global shortcuts need GNOME 48+ / portal 1.20+, with fallbacks on older desktops |
 | Linux X11 | Cinnamon-class desktops | Planned — floating dotted rectangle and toolbar, after Wayland |

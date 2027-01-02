@@ -19,7 +19,9 @@ use std::time::Instant;
 
 use croploop_core::timing::quantize_delays;
 use croploop_core::Region;
-use croploop_encode::{DirtyRectEncoder, EncodeFrame, Encoder, EncoderSettings, Quality};
+use croploop_encode::{
+    DirtyRectEncoder, EncodeFrame, Encoder, EncoderSettings, MakeSmallerMode, Quality,
+};
 use croploop_spool::{read_spool_bytes, OverlayMetadata, SpoolWriter};
 
 const W: u32 = 800;
@@ -1077,7 +1079,8 @@ fn gif_psnr(
 /// variant run isolates the threshold knob. Two env overrides
 /// exist for preset experiments: `BENCH_SMALL_COLORS` (palette
 /// cap incl. transparent, base and busy), `BENCH_SMALL_SCALE`
-/// (output scale), `BENCH_BALANCED_BUSY_COLORS` and
+/// (output scale), `BENCH_SMALL_FPS` / `BENCH_SMALL_BUSY_FPS`
+/// (frame-rate caps), `BENCH_BALANCED_BUSY_COLORS` and
 /// `BENCH_BALANCED_BUSY_FPS`.
 fn variant_settings(quality: Quality, variant: Option<&str>) -> EncoderSettings {
     let mut settings = quality.settings();
@@ -1098,10 +1101,12 @@ fn variant_settings(quality: Quality, variant: Option<&str>) -> EncoderSettings 
             Some(parts.try_into().unwrap())
         }
     };
-    // Historical variants also restore the Small palette of
-    // their release (64 incl. transparent; beta.5 doubled the
-    // base palette to 128), or the comparison would mix knobs.
+    // Historical variants also restore the Small palette and
+    // half-resolution scale of their release (64 incl.
+    // transparent; beta.6 Small is full-resolution 256/128),
+    // or the comparison would mix knobs.
     if matches!(variant, Some("beta3") | Some("beta4")) && quality == Quality::Small {
+        settings.scale = 0.5;
         settings.max_colors = 64;
         settings.busy_max_colors = 64;
     }
@@ -1141,6 +1146,12 @@ fn variant_settings(quality: Quality, variant: Option<&str>) -> EncoderSettings 
         if let Ok(scale) = std::env::var("BENCH_SMALL_SCALE") {
             settings.scale = scale.parse().expect("BENCH_SMALL_SCALE");
         }
+        if let Ok(fps) = std::env::var("BENCH_SMALL_FPS") {
+            settings.max_fps = fps.parse().expect("BENCH_SMALL_FPS");
+        }
+        if let Ok(fps) = std::env::var("BENCH_SMALL_BUSY_FPS") {
+            settings.busy_max_fps = fps.parse().expect("BENCH_SMALL_BUSY_FPS");
+        }
     }
     settings
 }
@@ -1172,8 +1183,8 @@ fn encode_clip(name: &str, frames: &[(f64, Vec<u8>)], stop: f64) -> Vec<u8> {
         10.0,
         frames,
         stop,
-        Quality::Balanced,
-        None,
+        "Balanced",
+        Quality::Balanced.settings(),
         None,
     )
 }
@@ -1188,8 +1199,8 @@ fn encode_clip_q(
     fps: f64,
     frames: &[(f64, Vec<u8>)],
     stop: f64,
-    quality: Quality,
-    variant: Option<&str>,
+    label: &str,
+    settings: EncoderSettings,
     spool: Option<u64>,
 ) -> Vec<u8> {
     let pts: Vec<f64> = frames.iter().map(|(t, _)| *t).collect();
@@ -1204,11 +1215,16 @@ fn encode_clip_q(
             bgra: bgra.clone(),
         })
         .collect();
-    let mut enc = DirtyRectEncoder::with_settings(variant_settings(quality, variant));
+    let mut enc = DirtyRectEncoder::with_settings(settings);
     let mut out = Vec::new();
     let t0 = Instant::now();
     let stats = enc
-        .encode(encode_frames.into_iter(), quality, &mut out, &mut |_| true)
+        .encode(
+            encode_frames.into_iter(),
+            Quality::Balanced,
+            &mut out,
+            &mut |_| true,
+        )
         .expect("encode");
     let elapsed = t0.elapsed().as_secs_f64();
     let psnr = gif_psnr(&out, frames.len(), &|i| frames[i].1.clone(), w, h, fps);
@@ -1226,7 +1242,7 @@ fn encode_clip_q(
         None => String::new(),
     };
     println!(
-        "{name:11} {quality:?} {:10.1} KiB  {elapsed:6.2}s  frames {}->{} coalesced {} thinned {}  PSNR {psnr_s} dB{spool_s}",
+        "{name:11} {label:9} {:10.1} KiB  {elapsed:6.2}s  frames {}->{} coalesced {} thinned {}  PSNR {psnr_s} dB{spool_s}",
         stats.bytes_written as f64 / 1024.0,
         stats.frames_in,
         stats.frames_written,
@@ -1244,14 +1260,14 @@ fn encode_clip_q(
 fn encode_stream(
     name: &str,
     frame_at: &dyn Fn(u32) -> Vec<u8>,
-    quality: Quality,
-    variant: Option<&str>,
+    label: &str,
+    settings: EncoderSettings,
     spool: Option<u64>,
 ) -> Vec<u8> {
     let n = (FPS2 * DUR2) as u32;
     let pts: Vec<f64> = (0..n).map(|k| f64::from(k) / FPS2).collect();
     let delays = quantize_delays(&pts, DUR2);
-    let mut enc = DirtyRectEncoder::with_settings(variant_settings(quality, variant));
+    let mut enc = DirtyRectEncoder::with_settings(settings);
     let mut out = Vec::new();
     let t0 = Instant::now();
     let stats = enc
@@ -1262,7 +1278,7 @@ fn encode_stream(
                 delay_cs: delays[k as usize],
                 bgra: frame_at(k),
             }),
-            quality,
+            Quality::Balanced,
             &mut out,
             &mut |_| true,
         )
@@ -1283,7 +1299,7 @@ fn encode_stream(
         None => String::new(),
     };
     println!(
-        "{name:11} {quality:?} {:10.1} KiB  {elapsed:6.2}s  frames {}->{} coalesced {} thinned {}  PSNR {psnr_s} dB{spool_s}",
+        "{name:11} {label:9} {:10.1} KiB  {elapsed:6.2}s  frames {}->{} coalesced {} thinned {}  PSNR {psnr_s} dB{spool_s}",
         stats.bytes_written as f64 / 1024.0,
         stats.frames_in,
         stats.frames_written,
@@ -1315,16 +1331,29 @@ fn decoder_self_test() {
 
 fn main() {
     decoder_self_test();
-    // Optional filters: benchmark [clip] [preset]  (e.g. motion1080 Balanced)
+    // Optional filters: benchmark [clip] [preset] [variant]
+    // (e.g. motion1080 Balanced). The preset filter also accepts
+    // the make-smaller modes Gentle and Half, which run only
+    // when named explicitly so the default table stays the
+    // three presets.
     let args: Vec<String> = std::env::args().skip(1).collect();
     let want_clip = args.first().cloned();
     let want_preset = args.get(1).cloned();
     let variant = args.get(2).cloned();
     let presets = [Quality::Small, Quality::Balanced, Quality::Sharp];
+    let modes = [
+        ("Gentle", MakeSmallerMode::Gentle),
+        ("Half", MakeSmallerMode::HalfDimensions),
+    ];
     let run_preset = |q: Quality| {
         want_preset
             .as_deref()
             .is_none_or(|p| p == "all" || p.eq_ignore_ascii_case(&format!("{q:?}")))
+    };
+    let run_mode = |label: &str| {
+        want_preset
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case(label))
     };
     let run_clip = |name: &str| want_clip.as_deref().is_none_or(|c| c == "all" || c == name);
 
@@ -1363,12 +1392,27 @@ fn main() {
                 fps,
                 &frames,
                 stop,
-                quality,
-                variant.as_deref(),
+                &format!("{quality:?}"),
+                variant_settings(quality, variant.as_deref()),
                 spool,
             );
             if name == "terminal" && quality == Quality::Balanced {
                 terminal_gif = gif;
+            }
+        }
+        for (label, mode) in modes {
+            if run_mode(label) {
+                encode_clip_q(
+                    name,
+                    W,
+                    H,
+                    fps,
+                    &frames,
+                    stop,
+                    label,
+                    mode.settings(),
+                    spool,
+                );
             }
         }
     }
@@ -1397,7 +1441,18 @@ fn main() {
         });
         for quality in presets {
             if run_preset(quality) {
-                encode_stream(name, &frame_at, quality, variant.as_deref(), spool);
+                encode_stream(
+                    name,
+                    &frame_at,
+                    &format!("{quality:?}"),
+                    variant_settings(quality, variant.as_deref()),
+                    spool,
+                );
+            }
+        }
+        for (label, mode) in modes {
+            if run_mode(label) {
+                encode_stream(name, &frame_at, label, mode.settings(), spool);
             }
         }
     }

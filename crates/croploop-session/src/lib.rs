@@ -9,7 +9,8 @@
 //!                    v
 //!                 Encoding --encode--> Result
 //!                    ^                   |
-//!                    +-- re-export smaller (stays in Result)
+//!                    +-- make a smaller copy (stays in Result,
+//!                        original kept beside the copy)
 //! ```
 //!
 //! Recording is record-to-spool (plan §7): captured frames pass a
@@ -34,7 +35,7 @@ mod tests;
 pub use settings::{config_dir, parse_hotkey, settings_path, Hotkey, Settings};
 
 pub use croploop_core::Region;
-pub use croploop_encode::Quality;
+pub use croploop_encode::{EncoderSettings, MakeSmallerMode, Quality};
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -138,7 +139,8 @@ pub enum SessionEvent {
 pub struct TakeResult {
     pub gif_path: PathBuf,
     pub spool_path: PathBuf,
-    /// Output dimensions (quality scale applied).
+    /// Output dimensions (encoder-settings scale applied; a
+    /// half-dimensions copy reports half the recorded size).
     pub width: u32,
     pub height: u32,
     pub duration: Duration,
@@ -153,6 +155,10 @@ pub struct TakeResult {
     /// it came from.
     pub frames: u64,
     pub size_bytes: u64,
+    /// Quality preset label. A make-smaller copy (gentle or
+    /// half-dimensions) is labelled `Small`, the bottom quality
+    /// step; whether its dimensions were halved is read from
+    /// `width`/`height` against `region`, never from the label.
     pub quality: Quality,
     /// Configured frame rate (0 when encoding a spool file
     /// directly, where the original setting is unknown).
@@ -275,8 +281,10 @@ impl From<std::io::Error> for SessionError {
     }
 }
 
-/// One quality step down for "Re-export smaller":
-/// Sharp → Balanced → Small → (no step; thin frames instead).
+/// One quality step down: Sharp → Balanced → Small → (no step).
+/// Preset ordering only; make-smaller copies no longer step
+/// presets (see [`MakeSmallerMode`]), so front-ends should not
+/// use this to predict a smaller copy's settings or label.
 pub fn quality_step_down(q: Quality) -> Option<Quality> {
     match q {
         Quality::Sharp => Some(Quality::Balanced),
@@ -349,7 +357,73 @@ fn unique_suffix() -> String {
     format!("{}-{n}", std::process::id())
 }
 
-/// Encode a spool file to a GIF at `out`.
+/// Claim the file name for a make-smaller copy beside
+/// `original`: the mode's suffix before the extension
+/// (`name-smaller.gif` / `name-half.gif`), then `-1`, `-2`, …
+/// when that name is taken. The name is claimed by creating an
+/// empty placeholder with `create_new`, so two copies (or a
+/// copy and an unrelated file appearing mid-encode) can never
+/// land on the same path; the encode's temp-file rename
+/// replaces the placeholder on success, and the caller removes
+/// it on every other path. The original file is never touched.
+pub fn claim_smaller_copy_path(
+    original: &Path,
+    mode: MakeSmallerMode,
+) -> Result<PathBuf, SessionError> {
+    let dir = original.parent().unwrap_or_else(|| Path::new(""));
+    let stem = original
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or_else(|| "CropLoop".to_string());
+    let extension = original
+        .extension()
+        .map(|ext| ext.to_string_lossy().into_owned())
+        .filter(|ext| !ext.is_empty())
+        .unwrap_or_else(|| "gif".to_string());
+    let suffix = mode.file_suffix();
+    for n in 0.. {
+        let name = if n == 0 {
+            format!("{stem}{suffix}.{extension}")
+        } else {
+            format!("{stem}{suffix}-{n}.{extension}")
+        };
+        let candidate = dir.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(_placeholder) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(SessionError::Io(e)),
+        }
+    }
+    unreachable!("collision suffix search is unbounded")
+}
+
+/// Encode a spool file to a GIF at `out` at a quality preset.
+/// Thin wrapper over [`encode_spool_file_with_settings`] with
+/// the preset's settings; see there for the contract.
+pub fn encode_spool_file(
+    spool: &Path,
+    out: &Path,
+    quality: Quality,
+    thin: bool,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<TakeResult, SessionError> {
+    encode_spool_file_with_settings(spool, out, quality.settings(), quality, thin, progress)
+}
+
+/// Encode a spool file to a GIF at `out` with explicit encoder
+/// settings — the settings-aware variant behind make-smaller
+/// copies, whose knobs are not a [`Quality`] preset.
+/// `quality` is only the label recorded on the result (a
+/// make-smaller copy passes [`MakeSmallerMode::quality_label`],
+/// always `Small`); `settings` alone govern the encode,
+/// including output scale, so the result dimensions follow
+/// `settings.scale`, not the label. Callers are responsible for
+/// a coherent label/settings pair.
 ///
 /// Delays are quantized from the spool timestamps against the
 /// spool's stop clock (or last frame + minimum delay for a
@@ -358,10 +432,12 @@ fn unique_suffix() -> String {
 /// total duration is preserved. The GIF is written to a temporary
 /// file beside `out` and renamed into place only on success, so
 /// cancelling (progress returning `false`) or failing never leaves
-/// a partial GIF at `out` and never touches an existing file there.
-pub fn encode_spool_file(
+/// a partial GIF at `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_spool_file_with_settings(
     spool: &Path,
     out: &Path,
+    settings: EncoderSettings,
     quality: Quality,
     thin: bool,
     progress: &mut dyn FnMut(u64, u64) -> bool,
@@ -443,7 +519,7 @@ pub fn encode_spool_file(
     let encode_result = (|| -> Result<(), SessionError> {
         let file = std::fs::File::create(&temp_path)?;
         let mut writer = std::io::BufWriter::new(file);
-        let mut encoder = DirtyRectEncoder::new();
+        let mut encoder = DirtyRectEncoder::with_settings(settings);
         let mut adapter = |done: u64| progress(done, frames_total);
         encoder
             .encode(
@@ -469,7 +545,7 @@ pub fn encode_spool_file(
         return Err(SessionError::Io(e));
     }
 
-    let scale = quality.scale();
+    let scale = settings.scale;
     Ok(TakeResult {
         gif_path: out.to_path_buf(),
         spool_path: spool.to_path_buf(),
@@ -1311,30 +1387,35 @@ impl<B: CaptureBackend> RecordSession<B> {
         }
     }
 
-    /// Re-export the result one quality step smaller
-    /// (Sharp → Balanced → Small; already Small thins every other
-    /// frame, merging delays). The existing GIF is replaced only
-    /// when the new one is no larger; otherwise the current result
-    /// is kept and returned unchanged. Result only.
+    /// Make a smaller copy of the result in the chosen
+    /// [`MakeSmallerMode`], re-encoding from the spool. The copy
+    /// is written beside the current GIF (`-smaller` for
+    /// [`MakeSmallerMode::Gentle`], `-half` for
+    /// [`MakeSmallerMode::HalfDimensions`], collision-safe) and
+    /// the original is kept untouched. The copy is adopted as
+    /// the current result only when it is strictly smaller;
+    /// when it is not, the copy is removed and the current
+    /// result is returned unchanged (no `EncodeFinished` event,
+    /// so callers can tell "no smaller copy" from a new result
+    /// by the unchanged path/size). The adopted copy is
+    /// labelled [`Quality::Small`] for both modes; a
+    /// half-dimensions copy reports half the recorded
+    /// width/height. Cancelling or failing removes the copy
+    /// placeholder and leaves the current result in place.
+    /// Result only.
     pub fn reexport_smaller(
         &mut self,
+        mode: MakeSmallerMode,
         progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> Result<TakeResult, SessionError> {
         if self.state != SessionState::Result {
-            return Err(self.invalid("re-export smaller"));
+            return Err(self.invalid("make a smaller copy"));
         }
         let current = self
             .result
             .clone()
             .ok_or_else(|| SessionError::InvalidState("no result to re-export".to_string()))?;
-        let (quality, thin) = match quality_step_down(current.quality) {
-            Some(q) => (q, false),
-            None => (Quality::Small, true),
-        };
-        // Encode beside the GIF, then swap only if smaller-or-equal.
-        let temp_out = current
-            .gif_path
-            .with_extension(format!("reexport-{}.gif", unique_suffix()));
+        let copy_path = claim_smaller_copy_path(&current.gif_path, mode)?;
         let events = &mut self.events;
         let mut reporting = |done: u64, total: u64| {
             events(SessionEvent::EncodeProgress {
@@ -1343,30 +1424,34 @@ impl<B: CaptureBackend> RecordSession<B> {
             });
             progress(done, total)
         };
-        let encoded = encode_spool_file(
+        let encoded = encode_spool_file_with_settings(
             &current.spool_path,
-            &temp_out,
-            quality,
-            thin,
+            &copy_path,
+            mode.settings(),
+            mode.quality_label(),
+            false,
             &mut reporting,
         );
         let mut new_result = match encoded {
             Ok(r) => r,
             Err(SessionError::Cancelled) => {
+                let _ = std::fs::remove_file(&copy_path);
                 self.emit(SessionEvent::EncodeCancelled);
                 return Err(SessionError::Cancelled);
             }
             Err(e) => {
+                let _ = std::fs::remove_file(&copy_path);
                 self.emit(SessionEvent::Error(e.to_string()));
                 return Err(e);
             }
         };
-        if new_result.size_bytes > current.size_bytes {
-            let _ = std::fs::remove_file(&temp_out);
+        if new_result.size_bytes >= current.size_bytes {
+            // Not smaller: no copy is kept and the current
+            // result stands, exactly as returned.
+            let _ = std::fs::remove_file(&copy_path);
             return Ok(current);
         }
-        std::fs::rename(&temp_out, &current.gif_path)?;
-        new_result.gif_path = current.gif_path.clone();
+        new_result.gif_path = copy_path;
         new_result.dropped_frames = self.dropped_frames;
         new_result.fps = current.fps;
         new_result.region = current.region;
@@ -1377,8 +1462,12 @@ impl<B: CaptureBackend> RecordSession<B> {
         Ok(new_result)
     }
 
-    /// Delete the take (GIF if produced, plus spool) and return to
-    /// Idle. Encoding/Result only.
+    /// Delete the take (current GIF if produced, plus spool) and
+    /// return to Idle. Encoding/Result only. When the current
+    /// result is a make-smaller copy, only the copy is deleted:
+    /// the original it was made from is kept, as promised when
+    /// the copy was made. Front-ends that want both gone must
+    /// delete the original themselves.
     pub fn discard_take(&mut self) -> Result<(), SessionError> {
         if !matches!(self.state, SessionState::Encoding | SessionState::Result) {
             return Err(self.invalid("discard take"));
